@@ -55,7 +55,9 @@ pub const Outcome = enum {
 };
 
 pub const Precompiler = struct {
-    compiler: d3d.Compiler,
+    /// Nothing anywhere but Windows: `fluxion_d3d` builds only for Windows,
+    /// so it is not named on any other target.
+    compiler: if (builtin.target.os.tag == .windows) d3d.Compiler else void,
     cache: ?types.ShaderCache,
     /// As the device that reads the cache compiles: `DeviceDesc.hlsl_optimization`.
     optimization: types.HlslOptimization = .full,
@@ -78,6 +80,10 @@ pub const Precompiler = struct {
     /// `precompile` for a target by its name - `vs_5_0`, `ps_5_0` - as a
     /// cache's kept sources say it: see `ShaderCache.keep_source`.
     pub fn precompileFor(self: Precompiler, gpa: Allocator, source: []const u8, target: [:0]const u8, log: *std.Io.Writer) types.Error!Outcome {
+        // `init` makes none anywhere but Windows, so this is never reached
+        // there - and the rest, which calls the compiler, is compiled only
+        // for Windows.
+        if (builtin.target.os.tag != .windows) unreachable;
         const key = hlsl_cache.keyFor(source, target, self.optimization);
         if (hlsl_cache.load(gpa, self.cache, key)) |held| {
             gpa.free(held);
