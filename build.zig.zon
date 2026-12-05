@@ -12,8 +12,8 @@
             .hash = "fluxion_gl-0.2.0-F9AI4u8EAwADJqV9rhyj-u7RcDjgrZRKUbfY4wGE8ZsY",
         },
         .fluxion_d3d = .{
-            .url = "git+https://github.com/kisstp2006/fluxion-d3d#6b295a592e88caba6839ae5975392185264f05d0",
-            .hash = "fluxion_d3d-0.2.0-ufazEKI9AwAFxv52MeMVlFrVNI_Jr1QJjyZ88MAHPqQ2",
+            .url = "git+https://github.com/kisstp2006/fluxion-d3d#f787a1177c977cadea00b65b37dc1c00a51bcf6a",
+            .hash = "fluxion_d3d-0.2.0-ufazEH4_AwBgf4U7i7G8JLcfjnj9Kq5BVg-pYGgioxYM",
         },
         // The Vulkan loader and generated ABI. The RHI opens it at run time,
         // just as the Direct3D backend opens its system DLLs. Pinned to the
