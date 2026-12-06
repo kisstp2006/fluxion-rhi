@@ -8,20 +8,20 @@
     .dependencies = .{
         // The three backends, and what they are written against.
         .fluxion_gl = .{
-            .url = "git+https://github.com/kisstp2006/fluxion-gl#369a4f3a8c4b6586dbf57f35717304d85b2f8386",
-            .hash = "fluxion_gl-0.2.0-F9AI4jsKAwCvSHSG8UAaKEoBhq1brDufUBAm8OD4m5i3",
+            .url = "git+https://github.com/kisstp2006/fluxion-gl#00ace1381769a0b0400f97566dce334520fb3405",
+            .hash = "fluxion_gl-0.2.0-F9AI4jsKAwDGz3m4xAP4UP_8TWh6zPlIIRO4xl_8UI4h",
         },
         .fluxion_d3d = .{
-            .url = "git+https://github.com/kisstp2006/fluxion-d3d#b5aca8e097c74c4943e886f90dc42f9995bc817e",
-            .hash = "fluxion_d3d-0.2.0-ufazEHhEAwBmCZGyZmzH9BkZw8r9REM2JrPQVor4Wikf",
+            .url = "git+https://github.com/kisstp2006/fluxion-d3d#65e8b1a60da28eb04d7be3fd6c1d58808776a56c",
+            .hash = "fluxion_d3d-0.2.0-ufazEHhEAwDPjqQTs69YFxsMTC_c4CuYMDdQ8ngmjPXa",
         },
         // The Vulkan loader and generated ABI. The RHI opens it at run time,
         // just as the Direct3D backend opens its system DLLs. Pinned to the
         // commit with `src/gen/` (every generated struct/command past the
         // loader's own door) pushed.
         .fluxion_vulkan = .{
-            .url = "git+https://github.com/kisstp2006/fluxion-vulkan#3cdf74f4a57ef09ab712a9fd9d15454dff68c744",
-            .hash = "fluxion_vulkan-0.2.0-8VC-cU0TFAANPMC4lH1z6LwxK3WmryVSaTCyD8Vg9wsw",
+            .url = "git+https://github.com/kisstp2006/fluxion-vulkan#9c807a2c652a104209f8ea10b4c35871d94644c5",
+            .hash = "fluxion_vulkan-0.2.0-8VC-cU0TFAAqBALr0rEbHizp_vJE47xi0cLH2Ri02Ko9",
         },
         // Not lazy, though only a browser draws with it: off wasm it is the
         // stub the WebGL backend's tests run against, and it has no
@@ -34,14 +34,14 @@
         // `Clip`: which clip space a device wants, so a projection is built
         // for the backend that was actually opened.
         .fluxion_math = .{
-            .url = "git+https://github.com/kisstp2006/fluxion-math#4694f66e19108d3c3481687ebbf0bbc04fb9293b",
-            .hash = "fluxion_math-0.3.0-dfpZBY9uCQCxLOnQMvhaWGjL2ts42QqVDeHXcyBviO_t",
+            .url = "git+https://github.com/kisstp2006/fluxion-math#a62db408cbf4ac095601b93e62e50bb9946c1383",
+            .hash = "fluxion_math-0.3.0-dfpZBVvICQBESX_Kxz_h8DUuja5rMYIqvS1R6aRafUf8",
         },
         // Generational handles: what a program holds instead of a pointer
         // into a backend.
         .fluxion_id = .{
-            .url = "git+https://github.com/kisstp2006/fluxion-id#ade60239f5825dd33b7f71caf6b3aacf97775deb",
-            .hash = "fluxion_id-0.2.1--9Hv-pOyBQB7Sc-r0XdVgmAEMIg0sg2jkKAqzQ0QTK0-",
+            .url = "git+https://github.com/kisstp2006/fluxion-id#004a0e93d8dbd3ec227854b3a256a0bd36d07812",
+            .hash = "fluxion_id-0.2.1--9Hv-m_aAwDbzQHIkRiOMUVM6qLetKLouGSkFpk9A-JH",
         },
     },
     .paths = .{
