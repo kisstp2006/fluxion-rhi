@@ -8,40 +8,40 @@
     .dependencies = .{
         // The three backends, and what they are written against.
         .fluxion_gl = .{
-            .url = "git+https://github.com/kisstp2006/fluxion-gl#2852c4abf1c94ddfad6b7308fbca1d38962c6cbb",
-            .hash = "fluxion_gl-0.2.0-F9AI4u8EAwADJqV9rhyj-u7RcDjgrZRKUbfY4wGE8ZsY",
+            .url = "git+https://github.com/kisstp2006/fluxion-gl#369a4f3a8c4b6586dbf57f35717304d85b2f8386",
+            .hash = "fluxion_gl-0.2.0-F9AI4jsKAwCvSHSG8UAaKEoBhq1brDufUBAm8OD4m5i3",
         },
         .fluxion_d3d = .{
-            .url = "git+https://github.com/kisstp2006/fluxion-d3d#f787a1177c977cadea00b65b37dc1c00a51bcf6a",
-            .hash = "fluxion_d3d-0.2.0-ufazEH4_AwBgf4U7i7G8JLcfjnj9Kq5BVg-pYGgioxYM",
+            .url = "git+https://github.com/kisstp2006/fluxion-d3d#b5aca8e097c74c4943e886f90dc42f9995bc817e",
+            .hash = "fluxion_d3d-0.2.0-ufazEHhEAwBmCZGyZmzH9BkZw8r9REM2JrPQVor4Wikf",
         },
         // The Vulkan loader and generated ABI. The RHI opens it at run time,
         // just as the Direct3D backend opens its system DLLs. Pinned to the
         // commit with `src/gen/` (every generated struct/command past the
         // loader's own door) pushed.
         .fluxion_vulkan = .{
-            .url = "git+https://github.com/kisstp2006/fluxion-vulkan#6e127af4a91d96047c09f5160b1f07a21d3a931d",
-            .hash = "fluxion_vulkan-0.2.0-8VC-cScNFADr__doQK9L4B0XqnaqMnK0lUiH7AFYU3yN",
+            .url = "git+https://github.com/kisstp2006/fluxion-vulkan#3cdf74f4a57ef09ab712a9fd9d15454dff68c744",
+            .hash = "fluxion_vulkan-0.2.0-8VC-cU0TFAANPMC4lH1z6LwxK3WmryVSaTCyD8Vg9wsw",
         },
         // Not lazy, though only a browser draws with it: off wasm it is the
         // stub the WebGL backend's tests run against, and it has no
         // dependencies of its own to fetch. Pinned to a commit that has the
         // calls the backend binds by slot with, and that names its glue.
         .fluxion_webgl = .{
-            .url = "git+https://github.com/kisstp2006/fluxion-webgl#cee5b446f0441860d1329a189ac70e0ab5cc3206",
-            .hash = "fluxion_webgl-0.2.1-8yvbdfcbAwCXHUeVmgrU3EnnY5-jP9HYG7X7mEBP_q2U",
+            .url = "git+https://github.com/kisstp2006/fluxion-webgl#03e8d69277955c3d3b35da3b334aa06724400405",
+            .hash = "fluxion_webgl-0.2.1-8yvbdTQgAwASmw76yY9gTdDHd3QdFb-oD5U_i5We08Qt",
         },
         // `Clip`: which clip space a device wants, so a projection is built
         // for the backend that was actually opened.
         .fluxion_math = .{
-            .url = "git+https://github.com/kisstp2006/fluxion-math#f66b501c26afc66cbfd3a039222d21d8a0aedfa8",
-            .hash = "fluxion_math-0.3.0-dfpZBebsBwChI84wBiqg5vGYW6RMxVCFWu1pBL0xHex4",
+            .url = "git+https://github.com/kisstp2006/fluxion-math#3e12667ebdf0a99269350b19272c6b97c0b5e963",
+            .hash = "fluxion_math-0.3.0-dfpZBTnCCAA0ZMzOjotFT1kwTIpSdK7Xgm9XZV0gf9of",
         },
         // Generational handles: what a program holds instead of a pointer
         // into a backend.
         .fluxion_id = .{
-            .url = "git+https://github.com/kisstp2006/fluxion-id#5a45bef918dbc0149e2f4e7759eb2a5cdf335264",
-            .hash = "fluxion_id-0.2.1--9Hv-rMUBQBd1AAinOPMg9zvCuy4edjE0JzrzEthmJMG",
+            .url = "git+https://github.com/kisstp2006/fluxion-id#fae20ddf8bf1c4333b69966f88c1b9c5ed4afb52",
+            .hash = "fluxion_id-0.2.1--9Hv-lpKBQC0jdhMA4gUcf1w1IJXWtMwlj_d25CRVVlB",
         },
     },
     .paths = .{
