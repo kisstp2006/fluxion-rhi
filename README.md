@@ -384,6 +384,7 @@ than fails, and the `none` backend carries the validation tests everywhere.
 
 ```bash
 zig build test                  # run the test suite
+zig build bench                 # draws, state changes, uploads per backend (-- --out rhi.json)
 zig build example-web           # the WebGL backend, into zig-out/web
 zig build docs                  # generate API docs into zig-out/docs
 ```

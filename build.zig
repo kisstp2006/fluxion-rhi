@@ -52,6 +52,38 @@ pub fn build(b: *std.Build) void {
     const test_step = b.step("test", "Run the library test suite");
     test_step.dependOn(&run_tests.step);
 
+    // zig build bench [-- --out rhi.json --backend d3d12,vulkan]: draw calls,
+    // state changes, recording and uploads, timed on each backend that opens.
+    // Always optimised, the library and its dependencies with it: a debug
+    // build's timings say nothing.
+    const bench_optimize: std.lang.Optimize = if (optimize == .debug) .fast else optimize;
+    const bench_rhi = b.createModule(.{
+        .root_source_file = b.path("src/root.zig"),
+        .target = target,
+        .optimize = bench_optimize,
+        .imports = &.{
+            .{ .name = "fluxion_gl", .module = b.dependency("fluxion_gl", .{ .target = target, .optimize = bench_optimize }).module("fluxion_gl") },
+            .{ .name = "fluxion_d3d", .module = b.dependency("fluxion_d3d", .{ .target = target, .optimize = bench_optimize }).module("fluxion_d3d") },
+            .{ .name = "fluxion_vulkan", .module = b.dependency("fluxion_vulkan", .{ .target = target, .optimize = bench_optimize }).module("fluxion_vulkan") },
+            .{ .name = "fluxion_math", .module = b.dependency("fluxion_math", .{ .target = target, .optimize = bench_optimize }).module("fluxion_math") },
+            .{ .name = "fluxion_id", .module = b.dependency("fluxion_id", .{ .target = target, .optimize = bench_optimize }).module("fluxion_id") },
+            .{ .name = "fluxion_webgl", .module = b.dependency("fluxion_webgl", .{ .target = target, .optimize = bench_optimize }).module("fluxion_webgl") },
+        },
+        .link_libc = if (target.result.os.tag == .linux) true else null,
+    });
+    const bench = b.addExecutable(.{
+        .name = "fluxion-rhi-bench",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("bench/bench.zig"),
+            .target = target,
+            .optimize = bench_optimize,
+            .imports = &.{.{ .name = "fluxion_rhi", .module = bench_rhi }},
+        }),
+    });
+    const run_bench = b.addRunArtifact(bench);
+    run_bench.addPassthruArgs();
+    b.step("bench", "Time draw calls, state changes, recording and uploads on each backend").dependOn(&run_bench.step);
+
     // zig build docs -> zig-out/docs
     const docs_lib = b.addLibrary(.{
         .name = "fluxion-rhi",
