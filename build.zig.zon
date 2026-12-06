@@ -34,14 +34,14 @@
         // `Clip`: which clip space a device wants, so a projection is built
         // for the backend that was actually opened.
         .fluxion_math = .{
-            .url = "git+https://github.com/kisstp2006/fluxion-math#3e12667ebdf0a99269350b19272c6b97c0b5e963",
-            .hash = "fluxion_math-0.3.0-dfpZBTnCCAA0ZMzOjotFT1kwTIpSdK7Xgm9XZV0gf9of",
+            .url = "git+https://github.com/kisstp2006/fluxion-math#4694f66e19108d3c3481687ebbf0bbc04fb9293b",
+            .hash = "fluxion_math-0.3.0-dfpZBY9uCQCxLOnQMvhaWGjL2ts42QqVDeHXcyBviO_t",
         },
         // Generational handles: what a program holds instead of a pointer
         // into a backend.
         .fluxion_id = .{
-            .url = "git+https://github.com/kisstp2006/fluxion-id#fae20ddf8bf1c4333b69966f88c1b9c5ed4afb52",
-            .hash = "fluxion_id-0.2.1--9Hv-lpKBQC0jdhMA4gUcf1w1IJXWtMwlj_d25CRVVlB",
+            .url = "git+https://github.com/kisstp2006/fluxion-id#ade60239f5825dd33b7f71caf6b3aacf97775deb",
+            .hash = "fluxion_id-0.2.1--9Hv-pOyBQB7Sc-r0XdVgmAEMIg0sg2jkKAqzQ0QTK0-",
         },
     },
     .paths = .{
