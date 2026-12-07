@@ -1,165 +1,303 @@
-// SPDX-License-Identifier: BSD-2-Clause
+// SPDX-License-Identifier: BSL-1.0
 
 const std = @import("std");
+
+const c_flags: []const []const u8 = &.{ "-std=c11", "-Wall", "-Wextra", "-Werror" };
+const core_dir = "Code/RendererRHI/";
+const impl_dir = core_dir ++ "Implementation/";
+const test_dir = "UnitTests/RendererTest/RHI/";
+
+/// The device, its checks and the backend that draws nothing: built for
+/// every target.
+const core_sources: []const []const u8 = &.{
+    "fluxion_rhi_format.c",
+    "fluxion_rhi_pool.c",
+    "fluxion_rhi_device.c",
+    "fluxion_rhi_resources.c",
+    "fluxion_rhi_record.c",
+    "fluxion_rhi_validate.c",
+    "fluxion_rhi_timing.c",
+    "fluxion_rhi_readback.c",
+    "Null/fluxion_rhi_none.c",
+};
+
+/// What the OpenGL backend and the WebGL one share.
+const glcommon_source = "GLCommon/fluxion_rhi_glcommon.c";
+
+/// The GL rules of both APIs, built once for the two.
+const gl_rules_source = "GL/fluxion_rhi_gl_rules.c";
+
+/// The OpenGL backend: built once for each API it talks to.
+const gl_sources: []const []const u8 = &.{
+    "GL/fluxion_rhi_gl_device.c",
+    "GL/fluxion_rhi_gl_caps.c",
+    "GL/fluxion_rhi_gl_resources.c",
+    "GL/fluxion_rhi_gl_shaders.c",
+    "GL/fluxion_rhi_gl_submit.c",
+};
+
+/// The WebGL 2 backend: in a browser, and off one against Fluxion WebGL's stub for its tests.
+const webgl_sources: []const []const u8 = &.{
+    "WebGL/fluxion_rhi_webgl_device.c",
+    "WebGL/fluxion_rhi_webgl_resources.c",
+    "WebGL/fluxion_rhi_webgl_shaders.c",
+    "WebGL/fluxion_rhi_webgl_submit.c",
+};
+
+/// What Direct3D 11 and 12 share.
+const d3dcommon_source = "D3DCommon/fluxion_rhi_d3d.c";
+
+/// The Direct3D 11 backend, on Windows.
+const d3d11_sources: []const []const u8 = &.{
+    "D3D11/fluxion_rhi_d3d11_device.c",
+    "D3D11/fluxion_rhi_d3d11_resources.c",
+    "D3D11/fluxion_rhi_d3d11_shaders.c",
+    "D3D11/fluxion_rhi_d3d11_surface.c",
+    "D3D11/fluxion_rhi_d3d11_submit.c",
+};
+
+/// The Direct3D 12 backend, on Windows.
+const d3d12_sources: []const []const u8 = &.{
+    "D3D12/fluxion_rhi_d3d12_device.c",
+    "D3D12/fluxion_rhi_d3d12_queue.c",
+    "D3D12/fluxion_rhi_d3d12_resources.c",
+    "D3D12/fluxion_rhi_d3d12_shaders.c",
+    "D3D12/fluxion_rhi_d3d12_surface.c",
+    "D3D12/fluxion_rhi_d3d12_submit.c",
+};
+
+/// The Vulkan backend, wherever a loader can be opened.
+const vulkan_sources: []const []const u8 = &.{
+    "Vulkan/fluxion_rhi_vulkan_device.c",
+    "Vulkan/fluxion_rhi_vulkan_queue.c",
+    "Vulkan/fluxion_rhi_vulkan_resources.c",
+    "Vulkan/fluxion_rhi_vulkan_shaders.c",
+    "Vulkan/fluxion_rhi_vulkan_surface.c",
+    "Vulkan/fluxion_rhi_vulkan_submit.c",
+};
+
+/// Which backends beyond the null one a library is built with.
+const Backends = struct { gl: bool, webgl: bool, d3d: bool = false, vulkan: bool = false };
+
+/// A target's own: OpenGL and Vulkan where a native context can be, WebGL in
+/// a browser, Direct3D on Windows.
+fn backendsOf(target: std.Build.ResolvedTarget) Backends {
+    const wasm = target.result.cpu.arch.isWasm();
+    return .{ .gl = !wasm, .webgl = wasm, .d3d = target.result.os.tag == .windows, .vulkan = !wasm };
+}
 
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
+    // The core is always optimised: a Debug build of it says nothing.
+    const core_optimize: std.lang.Optimize = if (optimize == .debug) .fast else optimize;
+    const wasm = target.result.cpu.arch.isWasm();
 
-    const gl = b.dependency("fluxion_gl", .{ .target = target, .optimize = optimize });
-    const d3d = b.dependency("fluxion_d3d", .{ .target = target, .optimize = optimize });
-    const vulkan = b.dependency("fluxion_vulkan", .{ .target = target, .optimize = optimize });
-    const math = b.dependency("fluxion_math", .{ .target = target, .optimize = optimize });
-    const id = b.dependency("fluxion_id", .{ .target = target, .optimize = optimize });
-    const webgl = b.dependency("fluxion_webgl", .{ .target = target, .optimize = optimize });
+    const own = backendsOf(target);
+    const static = coreLibrary(b, target, core_optimize, "fluxion_rhi_static", .static, own);
+    const shared = coreLibrary(b, target, core_optimize, "fluxion_rhi", .dynamic, own);
+    const native = b.step("native", "Build the C core as a static and a shared library, with its headers");
+    native.dependOn(&b.addInstallArtifact(static, .{}).step);
+    if (!wasm) native.dependOn(&b.addInstallArtifact(shared, .{}).step);
+    b.getInstallStep().dependOn(native);
 
-    // The importable module. Consumers do:
-    //   const rhi = @import("fluxion_rhi");
-    const imports: []const std.Build.Module.Import = &.{
-        .{ .name = "fluxion_gl", .module = gl.module("fluxion_gl") },
-        // Imported on every target, analysed only on Windows: the module
-        // refuses to compile anywhere else, and `Device` never names it
-        // there.
-        .{ .name = "fluxion_d3d", .module = d3d.module("fluxion_d3d") },
-        .{ .name = "fluxion_vulkan", .module = vulkan.module("fluxion_vulkan") },
-        .{ .name = "fluxion_math", .module = math.module("fluxion_math") },
-        .{ .name = "fluxion_id", .module = id.module("fluxion_id") },
-        // A browser's WebGL on wasm, and a stub on every other target -
-        // which is what the WebGL backend's tests run against.
-        .{ .name = "fluxion_webgl", .module = webgl.module("fluxion_webgl") },
-    };
-    const mod = b.addModule("fluxion_rhi", .{
-        .root_source_file = b.path("src/root.zig"),
-        .target = target,
-        .optimize = optimize,
-        .imports = imports,
-    });
+    // zig build test: the C API from C, on the backend that needs no GPU.
+    const c_test_mod = b.createModule(.{ .target = target, .optimize = optimize, .link_libc = true });
+    includes(b, c_test_mod, own);
+    c_test_mod.addCSourceFile(.{ .file = b.path(test_dir ++ "native_c.c"), .flags = c_flags });
+    c_test_mod.linkLibrary(static);
+    const c_test = b.addExecutable(.{ .name = "fluxion-rhi-c-tests", .root_module = c_test_mod });
+    const run_c_test = b.addRunArtifact(c_test);
+    run_c_test.expectExitCode(0);
+    const test_step = b.step("test", "Run the C API tests, and build the core for a browser");
+    test_step.dependOn(&run_c_test.step);
 
-    // zig build test. On Linux with the C library: the system's Vulkan and
-    // OpenGL are opened with its `dlopen`, and without it every test that
-    // draws there would skip itself, as if the machine had no GPU.
-    const tests = b.addTest(.{
-        .name = "fluxion-rhi-tests",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/root.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = imports,
-            .link_libc = if (target.result.os.tag == .linux) true else null,
-        }),
-    });
-    const run_tests = b.addRunArtifact(tests);
-    const test_step = b.step("test", "Run the library test suite");
-    test_step.dependOn(&run_tests.step);
+    // The OpenGL backend's rules and books, and caps from a scripted driver.
+    if (own.gl) {
+        const gl_test_mod = b.createModule(.{ .target = target, .optimize = optimize, .link_libc = true });
+        includes(b, gl_test_mod, own);
+        gl_test_mod.addIncludePath(b.path(impl_dir));
+        gl_test_mod.addCSourceFile(.{ .file = b.path(test_dir ++ "gl_c.c"), .flags = c_flags });
+        gl_test_mod.linkLibrary(static);
+        const gl_test = b.addExecutable(.{ .name = "fluxion-rhi-gl-tests", .root_module = gl_test_mod });
+        const run_gl_test = b.addRunArtifact(gl_test);
+        run_gl_test.expectExitCode(0);
+        test_step.dependOn(&run_gl_test.step);
+    }
 
-    // zig build bench [-- --out rhi.json --backend d3d12,vulkan]: draw calls,
-    // state changes, recording and uploads, timed on each backend that opens.
-    // Always optimised, the library and its dependencies with it: a debug
-    // build's timings say nothing.
-    const bench_optimize: std.lang.Optimize = if (optimize == .debug) .fast else optimize;
-    const bench_rhi = b.createModule(.{
-        .root_source_file = b.path("src/root.zig"),
-        .target = target,
-        .optimize = bench_optimize,
-        .imports = &.{
-            .{ .name = "fluxion_gl", .module = b.dependency("fluxion_gl", .{ .target = target, .optimize = bench_optimize }).module("fluxion_gl") },
-            .{ .name = "fluxion_d3d", .module = b.dependency("fluxion_d3d", .{ .target = target, .optimize = bench_optimize }).module("fluxion_d3d") },
-            .{ .name = "fluxion_vulkan", .module = b.dependency("fluxion_vulkan", .{ .target = target, .optimize = bench_optimize }).module("fluxion_vulkan") },
-            .{ .name = "fluxion_math", .module = b.dependency("fluxion_math", .{ .target = target, .optimize = bench_optimize }).module("fluxion_math") },
-            .{ .name = "fluxion_id", .module = b.dependency("fluxion_id", .{ .target = target, .optimize = bench_optimize }).module("fluxion_id") },
-            .{ .name = "fluxion_webgl", .module = b.dependency("fluxion_webgl", .{ .target = target, .optimize = bench_optimize }).module("fluxion_webgl") },
-        },
-        .link_libc = if (target.result.os.tag == .linux) true else null,
-    });
-    const bench = b.addExecutable(.{
-        .name = "fluxion-rhi-bench",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("bench/bench.zig"),
-            .target = target,
-            .optimize = bench_optimize,
-            .imports = &.{.{ .name = "fluxion_rhi", .module = bench_rhi }},
-        }),
-    });
+    // The WebGL backend against Fluxion WebGL's recording stub: what it said
+    // to the page, and what it worked out before it did.
+    if (!target.result.cpu.arch.isWasm()) {
+        const stubbed: Backends = .{ .gl = false, .webgl = true };
+        const webgl_test_mod = b.createModule(.{ .target = target, .optimize = optimize, .link_libc = true });
+        includes(b, webgl_test_mod, stubbed);
+        webgl_test_mod.addIncludePath(b.path(impl_dir));
+        webgl_test_mod.addCSourceFile(.{ .file = b.path(test_dir ++ "webgl_c.c"), .flags = c_flags });
+        webgl_test_mod.linkLibrary(coreLibrary(b, target, optimize, "fluxion_rhi_webgl_stub", .static, stubbed));
+        const webgl_test = b.addExecutable(.{ .name = "fluxion-rhi-webgl-tests", .root_module = webgl_test_mod });
+        const run_webgl_test = b.addRunArtifact(webgl_test);
+        run_webgl_test.expectExitCode(0);
+        test_step.dependOn(&run_webgl_test.step);
+    }
+
+    // The Direct3D backends' rules: readback, formats, state, the HLSL key, caps.
+    if (own.d3d) {
+        const d3d_test_mod = b.createModule(.{ .target = target, .optimize = optimize, .link_libc = true });
+        includes(b, d3d_test_mod, own);
+        d3d_test_mod.addIncludePath(b.path(impl_dir));
+        d3d_test_mod.addCSourceFile(.{ .file = b.path(test_dir ++ "d3d_c.c"), .flags = c_flags });
+        d3d_test_mod.linkLibrary(static);
+        const d3d_test = b.addExecutable(.{ .name = "fluxion-rhi-d3d-tests", .root_module = d3d_test_mod });
+        const run_d3d_test = b.addRunArtifact(d3d_test);
+        run_d3d_test.expectExitCode(0);
+        test_step.dependOn(&run_d3d_test.step);
+    }
+
+    // zig build test-gpu: every backend this machine has, drawing for real.
+    const gpu_mod = b.createModule(.{ .target = target, .optimize = optimize, .link_libc = true });
+    includes(b, gpu_mod, own);
+    gpu_mod.addIncludePath(b.path("Tools/Common"));
+    gpu_mod.addCSourceFile(.{ .file = b.path(test_dir ++ "gpu_c.c"), .flags = c_flags });
+    gpu_mod.linkLibrary(static);
+    if (target.result.os.tag == .windows) for ([_][]const u8{ "user32", "gdi32", "opengl32" }) |lib| gpu_mod.linkSystemLibrary(lib, .{});
+    const gpu_test = b.addExecutable(.{ .name = "fluxion-rhi-gpu-tests", .root_module = gpu_mod });
+    const run_gpu_test = b.addRunArtifact(gpu_test);
+    run_gpu_test.expectExitCode(0);
+    b.step("test-gpu", "Run each backend this machine has on its GPU").dependOn(&run_gpu_test.step);
+
+    // zig build bench [-- --out rhi.json]: draws, state changes, recording
+    // and uploads on every backend this machine opens.
+    const bench_mod = b.createModule(.{ .target = target, .optimize = core_optimize, .link_libc = true });
+    includes(b, bench_mod, own);
+    bench_mod.addIncludePath(b.path("Tools/Common"));
+    bench_mod.addCSourceFile(.{ .file = b.path("Tools/Bench/bench.c"), .flags = c_flags });
+    bench_mod.linkLibrary(static);
+    if (target.result.os.tag == .windows) for ([_][]const u8{ "user32", "gdi32", "opengl32" }) |lib| bench_mod.linkSystemLibrary(lib, .{});
+    const bench = b.addExecutable(.{ .name = "fluxion-rhi-bench", .root_module = bench_mod });
     const run_bench = b.addRunArtifact(bench);
     run_bench.addPassthruArgs();
-    b.step("bench", "Time draw calls, state changes, recording and uploads on each backend").dependOn(&run_bench.step);
+    b.step("bench", "Time draws, state changes, recording and uploads on each backend").dependOn(&run_bench.step);
 
-    // zig build docs -> zig-out/docs
-    const docs_lib = b.addLibrary(.{
-        .name = "fluxion-rhi",
-        .root_module = mod,
-    });
-    const install_docs = b.addInstallDirectory(.{
-        .source_dir = docs_lib.getEmittedDocs(),
-        .install_dir = .prefix,
-        .install_subdir = "docs",
-    });
-    const docs_step = b.step("docs", "Generate API documentation into zig-out/docs");
-    docs_step.dependOn(&install_docs.step);
+    // zig build test-c3: the C3 module's tests, against the static library.
+    const c3c = b.option([]const u8, "c3c", "Path to the C3 compiler (c3c)") orelse "c3c";
+    const c3 = b.addSystemCommand(&.{ c3c, "compile-test", "--test-quiet" });
+    c3.addFileArg2(b.path(core_dir ++ "C3/fluxion_rhi.c3"), .{ .make_absolute = true });
+    c3.addFileArg2(b.path(test_dir ++ "fluxion_rhi_test.c3"), .{ .make_absolute = true });
+    c3.addArg("-l");
+    c3.addFileArg2(static.getEmittedBin(), .{ .make_absolute = true });
+    if (target.result.os.tag == .windows) c3.addArgs(&.{ "-l", "kernel32" });
+    c3.addArg("--obj-out");
+    _ = c3.addOutputDirectoryArg2("c3-obj", .{ .make_absolute = true });
+    c3.addArg("-o");
+    _ = c3.addOutputFileArg2("fluxion-rhi-c3-tests", .{ .make_absolute = true });
+    const c3_scratch = b.addWriteFiles();
+    _ = c3_scratch.add("README", "c3c working directory");
+    c3.setCwd(c3_scratch.getDirectory());
+    b.step("test-c3", "Run the C3 module's tests").dependOn(&c3.step);
 
-    // -------------------------------------------------------------------
-    // The web
-    // -------------------------------------------------------------------
+    // zig build test-managed: the C# layer against the shared library.
+    const dotnet = b.option([]const u8, "dotnet", "Path to the .NET SDK's dotnet") orelse "dotnet";
+    const managed = b.addSystemCommand(&.{ dotnet, "run", "--project" });
+    managed.addFileArg(b.path(test_dir ++ "Fluxion.Rhi.Tests/Fluxion.Rhi.Tests.csproj"));
+    managed.addArgs(&.{ "--configuration", "Release" });
+    managed.addDirectoryArg2(shared.getEmittedBin().dirname(), .{ .prefix = "--property:FluxionRhiNativeDir=", .make_absolute = true });
+    b.step("test-managed", "Run the C# layer's tests (.NET 10)").dependOn(&managed.step);
+    for ([_]std.Target.Os.Tag{ .freestanding, .wasi }) |os| {
+        const page = b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = os });
+        test_step.dependOn(&coreLibrary(b, page, .small, "fluxion_rhi_page", .static, backendsOf(page)).step);
+    }
+}
 
-    // The library again, built for a browser and drawing through the WebGL
-    // backend, with a page and fluxion-webgl's glue around it. Nothing in it
-    // is lazy, and the suite builds it, because that is what compiles the
-    // backend for the target it exists for, rather than only against the stub.
-    // (The examples that draw in a window, which need other libraries, are in
-    // `fluxion-examples`.)
-    const wasm_target = b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = .freestanding });
-    const wasm_webgl = b.dependency("fluxion_webgl", .{ .target = wasm_target, .optimize = optimize });
-    const wasm_math = b.dependency("fluxion_math", .{ .target = wasm_target, .optimize = optimize });
-    const wasm_id = b.dependency("fluxion_id", .{ .target = wasm_target, .optimize = optimize });
-    const wasm_rhi = b.createModule(.{
-        .root_source_file = b.path("src/root.zig"),
-        .target = wasm_target,
-        .optimize = optimize,
-        // No fluxion-gl and no fluxion-d3d: neither backend is analysed on
-        // wasm, so neither is asked for.
-        .imports = &.{
-            .{ .name = "fluxion_math", .module = wasm_math.module("fluxion_math") },
-            .{ .name = "fluxion_id", .module = wasm_id.module("fluxion_id") },
-            .{ .name = "fluxion_webgl", .module = wasm_webgl.module("fluxion_webgl") },
-        },
-    });
-    const web = b.addExecutable(.{
-        .name = "rhi-web",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("examples/web.zig"),
-            .target = wasm_target,
-            .optimize = optimize,
-            .imports = &.{
-                .{ .name = "fluxion_rhi", .module = wasm_rhi },
-                .{ .name = "fluxion_webgl", .module = wasm_webgl.module("fluxion_webgl") },
-            },
-        }),
-    });
-    // What makes an executable a module a page can instantiate: no `main`,
-    // the exports kept rather than dropped, and memory of its own.
-    web.entry = .disabled;
-    web.rdynamic = true;
-    web.import_memory = false;
-    test_step.dependOn(&web.step);
+/// The headers the core and everything over it include: its own and the
+/// Fluxion Foundation's, with its stand-ins for a C library where a browser
+/// build has none; Fluxion GL's and Fluxion Dyn's for OpenGL; Fluxion WebGL's
+/// for WebGL.
+fn includes(b: *std.Build, m: *std.Build.Module, backends: Backends) void {
+    m.addIncludePath(b.path(core_dir));
+    if (backends.gl) {
+        const gl = b.dependency("fluxion_gl", .{});
+        m.addIncludePath(gl.path("Code/RendererGL"));
+        m.addIncludePath(gl.path("Code/RendererGL/Implementation"));
+    }
+    if (backends.gl or backends.d3d or backends.vulkan) m.addIncludePath(b.dependency("fluxion_dyn", .{}).path("Code/Foundation/System"));
+    if (backends.d3d) m.addIncludePath(b.dependency("fluxion_d3d", .{}).path("Code/RendererD3D"));
+    if (backends.vulkan) {
+        const vulkan = b.dependency("fluxion_vulkan", .{});
+        m.addIncludePath(vulkan.path("Code/RendererVulkan"));
+        m.addIncludePath(vulkan.path("Code/RendererVulkan/Implementation"));
+        m.addIncludePath(vulkan.builder.dependency("vulkan_headers", .{}).path("include"));
+    }
+    if (backends.webgl) m.addIncludePath(b.dependency("fluxion_webgl", .{}).path("Code/RendererWebGL"));
+    const foundation = b.dependency("fluxion_foundation", .{});
+    m.addIncludePath(foundation.path("Code/Foundation/Basics"));
+    m.addIncludePath(foundation.path("Code/Foundation/Testing"));
+    const target = m.resolved_target.?;
+    if (target.result.os.tag == .freestanding) m.addIncludePath(foundation.path("Code/Foundation/Basics/freestanding"));
+}
 
-    const web_step = b.step("example-web", "The WebGL backend in a browser: built into zig-out/web, to be served from there");
-    web_step.dependOn(&b.addInstallArtifact(web, .{ .dest_dir = .{ .override = .{ .custom = "web" } } }).step);
-    web_step.dependOn(&b.addInstallFile(b.path("examples/web/index.html"), "web/index.html").step);
-    // The glue is fluxion-webgl's, and comes from there rather than being
-    // copied into this repository to drift - asked for by the name that
-    // package gives it, not by where it keeps the file.
-    web_step.dependOn(&b.addInstallFile(webgl.namedLazyPath("glue"), "web/fluxion-webgl.js").step);
-
-    // And its tests, on the host against the stub, with the library's.
-    const web_host = b.createModule(.{
-        .root_source_file = b.path("examples/web.zig"),
-        .target = target,
-        .optimize = optimize,
-        .imports = &.{
-            .{ .name = "fluxion_rhi", .module = mod },
-            .{ .name = "fluxion_webgl", .module = webgl.module("fluxion_webgl") },
-        },
-    });
-    const web_tests = b.addTest(.{ .name = "fluxion-rhi-web-tests", .root_module = web_host });
-    test_step.dependOn(&b.addRunArtifact(web_tests).step);
+fn coreLibrary(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    optimize: std.lang.Optimize,
+    name: []const u8,
+    linkage: std.builtin.LinkMode,
+    backends: Backends,
+) *std.Build.Step.Compile {
+    const shared = linkage == .dynamic;
+    const m = b.createModule(.{ .target = target, .optimize = optimize, .link_libc = target.result.os.tag != .freestanding, .pic = true });
+    includes(b, m, backends);
+    var flags: std.ArrayList([]const u8) = .empty;
+    flags.appendSlice(b.allocator, c_flags) catch @panic("OOM");
+    if (shared) flags.appendSlice(b.allocator, &.{ "-DFX_RHI_SHARED", "-DFX_RHI_BUILD" }) catch @panic("OOM");
+    if (backends.gl or backends.webgl) m.addCSourceFile(.{ .file = b.path(impl_dir ++ glcommon_source), .flags = flags.items });
+    if (backends.gl) {
+        flags.append(b.allocator, "-DFX_RHI_WITH_GL") catch @panic("OOM");
+        m.addCSourceFile(.{ .file = b.path(impl_dir ++ gl_rules_source), .flags = flags.items });
+        // Android has ES alone, under the GL backend's name.
+        const apis: []const [2][]const u8 = if (target.result.abi.isAndroid())
+            &.{.{ "-DFX_RHI_GL_ES=1", "-DFX_RHI_GL_PREFIX=fx_rhi__gl_" }}
+        else
+            &.{ .{ "-DFX_RHI_GL_ES=0", "-DFX_RHI_GL_PREFIX=fx_rhi__gl_" }, .{ "-DFX_RHI_GL_ES=1", "-DFX_RHI_GL_PREFIX=fx_rhi__gles_" } };
+        for (apis) |api| {
+            const api_flags = std.mem.concat(b.allocator, []const u8, &.{ flags.items, &api }) catch @panic("OOM");
+            m.addCSourceFiles(.{ .root = b.path(impl_dir), .files = gl_sources, .flags = api_flags });
+        }
+        // The tables and their loader travel inside: one library to link.
+        m.addCSourceFile(.{ .file = b.dependency("fluxion_gl", .{}).path("Code/RendererGL/Implementation/fluxion_gl.c"), .flags = c_flags });
+    }
+    if (backends.d3d) {
+        flags.appendSlice(b.allocator, &.{ "-DFX_RHI_WITH_D3D11", "-DFX_RHI_WITH_D3D12" }) catch @panic("OOM");
+        m.addCSourceFiles(.{ .root = b.path(impl_dir), .files = &.{d3dcommon_source}, .flags = flags.items });
+        m.addCSourceFiles(.{ .root = b.path(impl_dir), .files = d3d11_sources, .flags = flags.items });
+        m.addCSourceFiles(.{ .root = b.path(impl_dir), .files = d3d12_sources, .flags = flags.items });
+        m.addCSourceFile(.{ .file = b.dependency("fluxion_d3d", .{}).path("Code/RendererD3D/Implementation/fluxion_d3d.c"), .flags = c_flags });
+    }
+    if (backends.vulkan) {
+        flags.append(b.allocator, "-DFX_RHI_WITH_VULKAN") catch @panic("OOM");
+        m.addCSourceFiles(.{ .root = b.path(impl_dir), .files = vulkan_sources, .flags = flags.items });
+        m.addCSourceFile(.{ .file = b.dependency("fluxion_vulkan", .{}).path("Code/RendererVulkan/Implementation/fluxion_vulkan.c"), .flags = c_flags });
+    }
+    // The loader the GL tables, the Direct3D DLLs and Vulkan are opened through, inside.
+    if (backends.gl or backends.d3d or backends.vulkan) {
+        m.addCSourceFile(.{ .file = b.dependency("fluxion_dyn", .{}).path("Code/Foundation/System/Implementation/fluxion_dyn.c"), .flags = c_flags });
+        if (target.result.os.tag == .windows) m.linkSystemLibrary("kernel32", .{});
+    }
+    if (backends.webgl) {
+        flags.append(b.allocator, "-DFX_RHI_WITH_WEBGL") catch @panic("OOM");
+        m.addCSourceFiles(.{ .root = b.path(impl_dir), .files = webgl_sources, .flags = flags.items });
+        // Its helpers travel inside; its calls are the page's imports, or off a browser the stub.
+        const webgl = b.dependency("fluxion_webgl", .{});
+        m.addCSourceFile(.{ .file = webgl.path("Code/RendererWebGL/Implementation/fluxion_webgl.c"), .flags = c_flags });
+        if (!target.result.cpu.arch.isWasm())
+            m.addCSourceFile(.{ .file = webgl.path("Code/RendererWebGL/Implementation/NoImpl/fluxion_webgl_stub.c"), .flags = c_flags });
+    }
+    m.addCSourceFiles(.{ .root = b.path(impl_dir), .files = core_sources, .flags = flags.items });
+    const lib = b.addLibrary(.{ .name = name, .linkage = linkage, .root_module = m });
+    // Its stack probes (__chkstk_ms on Windows) come from compiler-rt, which a
+    // C3 or C program linking the static library would not otherwise have.
+    if (!shared) lib.bundle_compiler_rt = true;
+    inline for (.{ "fluxion_rhi.h", "fluxion_rhi_backend.h" }) |header|
+        lib.installHeader(b.path(core_dir ++ header), header);
+    lib.installHeader(b.dependency("fluxion_foundation", .{}).path("Code/Foundation/Basics/fluxion_basics.h"), "fluxion_basics.h");
+    return lib;
 }

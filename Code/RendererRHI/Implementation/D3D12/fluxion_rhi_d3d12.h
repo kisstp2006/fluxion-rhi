@@ -1,0 +1,290 @@
+/* SPDX-License-Identifier: BSL-1.0 */
+/* The Direct3D 12 backend, inside: feature level 11.0, one direct queue.
+ *
+ * A mesh lives on the card, what is written every frame in upload heap. A
+ * buffer that is not dynamic is copied into a default-heap buffer through the
+ * open list; one written too often (RESTLESS times) moves to upload heap. An
+ * upload-heap buffer is mapped for its life, and one the GPU may still read
+ * is written into another version that starts as its CPU copy, the way a
+ * Direct3D 11 driver renames a buffer written with discard.
+ *
+ * One root signature for every pipeline: a root CBV per uniform slot, one
+ * table of textures and one of samplers. Every texture's view and sampler's
+ * descriptor is written once into a heap shaders do not see; a draw whose
+ * textures or samplers changed copies its table, in one call, into the next
+ * part of a shader-visible ring.
+ *
+ * Recordings in flight: a submit, an upload or a readback records into the
+ * next of D3D12_SLOTS slots (an allocator, its part of the rings and an
+ * upload arena), executes and signals without waiting; a slot is waited for
+ * only when it comes round again. What the GPU may still use is released once
+ * the fence passes it. One list a frame: it is executed when something needs
+ * it done (a present, a readback, a surface's end) or after D3D12_MAX_LISTS
+ * submits. A texture's state is kept on the CPU, as the queue runs lists in
+ * order: sampled between submits, and a pass, a write or a read moves it and
+ * moves it back. Chains of levels are drawn, each from the one above. */
+#ifndef FLUXION_RHI_D3D12_H
+#define FLUXION_RHI_D3D12_H
+
+/* Methods that return a struct (a heap's first handle) as inline functions,
+ * which pass it back the way the Windows ABI does. */
+#define WIDL_C_INLINE_WRAPPERS
+#include "../D3DCommon/fluxion_rhi_d3d.h"
+#include <d3d12.h>
+#include <dxgi1_4.h>
+
+#include "../fluxion_rhi_readback.h"
+#include "../fluxion_rhi_timing.h"
+
+static const GUID fx_rhi_iid_d3d12_resource = {0x696442be, 0xa72e, 0x4059, {0xbc, 0x79, 0x5b, 0x5c, 0x98, 0x04, 0x0f, 0xad}};
+static const GUID fx_rhi_iid_d3d12_allocator = {0x6102dee4, 0xaf59, 0x4b09, {0xb9, 0x99, 0xb4, 0x4d, 0x73, 0xf0, 0x9b, 0x24}};
+static const GUID fx_rhi_iid_d3d12_list = {0x5b160d0f, 0xac1b, 0x4185, {0x8b, 0xa8, 0xb3, 0xae, 0x42, 0xa5, 0xa4, 0x55}};
+static const GUID fx_rhi_iid_d3d12_fence = {0x0a753dcf, 0xc4d8, 0x4b91, {0xad, 0xf6, 0xbe, 0x5a, 0x60, 0xd9, 0x5a, 0x76}};
+static const GUID fx_rhi_iid_d3d12_root_signature = {0xc54a6b66, 0x72df, 0x4ee8, {0x8b, 0xe5, 0xa9, 0x46, 0xa1, 0x42, 0x92, 0x14}};
+static const GUID fx_rhi_iid_d3d12_heap = {0x8efb471d, 0x616c, 0x4f49, {0x90, 0xf7, 0x12, 0x7b, 0xb7, 0x63, 0xfa, 0x51}};
+static const GUID fx_rhi_iid_d3d12_pipeline = {0x765a30f3, 0xf624, 0x4c6f, {0xa8, 0x28, 0xac, 0xe9, 0x48, 0x62, 0x24, 0x45}};
+static const GUID fx_rhi_iid_d3d12_query_heap = {0x0d9658ae, 0xed45, 0x469e, {0xa6, 0x1d, 0x97, 0x0e, 0xc5, 0x83, 0xca, 0xb4}};
+static const GUID fx_rhi_iid_swap_chain3 = {0x94d99bdb, 0xf1f8, 0x4ab0, {0xb2, 0x36, 0x7d, 0xa0, 0x17, 0x0e, 0xda, 0xb1}};
+
+enum {
+    D3D12_VERTEX_SLOTS = 8,
+    D3D12_ATTRIBUTES = 16,
+    D3D12_UNIFORM_SLOTS = 12,              /* b0..b11: two words each of the root's 64 */
+    D3D12_TEXTURE_SLOTS = FX_RHI_MAX_TEXTURE_SLOTS,
+    D3D12_ROOT_TEXTURES = D3D12_UNIFORM_SLOTS,
+    D3D12_ROOT_SAMPLERS = D3D12_UNIFORM_SLOTS + 1,
+    D3D12_SRV_DESCRIPTORS = 4096,          /* a heap cannot grow: textures alive at once */
+    D3D12_SAMPLER_DESCRIPTORS = 256,
+    D3D12_RTV_DESCRIPTORS = 256,
+    D3D12_DSV_DESCRIPTORS = 64,
+    D3D12_PASS_RTVS = FX_RHI_MAX_COLOR_ATTACHMENTS, /* the first RTVs: a pass's other levels and layers */
+    D3D12_MIP_RTV = D3D12_PASS_RTVS,       /* then the one a level of a chain is drawn into */
+    D3D12_FIRST_RTV = D3D12_MIP_RTV + 1,
+    D3D12_PASS_DSV = 0,                    /* a pass's depth at another level or layer */
+    D3D12_FIRST_DSV = 1,
+    D3D12_NULL_SRV = 0,                    /* what an empty table slot reads */
+    D3D12_SCRATCH_SRV = 1,                 /* the level a chain is drawn from */
+    D3D12_FIRST_SRV = 2,
+    D3D12_PLAIN_SAMPLER = 0,
+    D3D12_MIP_SAMPLER = 1,                 /* linear, clamped: what a level is filtered down with */
+    D3D12_FIRST_SAMPLER = 2,
+    D3D12_SLOTS = 4,
+    D3D12_RING_SRVS = 65536 / D3D12_SLOTS,
+    D3D12_RING_SAMPLERS = 2048 / D3D12_SLOTS, /* a visible sampler heap holds 2048 */
+    D3D12_MAX_LISTS = 64,
+    D3D12_RESTLESS = 8,
+    D3D12_ARENA = 1 << 20,                 /* a slot's upload arena, at least */
+};
+
+/* One copy of an upload-heap buffer's memory, mapped for its life, and the
+ * fence value of the last list that read it. */
+typedef struct d3d12_version {
+    ID3D12Resource *resource;
+    uint8_t *mapped;
+    D3D12_GPU_VIRTUAL_ADDRESS address;
+    uint64_t busy;
+} d3d12_version;
+
+typedef struct d3d12_buffer {
+    d3d12_version current;       /* a local buffer's is the local resource */
+    d3d12_version *spare;
+    uint32_t spare_count, spare_capacity;
+    uint8_t *shadow;             /* its bytes on the CPU, which a new version starts as */
+    size_t written;              /* how far anything was written: a version copies no further */
+    uint32_t size;
+    ID3D12Resource *local;       /* in the card's memory, or NULL */
+    D3D12_RESOURCE_STATES reading; /* what a draw reads a local one as */
+    uint32_t rewrites;
+} d3d12_buffer;
+
+typedef struct d3d12_texture {
+    ID3D12Resource *resource;
+    fx_rhi_dimension dimension;
+    uint32_t width, height, layers, mip_levels, samples; /* layers: an array's, a cube's six, a volume's slices */
+    fx_rhi_format format;
+    DXGI_FORMAT view;            /* what its views and copies say: colour, or depth's own */
+    bool volume, arrayed;        /* arrayed: an array or a cube */
+    bool readable;               /* a depth texture sampled too */
+    uint32_t srv_index;
+    D3D12_CPU_DESCRIPTOR_HANDLE srv;
+    int32_t rtv_index, dsv_index; /* -1: none */
+    D3D12_CPU_DESCRIPTOR_HANDLE rtv, dsv;
+    D3D12_RESOURCE_STATES state, rest; /* where the open list left it; where it waits */
+} d3d12_texture;
+
+typedef struct d3d12_sampler { uint32_t index; D3D12_CPU_DESCRIPTOR_HANDLE cpu; } d3d12_sampler;
+
+/* The bytecode, which a pipeline state reads only while it is made. */
+typedef struct d3d12_shader { fx_rhi_hlsl_code vertex, pixel; } d3d12_shader;
+
+typedef struct d3d12_pipeline {
+    ID3D12PipelineState *pso;
+    D3D_PRIMITIVE_TOPOLOGY topology;
+    UINT strides[D3D12_VERTEX_SLOTS];
+    uint32_t buffer_count;
+} d3d12_pipeline;
+
+typedef struct d3d12_surface {
+    IDXGISwapChain3 *chain;
+    ID3D12Resource *back_buffers[2];
+    int32_t rtv_index[2];        /* in the device's RTV heap; -1: none */
+    D3D12_CPU_DESCRIPTOR_HANDLE rtvs[2];
+    uint32_t width, height, flags;
+} d3d12_surface;
+
+/* Where a colour attachment's samples go when its pass ends. */
+typedef struct d3d12_resolve { d3d12_texture *texture; ID3D12Resource *resource; DXGI_FORMAT format; } d3d12_resolve;
+
+/* What the open pass draws into. A colour's resource is its back buffer's
+ * (texture NULL) or its texture's. */
+typedef struct d3d12_target {
+    uint32_t count;
+    D3D12_CPU_DESCRIPTOR_HANDLE rtvs[FX_RHI_MAX_COLOR_ATTACHMENTS];
+    ID3D12Resource *resources[FX_RHI_MAX_COLOR_ATTACHMENTS];
+    d3d12_texture *textures[FX_RHI_MAX_COLOR_ATTACHMENTS];
+    d3d12_resolve resolves[FX_RHI_MAX_COLOR_ATTACHMENTS];
+    bool has_dsv;
+    D3D12_CPU_DESCRIPTOR_HANDLE dsv;
+    d3d12_texture *depth;
+    uint32_t width, height;
+} d3d12_target;
+
+/* One recording on its way: its allocator, the fence value its execute
+ * signalled (0: none), and the upload arena its copies read from. */
+typedef struct d3d12_slot {
+    ID3D12CommandAllocator *allocator;
+    uint64_t value;
+    ID3D12Resource *arena;
+    uint8_t *arena_mapped;
+    uint64_t arena_size, arena_used;
+} d3d12_slot;
+
+typedef struct d3d12_grave { uint64_t value; IUnknown *what; } d3d12_grave;
+
+/* A free list over one of the fixed heaps. */
+typedef struct d3d12_slots {
+    uint32_t next, limit, free_count;
+    uint32_t *free;
+} d3d12_slots;
+
+/* A part of the slot's arena, or a staging buffer of its own. */
+typedef struct d3d12_staging { ID3D12Resource *resource; uint64_t offset; uint8_t *mapped; } d3d12_staging;
+
+typedef struct d3d12_device {
+    fx_rhi_dxgi dxgi;
+    fx_d3d_d3d12 lib;
+    fx_rhi_hlsl hlsl;
+    ID3D12Device *device;
+    ID3D12CommandQueue *queue;
+    ID3D12GraphicsCommandList *list;
+    d3d12_slot slots[D3D12_SLOTS];
+    uint32_t at;
+    ID3D12Fence *fence;
+    uint64_t fence_value, completed;
+    d3d12_grave *graves;
+    uint32_t grave_count, grave_capacity;
+    d3d12_buffer **used;         /* bound by the submit being recorded */
+    uint32_t used_count, used_capacity;
+    uint32_t lists;
+    bool recording, debug;
+    char renderer[128];
+    fx_rhi_caps caps;
+
+    ID3D12RootSignature *root;
+    ID3D12DescriptorHeap *srv_heap, *sampler_heap, *rtv_heap, *dsv_heap, *ring_srv_heap, *ring_sampler_heap;
+    UINT srv_step, sampler_step, rtv_step, dsv_step;
+    D3D12_CPU_DESCRIPTOR_HANDLE srv_start, sampler_start, rtv_start, dsv_start, ring_srv_cpu, ring_sampler_cpu;
+    D3D12_GPU_DESCRIPTOR_HANDLE ring_srv_gpu, ring_sampler_gpu;
+    d3d12_slots srv_slots, sampler_slots, rtv_slots, dsv_slots;
+    uint32_t ring_srv_used, ring_sampler_used;
+
+    /* Chains of levels: the shader made the first time, a pipeline a format. */
+    fx_rhi_hlsl_code mip_vertex, mip_pixel, mip_layered;
+    ID3D12PipelineState *mip_pipelines[FX_RHI_FORMAT_COUNT][2];
+
+    /* What readbacks land in, kept and grown: one at a time, as each waits. */
+    ID3D12Resource *landing;
+    uint64_t landing_size;
+
+    ID3D12QueryHeap *query_heap;
+    ID3D12Resource *query_landing;
+    double ns_per_tick;
+    fx_rhi_timing_ring timing;
+    uint64_t timing_done[FX_RHI_TIMING_SETS];
+
+    /* Per submit, kept so a recording that runs out of ring goes on. */
+    d3d12_pipeline *pipeline;
+    D3D12_VERTEX_BUFFER_VIEW vertex_views[D3D12_VERTEX_SLOTS];
+    D3D12_VERTEX_BUFFER_VIEW said_views[D3D12_VERTEX_SLOTS];
+    uint32_t said_view_count;
+    bool bindings_dirty;
+    D3D12_INDEX_BUFFER_VIEW index_view;
+    D3D12_GPU_VIRTUAL_ADDRESS uniforms[D3D12_UNIFORM_SLOTS];
+    D3D12_CPU_DESCRIPTOR_HANDLE textures[D3D12_TEXTURE_SLOTS], samplers[D3D12_TEXTURE_SLOTS];
+    bool textures_dirty, samplers_dirty;
+    bool in_pass;
+    d3d12_target target;
+    D3D12_VIEWPORT viewport;
+    D3D12_RECT scissor;
+} d3d12_device;
+
+#define D3D12_RELEASE(object) ((object) ? (void)IUnknown_Release((IUnknown *)(object)) : (void)0)
+
+/* D3D12CalcSubresource: a volume is one array element whatever its depth. */
+static inline UINT d3d12_subresource(const d3d12_texture *t, uint32_t mip, uint32_t layer) { return mip + (t->volume ? 0 : layer * t->mip_levels); }
+
+static inline D3D12_CPU_DESCRIPTOR_HANDLE d3d12_at(D3D12_CPU_DESCRIPTOR_HANDLE start, uint32_t index, UINT step) {
+    start.ptr += (SIZE_T)index * step;
+    return start;
+}
+
+/* Queue (fluxion_rhi_d3d12_queue.c). */
+fx_rhi_result fx_rhi__d3d12_begin_recording(d3d12_device *d);
+fx_rhi_result fx_rhi__d3d12_execute(d3d12_device *d);
+fx_rhi_result fx_rhi__d3d12_flush(d3d12_device *d);
+fx_rhi_result fx_rhi__d3d12_wait_for(d3d12_device *d, uint64_t value);
+void fx_rhi__d3d12_wait_idle(d3d12_device *d);
+void fx_rhi__d3d12_collect(d3d12_device *d);
+void fx_rhi__d3d12_bury(d3d12_device *d, void *what);
+void fx_rhi__d3d12_transition(d3d12_device *d, d3d12_texture *t, D3D12_RESOURCE_STATES to);
+void fx_rhi__d3d12_barrier(d3d12_device *d, ID3D12Resource *resource, UINT subresource, D3D12_RESOURCE_STATES from, D3D12_RESOURCE_STATES to);
+void fx_rhi__d3d12_abandon(d3d12_device *d);
+fx_rhi_result fx_rhi__d3d12_staging(d3d12_device *d, uint64_t size, uint64_t alignment, d3d12_staging *out);
+fx_rhi_result fx_rhi__d3d12_mapped_upload(d3d12_device *d, uint64_t size, ID3D12Resource **out, uint8_t **mapped);
+fx_rhi_result fx_rhi__d3d12_committed_buffer(d3d12_device *d, D3D12_HEAP_TYPE heap, uint64_t size, D3D12_RESOURCE_STATES state, ID3D12Resource **out);
+bool fx_rhi__d3d12_take(d3d12_slots *slots, uint32_t *index);
+void fx_rhi__d3d12_give(d3d12_slots *slots, uint32_t index);
+
+/* Across the other files. */
+void fx_rhi__d3d12_end_target(d3d12_device *d);
+void fx_rhi__d3d12_write_rtv(d3d12_device *d, const d3d12_texture *t, uint32_t mip, uint32_t layer, D3D12_CPU_DESCRIPTOR_HANDLE at);
+void fx_rhi__d3d12_write_dsv(d3d12_device *d, const d3d12_texture *t, uint32_t mip, uint32_t layer, D3D12_CPU_DESCRIPTOR_HANDLE at);
+void fx_rhi__d3d12_use(d3d12_device *d, d3d12_buffer *b);
+fx_rhi_result fx_rhi__d3d12_mip_pipeline(d3d12_device *d, fx_rhi_format format, bool layered, ID3D12PipelineState **out);
+UINT fx_rhi__d3d12_format_bits(ID3D12Device *device, DXGI_FORMAT format);
+
+#define D3D12_SAMPLED (D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)
+
+/* The vtable's. */
+fx_rhi_result fx_rhi__d3d12_create_buffer(void *impl, const fx_rhi_buffer_desc *desc, void **native);
+void fx_rhi__d3d12_destroy_buffer(void *impl, void *native);
+fx_rhi_result fx_rhi__d3d12_update_buffer(void *impl, void *native, size_t offset, const void *bytes, size_t size);
+fx_rhi_result fx_rhi__d3d12_create_texture(void *impl, const fx_rhi_texture_desc *desc, void **native);
+void fx_rhi__d3d12_destroy_texture(void *impl, void *native);
+fx_rhi_result fx_rhi__d3d12_write_texture(void *impl, void *native, const fx_rhi_texture_entry *entry, const fx_rhi_texture_region *region,
+                                          const void *bytes, size_t row_pitch, size_t slice_pitch);
+fx_rhi_result fx_rhi__d3d12_read_texture(void *impl, void *native, const fx_rhi_texture_entry *entry, fx_rhi_subresource sub, void *out);
+fx_rhi_result fx_rhi__d3d12_create_sampler(void *impl, const fx_rhi_sampler_desc *desc, void **native);
+void fx_rhi__d3d12_destroy_sampler(void *impl, void *native);
+fx_rhi_result fx_rhi__d3d12_create_shader(void *impl, const fx_rhi_shader_desc *desc, fx_rhi_log *log, void **native);
+void fx_rhi__d3d12_destroy_shader(void *impl, void *native);
+fx_rhi_result fx_rhi__d3d12_create_pipeline(void *impl, const fx_rhi_pipeline_desc *desc, void *shader, fx_rhi_log *log, void **native);
+void fx_rhi__d3d12_destroy_pipeline(void *impl, void *native);
+fx_rhi_result fx_rhi__d3d12_create_surface(void *impl, const fx_rhi_surface_desc *desc, void **native);
+void fx_rhi__d3d12_destroy_surface(void *impl, void *native);
+fx_rhi_result fx_rhi__d3d12_resize_surface(void *impl, void *native, uint32_t width, uint32_t height);
+void fx_rhi__d3d12_surface_size(void *impl, void *native, uint32_t size[2]);
+fx_rhi_result fx_rhi__d3d12_present(void *impl, void *native, fx_rhi_present_mode mode);
+fx_rhi_result fx_rhi__d3d12_submit(void *impl, fx_rhi_device *device, const fx_rhi_command *commands, size_t count, const fx_rhi_pass_desc *passes);
+
+#endif

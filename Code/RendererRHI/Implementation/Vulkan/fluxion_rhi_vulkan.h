@@ -1,0 +1,318 @@
+/* SPDX-License-Identifier: BSL-1.0 */
+/* The Vulkan backend, inside: Vulkan 1.3, or 1.2 with VK_KHR_dynamic_rendering,
+ * one graphics queue, the loader opened at run time through Fluxion Vulkan.
+ *
+ * Passes are dynamic rendering: no render pass or framebuffer objects, and a
+ * pipeline made once, for the formats its description names. One a surface's
+ * swap chain draws into in another format (BGRA where it said RGBA) gets a
+ * variant the first time.
+ *
+ * Up is up, as on Direct3D: every viewport goes to Vulkan from its bottom
+ * edge with a negative height, so a pass draws the top of the picture into
+ * the first row of its target.
+ *
+ * Recordings in flight: a submit, an upload or a readback records into the
+ * next of VKR_SLOTS slots (a command buffer, its fence, descriptor pools,
+ * acquire semaphores and an upload arena), is handed to the queue without
+ * waiting, and its slot is waited for only when it comes round again. Each
+ * submission's serial is one more than the last; completed is the last the
+ * GPU is known to have done, and what the GPU may still use is freed once it
+ * passes. One recording a frame: handed over when something needs it done (a
+ * present, a readback, a first draw into a surface after other work) or
+ * after VKR_MAX_LISTS submits.
+ *
+ * A mesh lives on the card and is copied into in place, a barrier on each
+ * side; one written too often (VKR_RESTLESS times) moves to host memory. A
+ * host buffer the GPU may still read is written into another version that
+ * starts as its CPU copy. A texture rests where a shader reads it, every level
+ * of it (a multisampled one where colour is written, an unsampled depth one
+ * where depth is); a pass, a write or a read moves what it touches and moves
+ * it back.
+ *
+ * One pipeline layout: set 0 a uniform buffer a slot, set 1 a combined image
+ * sampler a slot. A draw whose uniforms or textures changed takes a fresh set
+ * of that kind from the slot's pools, written whole: unbound slots read the
+ * dummy buffer and texture. */
+#ifndef FLUXION_RHI_VULKAN_H
+#define FLUXION_RHI_VULKAN_H
+
+#include "fluxion_vulkan.h"
+#include "../fluxion_rhi_internal.h"
+#include "../fluxion_rhi_readback.h"
+#include "../fluxion_rhi_timing.h"
+
+enum {
+    VKR_SLOTS = 4,
+    VKR_MAX_LISTS = 64,
+    VKR_UNIFORM_SLOTS = 12,
+    VKR_TEXTURE_SLOTS = FX_RHI_MAX_TEXTURE_SLOTS,
+    VKR_VERTEX_SLOTS = 8,
+    VKR_ATTRIBUTES = 16,
+    VKR_SETS_PER_POOL = 256,
+    VKR_SURFACES = 4,          /* acquired by one recording */
+    VKR_VARIANTS = 4,          /* formats one pipeline draws into */
+    VKR_SWAP_IMAGES = 16,
+    VKR_RESTLESS = 8,
+    VKR_ARENA = 1 << 20,       /* a slot's upload arena, at least */
+    VKR_ARENA_MOST = 16 << 20, /* past it a recording is handed over, and a bigger upload has its own */
+    VKR_QUIET_FRAMES = 120,    /* presents with no new pipeline before the cache is kept */
+};
+
+/* A buffer's memory, mapped for its life where the CPU writes it, and the
+ * serial of the last submission that used it. */
+typedef struct vkr_version {
+    VkBuffer buffer;
+    VkDeviceMemory memory;
+    uint8_t *mapped;
+    uint64_t busy;
+} vkr_version;
+
+typedef struct vkr_buffer {
+    vkr_version current;
+    vkr_version *spare;
+    uint32_t spare_count, spare_capacity;
+    uint8_t *shadow;           /* its bytes on the CPU */
+    size_t written;            /* how far anything was written: a version copies no further */
+    size_t size;
+    VkBufferUsageFlags usage;
+    uint32_t rewrites;
+    bool local;                /* on the card, copied into */
+} vkr_buffer;
+
+/* A view of one level of one layer or slice, for a pass to draw into. */
+typedef struct vkr_target { uint32_t mip, layer; VkImageView view; } vkr_target;
+
+typedef struct vkr_texture {
+    VkImage image;
+    VkDeviceMemory memory;
+    VkImageView view;          /* the whole of it, as a shader reads it */
+    VkImageView read_view;     /* depth with stencil: the depth alone, which a sampler reads; else view */
+    fx_rhi_dimension dimension;
+    uint32_t width, height, depth, layers, mip_levels, samples; /* depth: a volume's; layers: the image's */
+    fx_rhi_format format;
+    VkFormat vk_format;
+    VkImageAspectFlags aspect;
+    bool volume, is_depth;
+    VkImageLayout rest;        /* where it waits between commands */
+    vkr_target *targets;
+    uint32_t target_count, target_capacity;
+} vkr_texture;
+
+typedef struct vkr_sampler { VkSampler sampler; } vkr_sampler;
+
+/* The SPIR-V, kept: a pipeline makes modules of its own from it. */
+typedef struct vkr_shader {
+    uint32_t *vertex, *fragment;
+    size_t vertex_size, fragment_size; /* bytes */
+} vkr_shader;
+
+typedef struct vkr_variant { VkFormat color; VkPipeline pipeline; } vkr_variant;
+
+/* What a pipeline is made from, kept for a variant into another format. */
+typedef struct vkr_pipeline {
+    VkShaderModule vertex, fragment;
+    VkVertexInputBindingDescription bindings[VKR_VERTEX_SLOTS];
+    VkVertexInputAttributeDescription attributes[VKR_ATTRIBUTES];
+    uint32_t binding_count, attribute_count;
+    VkPrimitiveTopology topology;
+    VkCullModeFlags cull;
+    VkFrontFace front_face;
+    VkPipelineColorBlendAttachmentState blend;
+    fx_rhi_depth_state depth;
+    uint32_t samples, color_count;
+    VkFormat colors[FX_RHI_MAX_COLOR_ATTACHMENTS], depth_format;
+    vkr_variant variants[VKR_VARIANTS]; /* [0] the formats it named */
+    uint32_t variant_count;
+} vkr_pipeline;
+
+typedef struct vkr_surface {
+    VkSurfaceKHR surface;
+    VkSwapchainKHR swapchain;
+    VkFormat format;
+    uint32_t width, height, image_count;
+    VkImage images[VKR_SWAP_IMAGES];
+    VkImageView views[VKR_SWAP_IMAGES];
+    VkSemaphore rendered[VKR_SWAP_IMAGES]; /* signalled after what was drawn, waited for by the present */
+    bool drawn[VKR_SWAP_IMAGES];           /* since the chain was made: until then its layout is undefined */
+    int32_t acquired;                      /* this frame's image, -1 for none */
+    fx_rhi_present_mode mode, want_mode;
+    bool stale;                            /* no longer fits: made again at the next acquire */
+} vkr_surface;
+
+/* One recording on its way: its command buffer, the fence it signals, its
+ * serial (0: none), its descriptor pools, its acquires' semaphores, and the
+ * upload arena its copies read from. */
+typedef struct vkr_slot {
+    VkCommandBuffer cmd;
+    VkFence fence;
+    uint64_t serial;
+    VkDescriptorPool *pools;
+    uint32_t pool_count, pool_capacity, pool_at;
+    VkSemaphore acquires[VKR_SURFACES];
+    vkr_version arena;
+    uint64_t arena_size, arena_used;
+} vkr_slot;
+
+enum { VKR_GRAVE_VERSION, VKR_GRAVE_TEXTURE, VKR_GRAVE_SAMPLER, VKR_GRAVE_PIPELINE };
+typedef struct vkr_grave {
+    uint64_t serial;
+    uint32_t kind;
+    union { vkr_version version; vkr_texture *texture; VkSampler sampler; vkr_pipeline *pipeline; } u;
+} vkr_grave;
+
+/* Layout moves gathered into one vkCmdPipelineBarrier. */
+enum { VKR_MOVES = 2 * FX_RHI_MAX_COLOR_ATTACHMENTS + 2 };
+typedef struct vkr_barriers {
+    VkImageMemoryBarrier moves[VKR_MOVES];
+    uint32_t count;
+    VkPipelineStageFlags src, dst;
+} vkr_barriers;
+
+/* A subresource a pass moved, and where it waits after. */
+typedef struct vkr_moved {
+    VkImage image;
+    VkImageSubresourceRange range;
+    VkImageLayout during, after;
+} vkr_moved;
+
+typedef struct vkr_device {
+    fx_vk_loader loader;
+    fx_vk_global g;
+    fx_vk_instance in;
+    fx_vk_device vk;
+    VkInstance instance;
+    VkPhysicalDevice physical;
+    VkDevice device;
+    VkQueue queue;
+    uint32_t family;
+    VkPhysicalDeviceMemoryProperties memory;
+    VkPhysicalDeviceProperties properties;
+    bool unified;              /* static geometry mapped where the card's memory is the CPU's */
+    char renderer[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE];
+    fx_rhi_caps caps;
+
+    VkCommandPool command_pool;
+    vkr_slot slots[VKR_SLOTS];
+    uint32_t at;
+    uint64_t submitted, completed;
+    vkr_grave *graves;
+    uint32_t grave_count, grave_capacity;
+
+    VkDescriptorSetLayout uniform_layout, texture_layout;
+    VkPipelineLayout layout;
+    vkr_buffer *dummy_buffer;
+    vkr_texture *dummy_texture;
+    vkr_sampler dummy_sampler;
+
+    VkQueryPool queries;
+    double ns_per_tick;
+    fx_rhi_timing_ring timing;
+
+    VkPipelineCache pipeline_cache;
+    fx_rhi_shader_cache cache;
+    bool has_cache;
+    uint8_t cache_key[32];
+    uint32_t pipelines_unsaved, quiet_frames;
+
+    vkr_version landing;       /* readbacks land here, kept and grown */
+    uint64_t landing_size;
+
+    /* The open recording. */
+    VkCommandBuffer cmd;
+    bool recording, has_work, in_pass;
+    uint32_t acquired_count, lists;
+
+    /* The open pass. */
+    VkFormat pass_colors[FX_RHI_MAX_COLOR_ATTACHMENTS], pass_depth;
+    uint32_t pass_color_count, pass_samples, pass_extent[2];
+    vkr_moved moved[VKR_MOVES];
+    uint32_t moved_count;
+
+    /* What draws read, said at the draw when it changed: a command buffer
+     * keeps what was bound in it from pass to pass. */
+    vkr_pipeline *pipeline;
+    VkPipeline bound;
+    bool pipeline_dirty;
+    VkBuffer vertex_buffers[VKR_VERTEX_SLOTS];
+    VkDeviceSize vertex_offsets[VKR_VERTEX_SLOTS];
+    uint32_t vertex_low, vertex_high; /* the run of slots changed */
+    VkBuffer index_buffer;
+    VkIndexType index_type;
+    bool index_dirty;
+    vkr_buffer *uniform_buffers[VKR_UNIFORM_SLOTS];
+    VkDescriptorBufferInfo uniforms[VKR_UNIFORM_SLOTS];
+    VkDescriptorImageInfo textures[VKR_TEXTURE_SLOTS];
+    bool uniforms_dirty, textures_dirty;
+    VkDeviceSize uniform_range; /* the most one binding reads */
+} vkr_device;
+
+/* Queue (fluxion_rhi_vulkan_queue.c). */
+static inline uint64_t vkr_serial(const vkr_device *d) { return d->submitted + 1; }
+fx_rhi_result fx_rhi__vk_record(vkr_device *d);
+fx_rhi_result fx_rhi__vk_ensure(vkr_device *d);
+fx_rhi_result fx_rhi__vk_finish(vkr_device *d);
+fx_rhi_result fx_rhi__vk_flush(vkr_device *d);
+void fx_rhi__vk_poll(vkr_device *d);
+fx_rhi_result fx_rhi__vk_wait_for(vkr_device *d, uint64_t serial);
+void fx_rhi__vk_wait_idle(vkr_device *d);
+void fx_rhi__vk_collect(vkr_device *d);
+/* Freed once the GPU is past everything recorded so far, the open recording too. */
+void fx_rhi__vk_bury(vkr_device *d, vkr_grave grave);
+void fx_rhi__vk_abandon(vkr_device *d);
+fx_rhi_result fx_rhi__vk_result(VkResult r);
+/* Memory: a buffer bound to its own allocation, mapped where host. */
+fx_rhi_result fx_rhi__vk_buffer(vkr_device *d, VkDeviceSize size, VkBufferUsageFlags usage, VkMemoryPropertyFlags wanted, VkMemoryPropertyFlags extra,
+                                vkr_version *out);
+void fx_rhi__vk_free_version(vkr_device *d, const vkr_version *v);
+int32_t fx_rhi__vk_memory_type(const vkr_device *d, uint32_t allowed, VkMemoryPropertyFlags wanted);
+/* Room in the open recording's arena: where to write, and its buffer and offset. */
+fx_rhi_result fx_rhi__vk_staging(vkr_device *d, VkDeviceSize size, VkBuffer *buffer, VkDeviceSize *offset, uint8_t **mapped);
+/* A move from where a subresource waits to where it is used, the stages and
+ * accesses read off the two layouts; discard starts it from nothing (what
+ * was in it is not kept), still after what used it last. */
+void fx_rhi__vk_move(vkr_barriers *b, VkImage image, VkImageSubresourceRange range, VkImageLayout from, VkImageLayout to, bool discard);
+void fx_rhi__vk_barrier(vkr_device *d, vkr_barriers *b);
+static inline VkImageSubresourceRange vkr_range(VkImageAspectFlags aspect, uint32_t mip, uint32_t mips, uint32_t layer, uint32_t layers) {
+    return (VkImageSubresourceRange){aspect, mip, mips, layer, layers};
+}
+
+/* Across the other files. */
+VkFormat fx_rhi__vk_format(fx_rhi_format format);
+VkSampleCountFlagBits fx_rhi__vk_samples(uint32_t count);
+VkCompareOp fx_rhi__vk_compare(fx_rhi_compare compare);
+fx_rhi_result fx_rhi__vk_target_view(vkr_device *d, vkr_texture *t, uint32_t mip, uint32_t layer, VkImageView *out);
+fx_rhi_result fx_rhi__vk_pipeline_for(vkr_device *d, vkr_pipeline *p, VkFormat color, VkPipeline *out);
+void fx_rhi__vk_free_texture(vkr_device *d, vkr_texture *t);
+void fx_rhi__vk_free_pipeline(vkr_device *d, vkr_pipeline *p);
+void fx_rhi__vk_generate_mips(vkr_device *d, vkr_texture *t);
+void fx_rhi__vk_end_pass(vkr_device *d);
+/* The swap chain's image for the frame, acquired the first time a pass asks. */
+fx_rhi_result fx_rhi__vk_acquire(vkr_device *d, vkr_surface *s, VkSemaphore signal, bool *acquired);
+void fx_rhi__vk_save_pipeline_cache(vkr_device *d);
+void fx_rhi__vk_frame_shown(vkr_device *d);
+fx_rhi_result fx_rhi__vk_make_dummies(vkr_device *d);
+void fx_rhi__vk_free_dummies(vkr_device *d);
+
+/* The vtable's. */
+fx_rhi_result fx_rhi__vk_create_buffer(void *impl, const fx_rhi_buffer_desc *desc, void **native);
+void fx_rhi__vk_destroy_buffer(void *impl, void *native);
+fx_rhi_result fx_rhi__vk_update_buffer(void *impl, void *native, size_t offset, const void *bytes, size_t size);
+fx_rhi_result fx_rhi__vk_create_texture(void *impl, const fx_rhi_texture_desc *desc, void **native);
+void fx_rhi__vk_destroy_texture(void *impl, void *native);
+fx_rhi_result fx_rhi__vk_write_texture(void *impl, void *native, const fx_rhi_texture_entry *entry, const fx_rhi_texture_region *region, const void *bytes,
+                                       size_t row_pitch, size_t slice_pitch);
+fx_rhi_result fx_rhi__vk_read_texture(void *impl, void *native, const fx_rhi_texture_entry *entry, fx_rhi_subresource sub, void *out);
+fx_rhi_result fx_rhi__vk_create_sampler(void *impl, const fx_rhi_sampler_desc *desc, void **native);
+void fx_rhi__vk_destroy_sampler(void *impl, void *native);
+fx_rhi_result fx_rhi__vk_create_shader(void *impl, const fx_rhi_shader_desc *desc, fx_rhi_log *log, void **native);
+void fx_rhi__vk_destroy_shader(void *impl, void *native);
+fx_rhi_result fx_rhi__vk_create_pipeline(void *impl, const fx_rhi_pipeline_desc *desc, void *shader, fx_rhi_log *log, void **native);
+void fx_rhi__vk_destroy_pipeline(void *impl, void *native);
+fx_rhi_result fx_rhi__vk_create_surface(void *impl, const fx_rhi_surface_desc *desc, void **native);
+void fx_rhi__vk_destroy_surface(void *impl, void *native);
+fx_rhi_result fx_rhi__vk_resize_surface(void *impl, void *native, uint32_t width, uint32_t height);
+void fx_rhi__vk_surface_size(void *impl, void *native, uint32_t size[2]);
+fx_rhi_result fx_rhi__vk_present(void *impl, void *native, fx_rhi_present_mode mode);
+fx_rhi_result fx_rhi__vk_submit(void *impl, fx_rhi_device *device, const fx_rhi_command *commands, size_t count, const fx_rhi_pass_desc *passes);
+
+#endif

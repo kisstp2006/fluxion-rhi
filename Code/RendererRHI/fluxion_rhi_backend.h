@@ -1,0 +1,132 @@
+/* SPDX-License-Identifier: BSL-1.0 */
+/* Fluxion RHI's side for a backend: what one implements, and what it may ask
+ * the device. The built-in backends are written against this, and a program
+ * can bring its own through fx_rhi_device_open_with.
+ *
+ * A backend is handed only what the device has already checked: a live
+ * handle's entry, a description within the device's caps, a command list in
+ * which every draw has a pass, a pipeline and its buffers. */
+#ifndef FLUXION_RHI_BACKEND_H
+#define FLUXION_RHI_BACKEND_H
+
+#include "fluxion_rhi.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* Where a shader or pipeline says what went wrong. */
+typedef struct fx_rhi_log {
+    char *text;
+    size_t length, capacity;
+} fx_rhi_log;
+
+/* printf into the log, cut at its end. */
+FX_RHI_API void fx_rhi_log_print(fx_rhi_log *log, const char *format, ...)
+#if defined(__GNUC__) || defined(__clang__)
+    __attribute__((format(printf, 2, 3)))
+#endif
+    ;
+FX_RHI_API void fx_rhi_log_write(fx_rhi_log *log, const char *text, size_t length);
+
+/* What the device keeps per handle; native is the backend's. */
+typedef struct fx_rhi_buffer_entry {
+    void *native;
+    fx_rhi_buffer_kind kind;
+    bool dynamic;
+    size_t size;
+} fx_rhi_buffer_entry;
+
+typedef struct fx_rhi_texture_entry {
+    void *native;
+    fx_rhi_dimension dimension;
+    uint32_t width, height, depth_or_layers, mip_levels, samples;
+    fx_rhi_format format;
+    uint32_t usage;
+} fx_rhi_texture_entry;
+
+typedef struct fx_rhi_pipeline_entry {
+    void *native;
+    fx_rhi_topology topology;
+    uint32_t buffer_slots; /* how many vertex buffer slots it reads */
+    uint32_t color_count;
+    fx_rhi_format color_formats[FX_RHI_MAX_COLOR_ATTACHMENTS];
+    fx_rhi_format depth_format;
+    uint32_t samples;
+} fx_rhi_pipeline_entry;
+
+typedef struct fx_rhi_surface_entry {
+    void *native;
+    fx_rhi_present_mode present_mode;
+} fx_rhi_surface_entry;
+
+/* A live handle's entry, or NULL. */
+FX_RHI_API fx_rhi_buffer_entry *fx_rhi_buffer_of(fx_rhi_device *device, uint64_t handle);
+FX_RHI_API fx_rhi_texture_entry *fx_rhi_texture_of(fx_rhi_device *device, uint64_t handle);
+FX_RHI_API void *fx_rhi_sampler_of(fx_rhi_device *device, uint64_t handle);
+FX_RHI_API fx_rhi_pipeline_entry *fx_rhi_pipeline_of(fx_rhi_device *device, uint64_t handle);
+FX_RHI_API fx_rhi_surface_entry *fx_rhi_surface_of(fx_rhi_device *device, uint64_t handle);
+
+/* A volume's slices at a level, or an array's layers (a cube's six faces). */
+static inline uint32_t fx_rhi_texture_slices(const fx_rhi_texture_entry *t, uint32_t mip) {
+    return t->dimension == FX_RHI_D3 ? fx_rhi_mip_extent(t->depth_or_layers, mip) : t->depth_or_layers;
+}
+
+/* Descriptions arrive resolved: a texture's mip_levels, depth_or_layers and
+ * samples are the real counts and usage is not zero; a sampler's
+ * max_anisotropy is between one and the device's most and its lod_max is
+ * real; a pipeline's samples is not zero. */
+typedef struct fx_rhi_backend_vtable {
+    void (*close)(void *impl);
+    const char *(*renderer)(void *impl);
+    void (*caps)(void *impl, fx_rhi_caps *out);
+
+    fx_rhi_result (*create_buffer)(void *impl, const fx_rhi_buffer_desc *desc, void **native);
+    void (*destroy_buffer)(void *impl, void *native);
+    fx_rhi_result (*update_buffer)(void *impl, void *native, size_t offset, const void *bytes, size_t size);
+
+    fx_rhi_result (*create_texture)(void *impl, const fx_rhi_texture_desc *desc, void **native);
+    void (*destroy_texture)(void *impl, void *native);
+    /* region is whole and inside the level; pitches are real. */
+    fx_rhi_result (*write_texture)(void *impl, void *native, const fx_rhi_texture_entry *entry, const fx_rhi_texture_region *region,
+                                   const void *bytes, size_t row_pitch, size_t slice_pitch);
+    /* out holds the level's width * height * 4. */
+    fx_rhi_result (*read_texture)(void *impl, void *native, const fx_rhi_texture_entry *entry, fx_rhi_subresource sub, void *out);
+
+    fx_rhi_result (*create_sampler)(void *impl, const fx_rhi_sampler_desc *desc, void **native);
+    void (*destroy_sampler)(void *impl, void *native);
+    fx_rhi_result (*create_shader)(void *impl, const fx_rhi_shader_desc *desc, fx_rhi_log *log, void **native);
+    void (*destroy_shader)(void *impl, void *native);
+    fx_rhi_result (*create_pipeline)(void *impl, const fx_rhi_pipeline_desc *desc, void *shader, fx_rhi_log *log, void **native);
+    void (*destroy_pipeline)(void *impl, void *native);
+
+    fx_rhi_result (*create_surface)(void *impl, const fx_rhi_surface_desc *desc, void **native);
+    void (*destroy_surface)(void *impl, void *native);
+    fx_rhi_result (*resize_surface)(void *impl, void *native, uint32_t width, uint32_t height);
+    void (*surface_size)(void *impl, void *native, uint32_t size[2]);
+    fx_rhi_result (*present)(void *impl, void *native, fx_rhi_present_mode mode);
+
+    /* A begin_pass's slot indexes passes. */
+    fx_rhi_result (*submit)(void *impl, fx_rhi_device *device, const fx_rhi_command *commands, size_t count, const fx_rhi_pass_desc *passes);
+
+    /* May be NULL. */
+    bool (*memory)(void *impl, fx_rhi_memory *out);
+    bool (*timings)(void *impl, fx_rhi_timings *out);
+    bool (*vulkan_instance)(void *impl, uintptr_t *instance, const void **get_instance_proc_addr);
+} fx_rhi_backend_vtable;
+
+struct fx_rhi_opener {
+    const char *name;
+    fx_rhi_backend tag; /* OTHER for a caller's own */
+    fx_rhi_clip clip;
+    fx_rhi_result (*open)(const fx_rhi_device_desc *desc, void **impl, const fx_rhi_backend_vtable **vtable);
+};
+
+/* How to open one of the backends this build brings; false if it does not. */
+FX_RHI_API bool fx_rhi_opener_of(fx_rhi_backend which, fx_rhi_opener *out);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif

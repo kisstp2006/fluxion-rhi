@@ -1,0 +1,117 @@
+// SPDX-License-Identifier: BSL-1.0
+// The C# layer on the device that draws nothing: the layouts the C core
+// shares, formats, resources, a frame recorded as one list and the refusals.
+// Run with `zig build test-managed`.
+using System.Runtime.CompilerServices;
+using Fluxion.Rhi;
+
+static class Program
+{
+    static int checks;
+
+    static void Check(bool condition, string what)
+    {
+        checks++;
+        if (!condition) throw new Exception("check failed: " + what);
+    }
+
+    static Result Fails(Action call)
+    {
+        try { call(); }
+        catch (RhiException e) { return e.Result; }
+        return Result.Ok;
+    }
+
+    static void Layouts()
+    {
+        Check(Rhi.AbiVersion == 1, "the ABI version");
+        Check(Unsafe.SizeOf<Command>() == 48 && Unsafe.SizeOf<ColorAttachment>() == 64 && Unsafe.SizeOf<PassDesc>() == 552, "commands and passes");
+        Check(Unsafe.SizeOf<Caps>() == 184 && Unsafe.SizeOf<TextureDesc>() == 80 && Unsafe.SizeOf<DeviceDesc>() == 40, "caps and descriptions");
+        Check(Unsafe.SizeOf<SamplerDesc>() == 48 && Unsafe.SizeOf<SurfaceDesc>() == 48 && Unsafe.SizeOf<Timings>() == 264, "samplers, surfaces, timings");
+    }
+
+    static void Formats()
+    {
+        Check(Rhi.Describe(Format.Rgba8Unorm).BlockBytes == 4 && Rhi.IsCompressed(Format.Bc7RgbaUnorm), "a format's block");
+        Check(Rhi.ImageBytes(Format.Bc1RgbaUnorm, 8, 8) == 32 && Rhi.FullMipCount(256, 64) == 9, "sizes");
+        Check(Rhi.SizeOf(VertexFormat.Float3) == 12, "a vertex format's size");
+        Check(Rhi.Available.Contains(Backend.None), "the null backend is always there");
+    }
+
+    static void AFrame()
+    {
+        using var device = Device.Open(Backend.None);
+        Check(device.Backend == Backend.None && device.Info.Name.Length > 0, "the device asked for");
+        Surface window = device.CreateSurface(new SurfaceDesc { Width = 64, Height = 32 });
+        Check(device.SizeOf(window) == (64, 32), "the surface's size");
+        Shader shader = device.CreateShader(new ShaderSources { GlslVertex = "void main() {}", Label = "nothing" });
+        Pipeline pipeline = device.CreatePipeline(new PipelineSetup
+        {
+            Shader = shader,
+            Attributes = [new VertexAttribute(0, VertexFormat.Float2)],
+            Buffers = [new VertexBufferLayout(8)],
+            UniformBlocks = ["Look"],
+            ColorFormats = [Format.Rgba8Unorm],
+            Blend = BlendState.Alpha,
+        });
+        GpuBuffer quad = device.CreateBuffer<float>(BufferKind.Vertex, [0, 0, 1, 0, 0, 1, 1, 1]);
+        device.UpdateBuffer<float>(quad, 8, [2, 2]);
+        Texture target = device.CreateTexture(new TextureDesc { Width = 8, Height = 8, Format = Format.Rgba8Unorm, Usage = Usage.RenderTarget | Usage.Sampled });
+        Check(device.InfoOf(target).Width == 8, "a texture's shape");
+        Sampler nearest = device.CreateSampler(new SamplerDesc { MinFilter = Filter.Nearest, MagFilter = Filter.Nearest });
+
+        var list = new CommandList(4);
+        for (int frame = 0; frame < 3; frame++)
+        {
+            list.Clear();
+            list.BeginPass(PassDesc.To(window));
+            list.SetPipeline(pipeline);
+            list.SetViewport(new Viewport(0, 0, 64, 32));
+            list.SetScissor(new Rect(0, 0, 32, 32));
+            list.SetVertexBuffer(0, quad);
+            list.SetTexture(0, target, nearest);
+            for (int i = 0; i < 100; i++) list.Draw(4);
+            list.EndPass();
+            list.BeginPass(PassDesc.To(target));
+            list.EndPass();
+            device.Submit(list);
+        }
+        Check(list.Count == 109 && device.Diagnostics == "", "a frame of 109 commands goes through");
+        device.Present(window);
+
+        // A draw with nothing bound is named, and so is the command.
+        list.Clear();
+        list.BeginPass(PassDesc.To(window));
+        list.SetPipeline(pipeline);
+        list.Draw(4);
+        list.EndPass();
+        Check(Fails(() => device.Submit(list)) == Result.InvalidArgument && device.Diagnostics.Contains("command 2"), "a draw with nothing bound");
+
+        // One at a time, too.
+        device.Begin();
+        device.CmdBeginPass(PassDesc.To(target));
+        device.CmdEndPass();
+        device.Submit();
+
+        device.Destroy(quad);
+        Check(Fails(() => device.UpdateBuffer<float>(quad, 0, [1])) == Result.InvalidHandle, "a destroyed handle");
+        device.Dispose();
+        Check(Throws<ObjectDisposedException>(() => device.Begin()), "used after disposing");
+    }
+
+    static bool Throws<T>(Action call) where T : Exception
+    {
+        try { call(); }
+        catch (T) { return true; }
+        return false;
+    }
+
+    static int Main()
+    {
+        Layouts();
+        Formats();
+        AFrame();
+        Console.WriteLine($"Fluxion.Rhi: {checks} checks passed");
+        return 0;
+    }
+}

@@ -1,0 +1,742 @@
+/* SPDX-License-Identifier: BSL-1.0 */
+/* The C API on the backend that needs no GPU: the books it keeps, and every
+ * request and frame it refuses, with the reason. */
+#include <string.h>
+
+#include "fluxion_rhi_backend.h"
+#include "fluxion_test.h"
+
+static fx_rhi_device *nothing(void) {
+    fx_rhi_device_desc desc = {0};
+    desc.backend = FX_RHI_NONE;
+    fx_rhi_device *device;
+    FX_REQUIRE(fx_rhi_device_open(&desc, &device) == FX_RHI_OK);
+    return device;
+}
+
+static bool says(fx_rhi_device *device, const char *what) { return strstr(fx_rhi_device_diagnostics(device), what) != NULL; }
+
+/* ---- Descriptions, as the tests write them ------------------------------ */
+
+static fx_rhi_texture texture(fx_rhi_device *device, fx_rhi_texture_desc desc) {
+    fx_rhi_texture t;
+    if (!desc.format) desc.format = FX_RHI_RGBA8_UNORM;
+    FX_REQUIRE(fx_rhi_create_texture(device, &desc, &t) == FX_RHI_OK);
+    return t;
+}
+
+static fx_rhi_result try_texture(fx_rhi_device *device, fx_rhi_texture_desc desc) {
+    fx_rhi_texture t;
+    if (!desc.format) desc.format = FX_RHI_RGBA8_UNORM;
+    return fx_rhi_create_texture(device, &desc, &t);
+}
+
+#define TEX(...) ((fx_rhi_texture_desc){__VA_ARGS__})
+#define RT FX_RHI_USAGE_RENDER_TARGET
+#define BOTH (FX_RHI_USAGE_SAMPLED | FX_RHI_USAGE_RENDER_TARGET)
+
+static fx_rhi_buffer buffer(fx_rhi_device *device, fx_rhi_buffer_kind kind, size_t size) {
+    fx_rhi_buffer_desc desc = {0};
+    desc.kind = kind;
+    desc.size = size;
+    fx_rhi_buffer b;
+    FX_REQUIRE(fx_rhi_create_buffer(device, &desc, &b) == FX_RHI_OK);
+    return b;
+}
+
+static fx_rhi_shader shader(fx_rhi_device *device) {
+    fx_rhi_shader_desc desc = {0};
+    fx_rhi_shader s;
+    FX_REQUIRE(fx_rhi_create_shader(device, &desc, &s) == FX_RHI_OK);
+    return s;
+}
+
+static fx_rhi_surface surface(fx_rhi_device *device, uint32_t width, uint32_t height) {
+    fx_rhi_surface_desc desc = {0};
+    desc.width = width;
+    desc.height = height;
+    fx_rhi_surface s;
+    FX_REQUIRE(fx_rhi_create_surface(device, &desc, &s) == FX_RHI_OK);
+    return s;
+}
+
+/* A pipeline reading float2/float3 from one buffer, or no vertices at all. */
+static fx_rhi_result try_pipeline(fx_rhi_device *device, fx_rhi_shader s, uint32_t stride, fx_rhi_format color, fx_rhi_format depth,
+                                  uint32_t samples, fx_rhi_pipeline *out) {
+    fx_rhi_vertex_attribute attribute = {0, stride == 12 ? FX_RHI_FLOAT3 : FX_RHI_FLOAT2, 0, 0};
+    fx_rhi_vertex_buffer_layout layout = {stride, FX_RHI_PER_VERTEX};
+    fx_rhi_pipeline_desc desc = {0};
+    desc.shader = s;
+    if (stride) desc.attributes = &attribute, desc.attribute_count = 1, desc.buffers = &layout, desc.buffer_count = 1;
+    desc.color_formats[0] = color;
+    desc.depth_format = depth;
+    desc.samples = samples;
+    return fx_rhi_create_pipeline(device, &desc, out);
+}
+
+static fx_rhi_pass_desc to_texture(fx_rhi_texture t) {
+    fx_rhi_pass_desc pass = {0};
+    pass.color_count = 1;
+    pass.colors[0] = fx_rhi_color_to_texture(t);
+    return pass;
+}
+
+static fx_rhi_pass_desc to_surface(fx_rhi_surface s) {
+    fx_rhi_pass_desc pass = {0};
+    pass.color_count = 1;
+    pass.colors[0] = fx_rhi_color_to_surface(s);
+    return pass;
+}
+
+/* An empty pass, submitted. */
+static fx_rhi_result pass_alone(fx_rhi_device *device, const fx_rhi_pass_desc *pass) {
+    fx_rhi_begin(device);
+    fx_rhi_cmd_begin_pass(device, pass);
+    fx_rhi_cmd_end_pass(device);
+    return fx_rhi_submit(device);
+}
+
+/* ---- A none device that says it can do less ----------------------------- */
+
+static void (*none_caps)(void *, fx_rhi_caps *);
+static void (*tweak)(fx_rhi_caps *);
+static fx_rhi_backend_vtable tweaked_vtable;
+
+static void tweaked_caps(void *impl, fx_rhi_caps *out) {
+    none_caps(impl, out);
+    tweak(out);
+}
+
+static fx_rhi_result tweaked_open(const fx_rhi_device_desc *desc, void **impl, const fx_rhi_backend_vtable **vtable) {
+    fx_rhi_opener none;
+    fx_rhi_opener_of(FX_RHI_NONE, &none);
+    fx_rhi_result r = none.open(desc, impl, vtable);
+    tweaked_vtable = **vtable;
+    none_caps = tweaked_vtable.caps;
+    tweaked_vtable.caps = tweaked_caps;
+    *vtable = &tweaked_vtable;
+    return r;
+}
+
+static fx_rhi_device *tweaked(void (*change)(fx_rhi_caps *)) {
+    tweak = change;
+    fx_rhi_opener opener = {"tweaked", FX_RHI_OTHER, FX_RHI_CLIP_GL, tweaked_open};
+    fx_rhi_device *device;
+    FX_REQUIRE(fx_rhi_device_open_with(NULL, &opener, &device) == FX_RHI_OK);
+    return device;
+}
+
+/* Nothing compressed, no border wrap, no sampler bias, and multisampling only
+ * on colour at four samples: a real device that is not the best one. */
+static void modest_caps(fx_rhi_caps *caps) {
+    caps->features = 0;
+    caps->limits.max_texture_2d = 1024;
+    caps->limits.max_anisotropy = 4;
+    caps->limits.max_color_attachments = 2;
+    for (int f = 1; f < FX_RHI_FORMAT_COUNT; f++) {
+        fx_rhi_format_support *s = &caps->formats[f];
+        bool compressed = fx_rhi_format_is_compressed((fx_rhi_format)f);
+        if (compressed) memset(s, 0, sizeof *s), s->dimensions = 0xF; /* every shape, none of the uses */
+        if (s->sample_counts) s->sample_counts = fx_rhi_format_describe((fx_rhi_format)f)->depth || compressed ? 1 : 5;
+    }
+}
+
+static void no_volumes(fx_rhi_caps *caps) {
+    caps->formats[FX_RHI_DEPTH32_FLOAT].dimensions &= (uint8_t)~(1u << FX_RHI_D3);
+    caps->limits.max_texture_3d = 0;
+}
+
+static void whole_blocks(fx_rhi_caps *caps) { caps->features &= ~(uint32_t)FX_RHI_FEATURE_COMPRESSED_PARTIAL_BLOCKS; }
+
+/* ---- The tests ---------------------------------------------------------- */
+
+static void keeps_its_books(void) {
+    fx_rhi_device *device = nothing();
+    FX_CHECK(fx_rhi_device_info(device).backend == FX_RHI_NONE);
+    FX_CHECK(strcmp(fx_rhi_device_info(device).name, "none") == 0);
+    fx_rhi_buffer vertices = buffer(device, FX_RHI_VERTEX_BUFFER, 64);
+    fx_rhi_texture t = texture(device, TEX(.width = 4, .height = 4));
+    fx_rhi_texture_info info;
+    FX_CHECK(fx_rhi_texture_info_of(device, t, &info) == FX_RHI_OK && info.width == 4);
+    /* A read comes back the right size, and black. */
+    uint8_t pixels[64];
+    memset(pixels, 7, sizeof pixels);
+    FX_CHECK(fx_rhi_read_texture(device, t, NULL, pixels, sizeof pixels) == FX_RHI_OK && pixels[7] == 0);
+    FX_CHECK(fx_rhi_read_texture(device, t, NULL, pixels, 63) == FX_RHI_INVALID_ARGUMENT);
+    /* A destroyed handle is refused, not followed, and none is never alive. */
+    fx_rhi_destroy_buffer(device, vertices);
+    FX_CHECK(fx_rhi_update_buffer(device, vertices, 0, "abcd", 4) == FX_RHI_INVALID_HANDLE);
+    fx_rhi_buffer none = {0};
+    FX_CHECK(fx_rhi_update_buffer(device, none, 0, "abcd", 4) == FX_RHI_INVALID_HANDLE);
+    /* A slot used again is a new handle; the old one stays dead. */
+    fx_rhi_buffer again = buffer(device, FX_RHI_VERTEX_BUFFER, 64);
+    FX_CHECK(again.bits != vertices.bits && (uint32_t)again.bits == (uint32_t)vertices.bits);
+    FX_CHECK(fx_rhi_update_buffer(device, vertices, 0, "abcd", 4) == FX_RHI_INVALID_HANDLE);
+    FX_CHECK(fx_rhi_update_buffer(device, again, 60, "abcd", 4) == FX_RHI_OK);
+    FX_CHECK(fx_rhi_update_buffer(device, again, 61, "abcd", 4) == FX_RHI_INVALID_ARGUMENT);
+    fx_rhi_memory memory;
+    FX_CHECK(!fx_rhi_device_memory(device, &memory));
+    fx_rhi_timings timings;
+    FX_CHECK(!fx_rhi_device_timings(device, &timings));
+    uintptr_t instance;
+    const void *proc;
+    FX_CHECK(!fx_rhi_vulkan_instance(device, &instance, &proc));
+    fx_rhi_device_close(device);
+}
+
+static void creation_refuses_what_no_backend_could_do(void) {
+    fx_rhi_device *device = nothing();
+    fx_rhi_buffer_desc empty = {0};
+    fx_rhi_buffer b;
+    FX_CHECK(fx_rhi_create_buffer(device, &empty, &b) == FX_RHI_INVALID_ARGUMENT && b.bits == 0);
+    FX_CHECK(try_texture(device, TEX(.width = 0, .height = 1)) == FX_RHI_INVALID_ARGUMENT);
+    FX_CHECK(try_texture(device, TEX(.width = 2, .height = 2, .data = "short", .data_size = 5)) == FX_RHI_INVALID_ARGUMENT);
+    FX_CHECK(says(device, "fewer bytes"));
+    fx_rhi_shader s = shader(device);
+    fx_rhi_vertex_attribute far = {0, FX_RHI_FLOAT4, 0, 1}, past = {0, FX_RHI_FLOAT4, 8, 0};
+    fx_rhi_vertex_buffer_layout layout = {16, FX_RHI_PER_VERTEX};
+    fx_rhi_pipeline_desc desc = {0};
+    desc.shader = s;
+    desc.color_formats[0] = FX_RHI_RGBA8_UNORM;
+    desc.buffers = &layout, desc.buffer_count = 1, desc.attribute_count = 1;
+    fx_rhi_pipeline p;
+    desc.attributes = &far;
+    FX_CHECK(fx_rhi_create_pipeline(device, &desc, &p) == FX_RHI_INVALID_ARGUMENT);
+    desc.attributes = &past;
+    FX_CHECK(fx_rhi_create_pipeline(device, &desc, &p) == FX_RHI_INVALID_ARGUMENT);
+    desc.shader.bits = 0;
+    FX_CHECK(fx_rhi_create_pipeline(device, &desc, &p) == FX_RHI_INVALID_HANDLE);
+    fx_rhi_device_close(device);
+}
+
+static void a_surface_keeps_its_present_mode(void) {
+    fx_rhi_device *device = nothing();
+    fx_rhi_surface_desc desc = {0};
+    desc.width = desc.height = 8;
+    desc.present_mode = FX_RHI_PRESENT_MAILBOX;
+    fx_rhi_surface s;
+    FX_REQUIRE(fx_rhi_create_surface(device, &desc, &s) == FX_RHI_OK);
+    for (int mode = 0; mode <= FX_RHI_PRESENT_MAILBOX; mode++) {
+        FX_CHECK(fx_rhi_set_present_mode(device, s, (fx_rhi_present_mode)mode) == FX_RHI_OK);
+        FX_CHECK(fx_rhi_present(device, s) == FX_RHI_OK);
+    }
+    uint32_t width, height;
+    FX_CHECK(fx_rhi_resize_surface(device, s, 0, 5) == FX_RHI_OK); /* minimised: kept */
+    FX_CHECK(fx_rhi_surface_size(device, s, &width, &height) == FX_RHI_OK && width == 8 && height == 8);
+    FX_CHECK(fx_rhi_resize_surface(device, s, 20, 10) == FX_RHI_OK);
+    FX_CHECK(fx_rhi_surface_size(device, s, &width, &height) == FX_RHI_OK && width == 20 && height == 10);
+    fx_rhi_destroy_surface(device, s);
+    FX_CHECK(fx_rhi_present(device, s) == FX_RHI_INVALID_HANDLE);
+    fx_rhi_device_close(device);
+}
+
+static void a_uniform_range_is_aligned_and_inside(void) {
+    fx_rhi_device *device = nothing();
+    uint32_t step = fx_rhi_device_caps(device)->limits.uniform_offset_alignment;
+    FX_CHECK(step == 256);
+    fx_rhi_texture target = texture(device, TEX(.width = 8, .height = 8, .usage = RT));
+    fx_rhi_buffer blocks = buffer(device, FX_RHI_UNIFORM_BUFFER, step * 2);
+    struct { uint32_t offset, size; const char *wrong; } cases[] = {
+        {0, 16, NULL}, {step, 0, NULL}, {step, step, NULL},
+        {16, 16, "not a multiple"}, {step, step + 16, "past the end"}, {step * 2, 16, "past the end"},
+    };
+    fx_rhi_pass_desc pass = to_texture(target);
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        fx_rhi_begin(device);
+        fx_rhi_cmd_begin_pass(device, &pass);
+        fx_rhi_cmd_set_uniform_buffer(device, 0, blocks, cases[i].offset, cases[i].size);
+        fx_rhi_cmd_end_pass(device);
+        fx_rhi_result r = fx_rhi_submit(device);
+        if (cases[i].wrong) FX_CHECK(r == FX_RHI_INVALID_ARGUMENT && says(device, cases[i].wrong));
+        else FX_CHECK(r == FX_RHI_OK);
+    }
+    fx_rhi_device_close(device);
+}
+
+static void a_frame_goes_through_or_is_named(void) {
+    fx_rhi_device *device = nothing();
+    fx_rhi_surface window = surface(device, 64, 64);
+    fx_rhi_pipeline pipeline;
+    FX_REQUIRE(try_pipeline(device, shader(device), 8, FX_RHI_RGBA8_UNORM, 0, 0, &pipeline) == FX_RHI_OK);
+    fx_rhi_buffer quad = buffer(device, FX_RHI_VERTEX_BUFFER, 32), indices = buffer(device, FX_RHI_INDEX_BUFFER, 12);
+    fx_rhi_texture target = texture(device, TEX(.width = 8, .height = 8, .usage = RT));
+    fx_rhi_texture plain = texture(device, TEX(.width = 8, .height = 8));
+    fx_rhi_pass_desc on_window = to_surface(window), on_target = to_texture(target), on_plain = to_texture(plain);
+
+    fx_rhi_begin(device);
+    fx_rhi_cmd_begin_pass(device, &on_window);
+    fx_rhi_cmd_set_pipeline(device, pipeline);
+    fx_rhi_cmd_set_vertex_buffer(device, 0, quad, 0);
+    fx_rhi_cmd_draw(device, 4, 1, 0);
+    fx_rhi_cmd_set_index_buffer(device, indices, FX_RHI_INDEX_U16);
+    fx_rhi_cmd_draw_indexed(device, 6, 1, 0, 0);
+    fx_rhi_cmd_end_pass(device);
+    fx_rhi_cmd_begin_pass(device, &on_target);
+    fx_rhi_cmd_end_pass(device);
+    FX_CHECK(fx_rhi_submit(device) == FX_RHI_OK && fx_rhi_device_diagnostics(device)[0] == 0);
+
+    /* Draw with nothing bound. */
+    fx_rhi_begin(device);
+    fx_rhi_cmd_begin_pass(device, &on_window);
+    fx_rhi_cmd_set_pipeline(device, pipeline);
+    fx_rhi_cmd_draw(device, 4, 1, 0);
+    fx_rhi_cmd_end_pass(device);
+    FX_CHECK(fx_rhi_submit(device) == FX_RHI_INVALID_ARGUMENT && says(device, "command 2") && says(device, "vertex buffer slot"));
+
+    /* Draw outside a pass. */
+    fx_rhi_begin(device);
+    fx_rhi_cmd_draw(device, 3, 1, 0);
+    FX_CHECK(fx_rhi_submit(device) == FX_RHI_INVALID_ARGUMENT);
+
+    /* A texture past the sixteenth slot. */
+    fx_rhi_texture picture = texture(device, TEX(.width = 1, .height = 1));
+    fx_rhi_sampler_desc nearest = {.min_filter = FX_RHI_NEAREST, .mag_filter = FX_RHI_NEAREST};
+    fx_rhi_sampler sampler;
+    FX_REQUIRE(fx_rhi_create_sampler(device, &nearest, &sampler) == FX_RHI_OK);
+    fx_rhi_begin(device);
+    fx_rhi_cmd_begin_pass(device, &on_window);
+    fx_rhi_cmd_set_texture(device, FX_RHI_MAX_TEXTURE_SLOTS - 1, picture, sampler);
+    fx_rhi_cmd_set_texture(device, FX_RHI_MAX_TEXTURE_SLOTS, picture, sampler);
+    fx_rhi_cmd_end_pass(device);
+    FX_CHECK(fx_rhi_submit(device) == FX_RHI_INVALID_ARGUMENT && says(device, "command 2") && says(device, "last slot"));
+
+    /* A pass into a texture that cannot be drawn into, and one never ended. */
+    FX_CHECK(pass_alone(device, &on_plain) == FX_RHI_INVALID_ARGUMENT && says(device, "RENDER_TARGET"));
+    fx_rhi_begin(device);
+    fx_rhi_cmd_begin_pass(device, &on_window);
+    FX_CHECK(fx_rhi_submit(device) == FX_RHI_INVALID_ARGUMENT && says(device, "never ended"));
+
+    /* The wrong kind of buffer in the wrong slot. */
+    fx_rhi_begin(device);
+    fx_rhi_cmd_begin_pass(device, &on_window);
+    fx_rhi_cmd_set_index_buffer(device, quad, FX_RHI_INDEX_U16);
+    fx_rhi_cmd_end_pass(device);
+    FX_CHECK(fx_rhi_submit(device) == FX_RHI_INVALID_ARGUMENT);
+
+    /* And after all that a good frame still goes through, recorded in one call. */
+    fx_rhi_command frame[2] = {{.kind = FX_RHI_CMD_BEGIN_PASS}, {.kind = FX_RHI_CMD_END_PASS}};
+    frame[0].u.pass = &on_window;
+    fx_rhi_begin(device);
+    fx_rhi_record(device, frame, 2);
+    FX_CHECK(fx_rhi_submit(device) == FX_RHI_OK);
+    fx_rhi_device_close(device);
+}
+
+static void every_colour_attachment_is_checked(void) {
+    fx_rhi_device *device = nothing();
+    fx_rhi_texture color = texture(device, TEX(.width = 8, .height = 8, .usage = RT));
+    fx_rhi_texture normal = texture(device, TEX(.width = 8, .height = 8, .usage = RT));
+    fx_rhi_texture not_a_target = texture(device, TEX(.width = 8, .height = 8));
+    fx_rhi_surface window = surface(device, 8, 8);
+    fx_rhi_pass_desc pass = to_texture(color);
+    pass.color_count = 2;
+    pass.colors[1] = fx_rhi_color_to_texture(normal);
+    FX_CHECK(pass_alone(device, &pass) == FX_RHI_OK && fx_rhi_device_diagnostics(device)[0] == 0);
+    pass.colors[1] = fx_rhi_color_to_texture(not_a_target);
+    FX_CHECK(pass_alone(device, &pass) == FX_RHI_INVALID_ARGUMENT && says(device, "RENDER_TARGET"));
+    /* A multi-attachment pass cannot target the surface, first or not. */
+    pass.colors[1] = fx_rhi_color_to_surface(window);
+    FX_CHECK(pass_alone(device, &pass) == FX_RHI_INVALID_ARGUMENT && says(device, "surface"));
+    pass.colors[0] = fx_rhi_color_to_surface(window);
+    pass.colors[1] = fx_rhi_color_to_texture(normal);
+    FX_CHECK(pass_alone(device, &pass) == FX_RHI_INVALID_ARGUMENT && says(device, "surface"));
+    /* Both or neither of a texture and a surface. */
+    pass = to_texture(color);
+    pass.colors[0].surface = window;
+    FX_CHECK(pass_alone(device, &pass) == FX_RHI_INVALID_ARGUMENT && says(device, "one of them"));
+    fx_rhi_device_close(device);
+}
+
+static void a_shape_a_format_lacks_is_unsupported_first(void) {
+    fx_rhi_device *device = tweaked(no_volumes);
+    const fx_rhi_caps *caps = fx_rhi_device_caps(device);
+    FX_CHECK(caps->formats[FX_RHI_RGBA8_UNORM].dimensions & 1u << FX_RHI_D3);
+    FX_CHECK(!(caps->formats[FX_RHI_DEPTH32_FLOAT].dimensions & 1u << FX_RHI_D3));
+    FX_CHECK(try_texture(device, TEX(.dimension = FX_RHI_D3, .width = 4, .height = 4, .depth_or_layers = 4, .format = FX_RHI_DEPTH32_FLOAT, .usage = RT)) == FX_RHI_UNSUPPORTED);
+    FX_CHECK(says(device, "shape"));
+    /* The colour volume has its shape, and is past this device's limit of none. */
+    FX_CHECK(try_texture(device, TEX(.dimension = FX_RHI_D3, .width = 4, .height = 4, .depth_or_layers = 4)) == FX_RHI_INVALID_ARGUMENT);
+    FX_CHECK(try_texture(device, TEX(.width = 4, .height = 4, .format = FX_RHI_DEPTH32_FLOAT, .usage = RT)) == FX_RHI_OK);
+    FX_CHECK(fx_rhi_device_info(device).backend == FX_RHI_OTHER && strcmp(fx_rhi_device_info(device).name, "tweaked") == 0);
+    fx_rhi_device_close(device);
+}
+
+static void whole_blocks_where_the_device_wants_them(void) {
+    fx_rhi_device *whole = tweaked(whole_blocks), *any = nothing();
+    /* 10 by 10 is two and a half BC1 blocks each way. */
+    FX_CHECK(try_texture(whole, TEX(.width = 10, .height = 10, .format = FX_RHI_BC1_RGBA_UNORM)) == FX_RHI_UNSUPPORTED && says(whole, "whole blocks"));
+    FX_CHECK(try_texture(whole, TEX(.width = 12, .height = 8, .format = FX_RHI_BC1_RGBA_UNORM)) == FX_RHI_OK);
+    /* Levels below the first may end in a partial block anywhere. */
+    FX_CHECK(try_texture(whole, TEX(.width = 12, .height = 8, .format = FX_RHI_BC1_RGBA_UNORM, .mip_levels = FX_RHI_FULL_MIPS)) == FX_RHI_OK);
+    FX_CHECK(try_texture(any, TEX(.width = 10, .height = 10, .format = FX_RHI_BC1_RGBA_UNORM)) == FX_RHI_OK);
+    fx_rhi_device_close(whole);
+    fx_rhi_device_close(any);
+}
+
+static void a_texture_is_a_shape(void) {
+    fx_rhi_device *device = nothing();
+    fx_rhi_texture_info info;
+    fx_rhi_texture_info_of(device, texture(device, TEX(.width = 16, .height = 8)), &info);
+    FX_CHECK(info.dimension == FX_RHI_D2 && info.mip_levels == 1 && info.depth_or_layers == 1 && info.samples == 1 && info.usage == FX_RHI_USAGE_SAMPLED);
+    fx_rhi_texture_info_of(device, texture(device, TEX(.width = 16, .height = 8, .mip_levels = FX_RHI_FULL_MIPS)), &info);
+    FX_CHECK(info.mip_levels == 5);
+    fx_rhi_texture_info_of(device, texture(device, TEX(.dimension = FX_RHI_CUBE, .width = 32, .height = 32, .mip_levels = FX_RHI_FULL_MIPS)), &info);
+    FX_CHECK(info.depth_or_layers == 6 && info.mip_levels == 6);
+    fx_rhi_texture_info_of(device, texture(device, TEX(.dimension = FX_RHI_D3, .width = 8, .height = 8, .depth_or_layers = 16, .mip_levels = FX_RHI_FULL_MIPS)), &info);
+    FX_CHECK(info.depth_or_layers == 16 && info.mip_levels == 5);
+    fx_rhi_texture_info_of(device, texture(device, TEX(.dimension = FX_RHI_D2_ARRAY, .width = 8, .height = 8, .depth_or_layers = 4)), &info);
+    FX_CHECK(info.depth_or_layers == 4);
+    fx_rhi_device_close(device);
+}
+
+static void a_texture_that_does_not_add_up_is_named(void) {
+    fx_rhi_device *device = nothing();
+    struct { fx_rhi_texture_desc desc; const char *why; } cases[] = {
+        {TEX(.dimension = FX_RHI_CUBE, .width = 8, .height = 4), "square"},
+        {TEX(.width = 8, .height = 8, .depth_or_layers = 3), "D2_ARRAY"},
+        {TEX(.width = 8, .height = 8, .mip_levels = 5), "more mip levels"},
+        {TEX(.width = 8, .height = 8, .format = FX_RHI_BC1_RGBA_UNORM, .usage = RT), "compressed"},
+        {TEX(.width = 8, .height = 8, .samples = 4), "USAGE_RENDER_TARGET"},
+        {TEX(.width = 8, .height = 8, .samples = 4, .usage = BOTH), "cannot be sampled"},
+        {TEX(.dimension = FX_RHI_D3, .width = 8, .height = 8, .depth_or_layers = 8, .samples = 4, .usage = RT), "only a D2"},
+        {TEX(.width = 8, .height = 8, .samples = 4, .mip_levels = 2, .usage = RT), "one mip level"},
+        {TEX(.width = 99999, .height = 8), "max_texture_2d"},
+        {TEX(.width = 8, .height = 8, .usage = 4), "neither sampled"},
+    };
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        FX_CHECK(try_texture(device, cases[i].desc) == FX_RHI_INVALID_ARGUMENT);
+        FX_CHECK(says(device, cases[i].why));
+    }
+    /* Data for a cube is six faces, and a short one is named. */
+    static const uint8_t faces[8 * 8 * 4 * 6];
+    FX_CHECK(try_texture(device, TEX(.dimension = FX_RHI_CUBE, .width = 8, .height = 8, .data = faces, .data_size = 8 * 8 * 4)) == FX_RHI_INVALID_ARGUMENT);
+    FX_CHECK(try_texture(device, TEX(.dimension = FX_RHI_CUBE, .width = 8, .height = 8, .data = faces, .data_size = sizeof faces)) == FX_RHI_OK);
+    fx_rhi_device_close(device);
+}
+
+static void what_the_device_lacks_is_unsupported(void) {
+    fx_rhi_device *device = tweaked(modest_caps);
+    const fx_rhi_caps *caps = fx_rhi_device_caps(device);
+    FX_CHECK(!(caps->formats[FX_RHI_BC7_RGBA_UNORM].flags & FX_RHI_FORMAT_SAMPLED));
+    FX_CHECK(caps->formats[FX_RHI_RGBA8_UNORM].sample_counts & 4 && !(caps->formats[FX_RHI_RGBA8_UNORM].sample_counts & 8));
+    FX_CHECK(try_texture(device, TEX(.width = 8, .height = 8, .format = FX_RHI_BC7_RGBA_UNORM)) == FX_RHI_UNSUPPORTED && says(device, "cannot sample"));
+    FX_CHECK(try_texture(device, TEX(.width = 8, .height = 8, .samples = 8, .usage = RT)) == FX_RHI_UNSUPPORTED);
+    FX_CHECK(try_texture(device, TEX(.width = 8, .height = 8, .samples = 4, .usage = RT)) == FX_RHI_OK);
+    /* Beyond a limit is a mistake in the request, against what the device said. */
+    FX_CHECK(try_texture(device, TEX(.width = 2048, .height = 8)) == FX_RHI_INVALID_ARGUMENT);
+    fx_rhi_sampler s;
+    fx_rhi_sampler_desc border = {0}, bias = {0}, taps = {0}, backwards = {0};
+    border.wrap_u = FX_RHI_BORDER;
+    bias.lod_bias = 0.5f;
+    taps.max_anisotropy = 16, taps.mip_filter = FX_RHI_MIP_LINEAR;
+    backwards.lod_min = 4, backwards.lod_max = 2;
+    FX_CHECK(fx_rhi_create_sampler(device, &border, &s) == FX_RHI_UNSUPPORTED);
+    FX_CHECK(fx_rhi_create_sampler(device, &bias, &s) == FX_RHI_UNSUPPORTED);
+    FX_CHECK(fx_rhi_create_sampler(device, &taps, &s) == FX_RHI_OK); /* clamped, not refused */
+    FX_CHECK(fx_rhi_create_sampler(device, &backwards, &s) == FX_RHI_INVALID_ARGUMENT);
+    fx_rhi_device_close(device);
+}
+
+static void a_region_is_checked_against_its_level(void) {
+    fx_rhi_device *device = nothing();
+    fx_rhi_texture t = texture(device, TEX(.width = 8, .height = 8, .mip_levels = FX_RHI_FULL_MIPS));
+    static const uint8_t level1[4 * 4 * 4], padded[32 * 3 + 16];
+    fx_rhi_texture_region whole1 = {.mip = 1}, corner = {.mip = 1, .x = 2, .y = 2, .width = 2, .height = 2};
+    fx_rhi_texture_region too_deep = {.mip = 9}, too_wide = {.mip = 1, .x = 3, .width = 2};
+    FX_CHECK(fx_rhi_write_texture(device, t, &whole1, level1, sizeof level1, 0, 0) == FX_RHI_OK);
+    FX_CHECK(fx_rhi_write_texture(device, t, &corner, level1, 2 * 2 * 4, 0, 0) == FX_RHI_OK);
+    FX_CHECK(fx_rhi_write_texture(device, t, &too_deep, level1, sizeof level1, 0, 0) == FX_RHI_INVALID_ARGUMENT && says(device, "mip level"));
+    FX_CHECK(fx_rhi_write_texture(device, t, &too_wide, level1, sizeof level1, 0, 0) == FX_RHI_INVALID_ARGUMENT && says(device, "past the level"));
+    FX_CHECK(fx_rhi_write_texture(device, t, &whole1, level1, 8, 0, 0) == FX_RHI_INVALID_ARGUMENT && says(device, "fewer bytes"));
+    FX_CHECK(fx_rhi_write_texture(device, t, &whole1, level1, sizeof level1, 8, 0) == FX_RHI_INVALID_ARGUMENT && says(device, "narrower"));
+    /* A padded row is fine, and needs the padding in the bytes. */
+    FX_CHECK(fx_rhi_write_texture(device, t, &whole1, padded, sizeof padded, 32, 0) == FX_RHI_OK);
+    /* A cube is written a face at a time, or all six. */
+    fx_rhi_texture cube = texture(device, TEX(.dimension = FX_RHI_CUBE, .width = 4, .height = 4));
+    static const uint8_t all[4 * 4 * 4 * 6];
+    fx_rhi_texture_region face3 = {.z = 3, .depth = 1}, face6 = {.z = 6}, two = {.z = 5, .depth = 2};
+    FX_CHECK(fx_rhi_write_texture(device, cube, &face3, level1, sizeof level1, 0, 0) == FX_RHI_OK);
+    FX_CHECK(fx_rhi_write_texture(device, cube, &face6, level1, sizeof level1, 0, 0) == FX_RHI_INVALID_ARGUMENT);
+    FX_CHECK(fx_rhi_write_texture(device, cube, &two, level1, sizeof level1, 0, 0) == FX_RHI_INVALID_ARGUMENT);
+    FX_CHECK(fx_rhi_write_texture(device, cube, NULL, level1, sizeof level1, 0, 0) == FX_RHI_INVALID_ARGUMENT);
+    FX_CHECK(fx_rhi_write_texture(device, cube, NULL, all, sizeof all, 0, 0) == FX_RHI_OK);
+    /* A depth texture takes nothing from memory. */
+    fx_rhi_texture depth = texture(device, TEX(.width = 4, .height = 4, .format = FX_RHI_DEPTH32_FLOAT, .usage = RT));
+    FX_CHECK(fx_rhi_write_texture(device, depth, NULL, level1, sizeof level1, 0, 0) == FX_RHI_INVALID_ARGUMENT);
+    fx_rhi_device_close(device);
+}
+
+static void a_compressed_texture_is_whole_blocks(void) {
+    fx_rhi_device *device = nothing();
+    /* 8 by 8 of BC1 is four blocks of eight bytes. */
+    fx_rhi_texture t = texture(device, TEX(.width = 8, .height = 8, .format = FX_RHI_BC1_RGBA_UNORM, .mip_levels = FX_RHI_FULL_MIPS));
+    static const uint8_t blocks[32];
+    fx_rhi_texture_region block = {.x = 4, .y = 4, .width = 4, .height = 4}, half = {.x = 2, .width = 4, .height = 4}, last = {.mip = 3};
+    FX_CHECK(fx_rhi_write_texture(device, t, NULL, blocks, sizeof blocks, 0, 0) == FX_RHI_OK);
+    FX_CHECK(fx_rhi_write_texture(device, t, &block, blocks, 8, 0, 0) == FX_RHI_OK);
+    FX_CHECK(fx_rhi_write_texture(device, t, &half, blocks, 8, 0, 0) == FX_RHI_INVALID_ARGUMENT && says(device, "whole blocks"));
+    FX_CHECK(fx_rhi_write_texture(device, t, &last, blocks, 8, 0, 0) == FX_RHI_OK); /* one texel, one block */
+    uint8_t pixels[256];
+    FX_CHECK(fx_rhi_read_texture(device, t, NULL, pixels, sizeof pixels) == FX_RHI_INVALID_ARGUMENT);
+    fx_rhi_device_close(device);
+}
+
+static void a_read_names_its_image(void) {
+    fx_rhi_device *device = nothing();
+    fx_rhi_texture array = texture(device, TEX(.dimension = FX_RHI_D2_ARRAY, .width = 8, .height = 4, .depth_or_layers = 3, .mip_levels = FX_RHI_FULL_MIPS));
+    uint8_t pixels[8 * 8 * 4];
+    fx_rhi_subresource level = {2, 2}, deep = {4, 0}, layer = {0, 3};
+    FX_CHECK(fx_rhi_read_texture(device, array, &level, pixels, 2 * 1 * 4) == FX_RHI_OK);
+    FX_CHECK(fx_rhi_read_texture(device, array, &deep, pixels, sizeof pixels) == FX_RHI_INVALID_ARGUMENT);
+    FX_CHECK(fx_rhi_read_texture(device, array, &layer, pixels, sizeof pixels) == FX_RHI_INVALID_ARGUMENT);
+    /* A volume's slices shrink with its levels; an array's layers do not. */
+    fx_rhi_texture volume = texture(device, TEX(.dimension = FX_RHI_D3, .width = 8, .height = 8, .depth_or_layers = 8, .mip_levels = FX_RHI_FULL_MIPS));
+    fx_rhi_subresource slice = {1, 3}, gone = {1, 4}, last = {3, 2};
+    FX_CHECK(fx_rhi_read_texture(device, volume, &slice, pixels, sizeof pixels) == FX_RHI_OK);
+    FX_CHECK(fx_rhi_read_texture(device, volume, &gone, pixels, sizeof pixels) == FX_RHI_INVALID_ARGUMENT);
+    FX_CHECK(fx_rhi_read_texture(device, array, &last, pixels, sizeof pixels) == FX_RHI_OK);
+    fx_rhi_device_close(device);
+}
+
+static void depth_alone_a_level_or_a_face(void) {
+    fx_rhi_device *device = nothing();
+    fx_rhi_pipeline shadow;
+    FX_REQUIRE(try_pipeline(device, shader(device), 12, 0, FX_RHI_DEPTH32_FLOAT, 0, &shadow) == FX_RHI_OK);
+    fx_rhi_buffer vertices = buffer(device, FX_RHI_VERTEX_BUFFER, 36);
+    fx_rhi_texture shadow_map = texture(device, TEX(.width = 16, .height = 16, .format = FX_RHI_DEPTH32_FLOAT, .usage = BOTH));
+    fx_rhi_texture shadow_cube = texture(device, TEX(.dimension = FX_RHI_CUBE, .width = 16, .height = 16, .format = FX_RHI_DEPTH32_FLOAT, .usage = RT));
+    fx_rhi_texture atlas = texture(device, TEX(.width = 16, .height = 16, .mip_levels = FX_RHI_FULL_MIPS, .usage = BOTH));
+    fx_rhi_pass_desc depth_only = {0}, face = {0}, level2 = to_texture(atlas);
+    depth_only.depth = fx_rhi_depth_to(shadow_map);
+    face.depth = fx_rhi_depth_to(shadow_cube);
+    face.depth.layer = 4;
+    level2.colors[0].mip_level = 2;
+
+    fx_rhi_begin(device);
+    fx_rhi_cmd_begin_pass(device, &depth_only);
+    fx_rhi_cmd_set_pipeline(device, shadow);
+    fx_rhi_cmd_set_vertex_buffer(device, 0, vertices, 0);
+    fx_rhi_cmd_draw(device, 3, 1, 0);
+    fx_rhi_cmd_end_pass(device);
+    fx_rhi_cmd_begin_pass(device, &face);
+    fx_rhi_cmd_end_pass(device);
+    fx_rhi_cmd_begin_pass(device, &level2);
+    fx_rhi_cmd_end_pass(device);
+    fx_rhi_cmd_generate_mips(device, atlas);
+    FX_CHECK(fx_rhi_submit(device) == FX_RHI_OK);
+
+    fx_rhi_pass_desc empty = {0};
+    FX_CHECK(pass_alone(device, &empty) == FX_RHI_INVALID_ARGUMENT && says(device, "nothing to draw into"));
+    level2.colors[0].mip_level = 5;
+    FX_CHECK(pass_alone(device, &level2) == FX_RHI_INVALID_ARGUMENT && says(device, "mip level"));
+    face.depth.layer = 6;
+    FX_CHECK(pass_alone(device, &face) == FX_RHI_INVALID_ARGUMENT);
+    /* A depth buffer for the wrong level, then the right one: level one of 16 is 8. */
+    fx_rhi_pass_desc level1 = to_texture(atlas);
+    level1.colors[0].mip_level = 1;
+    level1.depth = fx_rhi_depth_to(shadow_map);
+    FX_CHECK(pass_alone(device, &level1) == FX_RHI_INVALID_ARGUMENT && says(device, "different sizes"));
+    level1.depth = fx_rhi_depth_to(texture(device, TEX(.width = 8, .height = 8, .format = FX_RHI_DEPTH32_FLOAT, .usage = RT)));
+    FX_CHECK(pass_alone(device, &level1) == FX_RHI_OK);
+    fx_rhi_device_close(device);
+}
+
+static void multisampled_passes_resolve(void) {
+    fx_rhi_device *device = nothing();
+    fx_rhi_surface window = surface(device, 16, 16), small = surface(device, 8, 16);
+    fx_rhi_shader s = shader(device);
+    fx_rhi_pipeline single, multi, p;
+    FX_REQUIRE(try_pipeline(device, s, 0, FX_RHI_RGBA8_UNORM, 0, 0, &single) == FX_RHI_OK);
+    FX_REQUIRE(try_pipeline(device, s, 0, FX_RHI_RGBA8_UNORM, 0, 4, &multi) == FX_RHI_OK);
+    FX_CHECK(try_pipeline(device, s, 0, FX_RHI_RGBA8_UNORM, 0, 3, &p) == FX_RHI_INVALID_ARGUMENT);
+    FX_CHECK(try_pipeline(device, s, 0, 0, 0, 0, &p) == FX_RHI_INVALID_ARGUMENT && says(device, "draws into nothing"));
+    fx_rhi_texture msaa = texture(device, TEX(.width = 16, .height = 16, .samples = 4, .usage = RT));
+    fx_rhi_texture resolved = texture(device, TEX(.width = 16, .height = 16, .usage = RT));
+    fx_rhi_texture other_size = texture(device, TEX(.width = 8, .height = 8, .usage = RT));
+    fx_rhi_texture other_format = texture(device, TEX(.width = 16, .height = 16, .format = FX_RHI_RGBA16_FLOAT, .usage = RT));
+
+    fx_rhi_pass_desc into_texture = to_texture(msaa), into_window = to_texture(msaa), plain = to_texture(msaa);
+    into_texture.colors[0].resolve_texture = resolved;
+    into_window.colors[0].resolve_surface = window;
+    fx_rhi_begin(device);
+    fx_rhi_cmd_begin_pass(device, &into_texture);
+    fx_rhi_cmd_set_pipeline(device, multi);
+    fx_rhi_cmd_draw(device, 3, 1, 0);
+    fx_rhi_cmd_end_pass(device);
+    fx_rhi_cmd_begin_pass(device, &into_window);
+    fx_rhi_cmd_end_pass(device);
+    FX_CHECK(fx_rhi_submit(device) == FX_RHI_OK);
+    into_window.colors[0].resolve_surface = small;
+    FX_CHECK(pass_alone(device, &into_window) == FX_RHI_INVALID_ARGUMENT && says(device, "another size"));
+
+    /* A pipeline for one sample in a pass of four. */
+    fx_rhi_begin(device);
+    fx_rhi_cmd_begin_pass(device, &plain);
+    fx_rhi_cmd_set_pipeline(device, single);
+    fx_rhi_cmd_draw(device, 3, 1, 0);
+    fx_rhi_cmd_end_pass(device);
+    FX_CHECK(fx_rhi_submit(device) == FX_RHI_INVALID_ARGUMENT && says(device, "samples"));
+
+    /* Resolving what is not multisampled, or into what does not match. */
+    fx_rhi_pass_desc bad[5] = {to_texture(resolved), to_surface(window), to_texture(msaa), to_texture(msaa), to_texture(msaa)};
+    bad[0].colors[0].resolve_texture = other_size;
+    bad[1].colors[0].resolve_texture = resolved;
+    bad[2].colors[0].resolve_texture = other_size;
+    bad[3].colors[0].resolve_texture = other_format;
+    bad[4].colors[0].resolve_texture = msaa;
+    for (int i = 0; i < 5; i++) FX_CHECK(pass_alone(device, &bad[i]) == FX_RHI_INVALID_ARGUMENT);
+    fx_rhi_device_close(device);
+}
+
+static void generate_mips_outside_a_pass(void) {
+    fx_rhi_device *device = tweaked(modest_caps);
+    fx_rhi_texture chain = texture(device, TEX(.width = 16, .height = 16, .mip_levels = FX_RHI_FULL_MIPS));
+    fx_rhi_texture flat = texture(device, TEX(.width = 16, .height = 16));
+    fx_rhi_texture depth = texture(device, TEX(.width = 16, .height = 16, .format = FX_RHI_DEPTH32_FLOAT, .mip_levels = FX_RHI_FULL_MIPS, .usage = RT));
+    fx_rhi_texture target = texture(device, TEX(.width = 16, .height = 16, .usage = RT));
+    fx_rhi_texture none = {0};
+    fx_rhi_begin(device);
+    fx_rhi_cmd_generate_mips(device, chain);
+    FX_CHECK(fx_rhi_submit(device) == FX_RHI_OK);
+    fx_rhi_begin(device);
+    fx_rhi_cmd_generate_mips(device, flat);
+    FX_CHECK(fx_rhi_submit(device) == FX_RHI_INVALID_ARGUMENT && says(device, "nothing below it"));
+    fx_rhi_begin(device);
+    fx_rhi_cmd_generate_mips(device, depth);
+    FX_CHECK(fx_rhi_submit(device) == FX_RHI_INVALID_ARGUMENT);
+    fx_rhi_pass_desc pass = to_texture(target);
+    fx_rhi_begin(device);
+    fx_rhi_cmd_begin_pass(device, &pass);
+    fx_rhi_cmd_generate_mips(device, chain);
+    fx_rhi_cmd_end_pass(device);
+    FX_CHECK(fx_rhi_submit(device) == FX_RHI_INVALID_ARGUMENT && says(device, "inside a pass"));
+    fx_rhi_begin(device);
+    fx_rhi_cmd_generate_mips(device, none);
+    FX_CHECK(fx_rhi_submit(device) == FX_RHI_INVALID_ARGUMENT);
+    fx_rhi_device_close(device);
+}
+
+static void fewer_colour_attachments(void) {
+    fx_rhi_device *device = tweaked(modest_caps);
+    fx_rhi_pass_desc pass = to_texture(texture(device, TEX(.width = 8, .height = 8, .usage = RT)));
+    pass.colors[1] = fx_rhi_color_to_texture(texture(device, TEX(.width = 8, .height = 8, .usage = RT)));
+    pass.colors[2] = fx_rhi_color_to_texture(texture(device, TEX(.width = 8, .height = 8, .usage = RT)));
+    pass.color_count = 2;
+    FX_CHECK(pass_alone(device, &pass) == FX_RHI_OK);
+    pass.color_count = 3;
+    FX_CHECK(pass_alone(device, &pass) == FX_RHI_INVALID_ARGUMENT && says(device, "max_color_attachments"));
+    fx_rhi_device_close(device);
+}
+
+static fx_rhi_result refuses(const fx_rhi_device_desc *desc, void **impl, const fx_rhi_backend_vtable **vtable) {
+    (void)desc, (void)impl, (void)vtable;
+    return FX_RHI_NO_DEVICE;
+}
+
+static void choosing_a_backend(void) {
+    static const char *const names[] = {"auto", "none", "gl", "gles", "d3d11", "d3d12", "webgl", "vulkan", "other"};
+    size_t count;
+    const fx_rhi_backend *available = fx_rhi_available(&count);
+    FX_CHECK(count >= 1 && available[count - 1] == FX_RHI_NONE);
+    for (size_t i = 0; i < count; i++) {
+        fx_rhi_opener opener;
+        FX_CHECK(fx_rhi_opener_of(available[i], &opener));
+        FX_CHECK(strcmp(opener.name, names[available[i]]) == 0 && opener.tag == available[i]);
+        bool d3d = available[i] == FX_RHI_D3D11 || available[i] == FX_RHI_D3D12 || available[i] == FX_RHI_VULKAN;
+        FX_CHECK(opener.clip == (d3d ? FX_RHI_CLIP_D3D : FX_RHI_CLIP_GL));
+    }
+    fx_rhi_opener opener;
+    FX_CHECK(!fx_rhi_opener_of(FX_RHI_OTHER, &opener) && !fx_rhi_opener_of(FX_RHI_AUTO, &opener));
+    (void)fx_rhi_vulkan_loader_available(); /* safe with or without a loader */
+
+    /* A caller's backend under its own name and clip space, and working. */
+    fx_rhi_opener none;
+    fx_rhi_opener_of(FX_RHI_NONE, &none);
+    fx_rhi_opener mine = {"mine", FX_RHI_OTHER, FX_RHI_CLIP_D3D, none.open};
+    fx_rhi_device *device;
+    FX_REQUIRE(fx_rhi_device_open_with(NULL, &mine, &device) == FX_RHI_OK);
+    FX_CHECK(fx_rhi_device_backend(device) == FX_RHI_OTHER && fx_rhi_device_clip(device) == FX_RHI_CLIP_D3D);
+    FX_CHECK(strcmp(fx_rhi_device_info(device).name, "mine") == 0 && strcmp(fx_rhi_device_info(device).renderer, "nothing at all") == 0);
+    fx_rhi_buffer b = buffer(device, FX_RHI_VERTEX_BUFFER, 16);
+    fx_rhi_destroy_buffer(device, b);
+    FX_CHECK(fx_rhi_update_buffer(device, b, 0, "1234", 4) == FX_RHI_INVALID_HANDLE);
+    fx_rhi_device_close(device);
+
+    fx_rhi_opener absent = {"absent", FX_RHI_OTHER, FX_RHI_CLIP_GL, refuses};
+    FX_CHECK(fx_rhi_device_open_with(NULL, &absent, &device) == FX_RHI_NO_DEVICE && device == NULL);
+    FX_CHECK(fx_rhi_abi_version() == FX_RHI_ABI_VERSION);
+}
+
+static void formats_know_their_sizes(void) {
+    FX_CHECK(fx_rhi_format_describe(FX_RHI_RGBA8_UNORM)->block_bytes == 4);
+    FX_CHECK(fx_rhi_format_describe(FX_RHI_RGBA32_FLOAT)->block_bytes == 16 && fx_rhi_format_describe(FX_RHI_RGBA32_FLOAT)->is_float);
+    FX_CHECK(fx_rhi_format_describe(FX_RHI_DEPTH24_STENCIL8)->depth && fx_rhi_format_describe(FX_RHI_DEPTH24_STENCIL8)->stencil);
+    FX_CHECK(fx_rhi_format_describe(FX_RHI_BGRA8_UNORM_SRGB)->srgb && !fx_rhi_format_describe(FX_RHI_BGRA8_UNORM)->srgb);
+    for (int f = 1; f < FX_RHI_FORMAT_COUNT; f++) {
+        const fx_rhi_format_info *i = fx_rhi_format_describe((fx_rhi_format)f);
+        FX_CHECK(i->block_bytes && i->channels && i->block_width == i->block_height);
+        FX_CHECK(fx_rhi_format_is_compressed((fx_rhi_format)f) == (i->block_width > 1));
+        FX_CHECK(!(i->stencil && !i->depth));
+    }
+    /* A compressed format counts blocks, and the last one counts whole. */
+    FX_CHECK(fx_rhi_format_row_bytes(FX_RHI_BC1_RGBA_UNORM, 10) == 24 && fx_rhi_format_row_count(FX_RHI_BC1_RGBA_UNORM, 10) == 3);
+    FX_CHECK(fx_rhi_format_image_bytes(FX_RHI_BC7_RGBA_UNORM, 1, 1) == 16);
+    FX_CHECK(fx_rhi_format_row_bytes(FX_RHI_ASTC_6X6_UNORM, 13) == 48);
+    FX_CHECK(fx_rhi_format_image_bytes(FX_RHI_RGBA16_FLOAT, 3, 2) == 48);
+    /* Mip levels halve down to one texel. */
+    FX_CHECK(fx_rhi_mip_extent(16, 0) == 16 && fx_rhi_mip_extent(16, 3) == 2 && fx_rhi_mip_extent(16, 9) == 1 && fx_rhi_mip_extent(5, 40) == 1);
+    FX_CHECK(fx_rhi_full_mip_count(1, 1, 1) == 1 && fx_rhi_full_mip_count(16, 8, 1) == 5 && fx_rhi_full_mip_count(1, 1, 300) == 9);
+    FX_CHECK(fx_rhi_vertex_format_size(FX_RHI_FLOAT3) == 12 && fx_rhi_vertex_format_size(FX_RHI_UBYTE4_NORM) == 4);
+    FX_CHECK(sizeof(fx_rhi_command) == 48 && sizeof(fx_rhi_buffer) == 8);
+    FX_CHECK(FX_RHI_BLEND_ALPHA.enabled && FX_RHI_BLEND_ALPHA.src_rgb == FX_RHI_SRC_ALPHA && FX_RHI_BLEND_ALPHA.dst_alpha == FX_RHI_ONE_MINUS_SRC_ALPHA);
+}
+
+static void the_log_prints_without_a_c_library(void) {
+    char text[32];
+    fx_rhi_log log = {text, 0, sizeof text};
+    fx_rhi_log_print(&log, "%s %d %u %x %zu %lld%%", "a", -12, 34u, 255u, (size_t)56, -7ll);
+    FX_CHECK(strcmp(text, "a -12 34 ff 56 -7%") == 0);
+    fx_rhi_log_print(&log, " and much more than will fit in it");
+    FX_CHECK(log.length == sizeof text - 1 && text[sizeof text - 1] == 0);
+}
+
+static void a_long_list_grows_once(void) {
+    fx_rhi_device *device = nothing();
+    fx_rhi_surface window = surface(device, 8, 8);
+    fx_rhi_pass_desc pass = to_surface(window);
+    /* Many frames grow the list once and keep it. */
+    for (int frame = 0; frame < 3; frame++) {
+        fx_rhi_begin(device);
+        fx_rhi_cmd_begin_pass(device, &pass);
+        for (int i = 0; i < 1000; i++) fx_rhi_cmd_set_viewport(device, fx_rhi_viewport_of(8, 8));
+        fx_rhi_cmd_end_pass(device);
+        FX_CHECK(fx_rhi_submit(device) == FX_RHI_OK);
+    }
+    fx_rhi_device_close(device);
+}
+
+int main(void) {
+    keeps_its_books();
+    creation_refuses_what_no_backend_could_do();
+    a_surface_keeps_its_present_mode();
+    a_uniform_range_is_aligned_and_inside();
+    a_frame_goes_through_or_is_named();
+    every_colour_attachment_is_checked();
+    a_shape_a_format_lacks_is_unsupported_first();
+    whole_blocks_where_the_device_wants_them();
+    a_texture_is_a_shape();
+    a_texture_that_does_not_add_up_is_named();
+    what_the_device_lacks_is_unsupported();
+    a_region_is_checked_against_its_level();
+    a_compressed_texture_is_whole_blocks();
+    a_read_names_its_image();
+    depth_alone_a_level_or_a_face();
+    multisampled_passes_resolve();
+    generate_mips_outside_a_pass();
+    fewer_colour_attachments();
+    choosing_a_backend();
+    formats_know_their_sizes();
+    the_log_prints_without_a_c_library();
+    a_long_list_grows_once();
+    return fx_test_result("fluxion_rhi.h");
+}

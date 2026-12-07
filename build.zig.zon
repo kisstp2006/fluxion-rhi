@@ -1,54 +1,47 @@
-// SPDX-License-Identifier: BSD-2-Clause
+// SPDX-License-Identifier: BSL-1.0
 
 .{
     .name = .fluxion_rhi,
-    .version = "0.2.3",
+    .version = "0.3.0",
     .minimum_zig_version = "0.17.0",
     .fingerprint = 0x4163e3da0ff09bfa,
     .dependencies = .{
-        // The three backends, and what they are written against.
+        // The platform macros and the tests' frame.
+        .fluxion_foundation = .{
+            .url = "git+https://github.com/kisstp2006/fluxion-foundation#e6d840da6883e2604f55a140177b3cc8814498c1",
+            .hash = "fluxion_foundation-0.1.0-mkzx8FxDAAC21koYy6Gfa0wpFwQV0-8AuOrBLZsegVpZ",
+        },
+        // The OpenGL and OpenGL ES tables the GL backend talks through.
         .fluxion_gl = .{
-            .url = "git+https://github.com/kisstp2006/fluxion-gl#00ace1381769a0b0400f97566dce334520fb3405",
-            .hash = "fluxion_gl-0.2.0-F9AI4jsKAwDGz3m4xAP4UP_8TWh6zPlIIRO4xl_8UI4h",
+            .url = "git+https://github.com/kisstp2006/fluxion-gl#ee9417e26b7f010e762d9f43e20800e325fc3877",
+            .hash = "fluxion_gl-0.4.0-F9AI4sHmBACuwE_DLAkwMF5O4-hkhYNYfdm0RumA0Uxq",
         },
-        .fluxion_d3d = .{
-            .url = "git+https://github.com/kisstp2006/fluxion-d3d#65e8b1a60da28eb04d7be3fd6c1d58808776a56c",
-            .hash = "fluxion_d3d-0.2.0-ufazEHhEAwDPjqQTs69YFxsMTC_c4CuYMDdQ8ngmjPXa",
+        // The loader those tables are filled through.
+        .fluxion_dyn = .{
+            .url = "git+https://github.com/kisstp2006/fluxion-dyn#3736c5f3ed1c7fca0bd710e5cb57a4e5b952278e",
+            .hash = "fluxion_dyn-0.3.0-5Dy8ESzKAwAws19lIZJlfYQzqsXkT81vKC-YJbj5UpPJ",
         },
-        // The Vulkan loader and generated ABI. The RHI opens it at run time,
-        // just as the Direct3D backend opens its system DLLs. Pinned to the
-        // commit with `src/gen/` (every generated struct/command past the
-        // loader's own door) pushed.
-        .fluxion_vulkan = .{
-            .url = "git+https://github.com/kisstp2006/fluxion-vulkan#9c807a2c652a104209f8ea10b4c35871d94644c5",
-            .hash = "fluxion_vulkan-0.2.0-8VC-cU0TFAAqBALr0rEbHizp_vJE47xi0cLH2Ri02Ko9",
-        },
-        // Not lazy, though only a browser draws with it: off wasm it is the
-        // stub the WebGL backend's tests run against, and it has no
-        // dependencies of its own to fetch. Pinned to a commit that has the
-        // calls the backend binds by slot with, and that names its glue.
+        // WebGL 2 from C: the page's imports in a browser, a recording stub off one.
         .fluxion_webgl = .{
-            .url = "git+https://github.com/kisstp2006/fluxion-webgl#03e8d69277955c3d3b35da3b334aa06724400405",
-            .hash = "fluxion_webgl-0.2.1-8yvbdTQgAwASmw76yY9gTdDHd3QdFb-oD5U_i5We08Qt",
+            .url = "git+https://github.com/kisstp2006/fluxion-webgl#1b41fb6cda5f7cbef3e27efd22301c715eec201c",
+            .hash = "fluxion_webgl-0.3.0-8yvbdSLWAgDMq7fZM7JCqRjmQ3DXzrk9t3yRjAyHf_sd",
         },
-        // `Clip`: which clip space a device wants, so a projection is built
-        // for the backend that was actually opened.
-        .fluxion_math = .{
-            .url = "git+https://github.com/kisstp2006/fluxion-math#a62db408cbf4ac095601b93e62e50bb9946c1383",
-            .hash = "fluxion_math-0.3.0-dfpZBVvICQBESX_Kxz_h8DUuja5rMYIqvS1R6aRafUf8",
+        // DXGI, Direct3D 11 and 12 and the HLSL compiler, their DLLs opened from System32.
+        .fluxion_d3d = .{
+            .url = "git+https://github.com/kisstp2006/fluxion-d3d#e7a2deef89a269ebdaff7fe2fc557b1b5b7ab7aa",
+            .hash = "fluxion_d3d-0.3.0-ufazEAq4AQBUaKS906d6BQeM4NB8iFh8f2dknxIbqF1d",
         },
-        // Generational handles: what a program holds instead of a pointer
-        // into a backend.
-        .fluxion_id = .{
-            .url = "git+https://github.com/kisstp2006/fluxion-id#004a0e93d8dbd3ec227854b3a256a0bd36d07812",
-            .hash = "fluxion_id-0.2.1--9Hv-m_aAwDbzQHIkRiOMUVM6qLetKLouGSkFpk9A-JH",
+        .fluxion_vulkan = .{
+            .url = "git+https://github.com/kisstp2006/fluxion-vulkan#4afa529d6556a05964846e5bc4df019c3dff9a02",
+            .hash = "fluxion_vulkan-0.3.0-8VC-cVTyAQDBZnZTLxABQOUon1O7ipySsKze-tO0eIem",
         },
     },
     .paths = .{
         "build.zig",
         "build.zig.zon",
-        "src",
-        "examples",
+        "Code",
+        "Tools",
+        "UnitTests",
         "README.md",
         "LICENSE",
     },

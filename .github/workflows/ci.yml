@@ -22,9 +22,12 @@ jobs:
       - uses: actions/checkout@v4
       - uses: mlugg/setup-zig@v2
         with:
-          version: 0.16.0
+          version: 0.17.1
       - name: Test
         run: zig build test --summary all
       - name: Build for Windows from Linux
         if: runner.os == 'Linux'
         run: zig build -Dtarget=x86_64-windows --summary all
+      - name: Build for the web
+        if: runner.os == 'Linux'
+        run: zig build native -Dtarget=wasm32-freestanding --summary all

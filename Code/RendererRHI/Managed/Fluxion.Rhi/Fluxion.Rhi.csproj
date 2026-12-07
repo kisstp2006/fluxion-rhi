@@ -1,0 +1,19 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <PackageId>Fluxion.Rhi</PackageId>
+    <Version>0.3.0</Version>
+    <Description>C# layer over the Fluxion RHI C core: one way to draw over OpenGL, OpenGL ES, Direct3D 11 and 12 and Vulkan, with frames recorded in batches and handed over in one call.</Description>
+    <!-- Where the shared library is: `zig build native` puts it in zig-out/bin (Windows) or zig-out/lib. -->
+    <FluxionRhiNativeDir Condition="'$(FluxionRhiNativeDir)' == '' and '$(OS)' == 'Windows_NT'">$(MSBuildThisFileDirectory)../../../../zig-out/bin</FluxionRhiNativeDir>
+    <FluxionRhiNativeDir Condition="'$(FluxionRhiNativeDir)' == ''">$(MSBuildThisFileDirectory)../../../../zig-out/lib</FluxionRhiNativeDir>
+  </PropertyGroup>
+  <ItemGroup>
+    <None Include="$(FluxionRhiNativeDir)/*fluxion_rhi.so;$(FluxionRhiNativeDir)/*fluxion_rhi.dylib;$(FluxionRhiNativeDir)/*fluxion_rhi.dll"
+          Link="%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+  </ItemGroup>
+</Project>

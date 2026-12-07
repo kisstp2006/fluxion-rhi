@@ -1,0 +1,82 @@
+/* SPDX-License-Identifier: BSL-1.0 */
+/* The device as the core keeps it: the backend, the handle pools, the list
+ * being recorded and the last thing worth reading. */
+#ifndef FLUXION_RHI_INTERNAL_H
+#define FLUXION_RHI_INTERNAL_H
+
+#include <stdlib.h>
+#include <string.h>
+
+#include "fluxion_rhi_backend.h"
+
+/* Generational handles: index in the low half, generation in the high. A
+ * slot's generation is odd while it is alive, so a handle of zero, or of any
+ * slot since freed, matches nothing. */
+typedef struct fx_rhi__pool {
+    uint8_t *items;
+    uint32_t *generations;
+    uint32_t *free;
+    uint32_t count, capacity, free_count, item_size;
+} fx_rhi__pool;
+
+static FX_ALWAYS_INLINE void *fx_rhi__pool_get(const fx_rhi__pool *pool, uint64_t handle) {
+    uint32_t index = (uint32_t)handle, generation = (uint32_t)(handle >> 32);
+    if (index >= pool->count || pool->generations[index] != generation || !(generation & 1)) return NULL;
+    return pool->items + (size_t)index * pool->item_size;
+}
+
+void fx_rhi__pool_init(fx_rhi__pool *pool, uint32_t item_size);
+void fx_rhi__pool_free(fx_rhi__pool *pool);
+/* A new slot holding a copy of item: its handle, or 0 out of memory. */
+uint64_t fx_rhi__pool_add(fx_rhi__pool *pool, const void *item);
+/* The slot's item (still readable until the next add), or NULL if not alive. */
+void *fx_rhi__pool_remove(fx_rhi__pool *pool, uint64_t handle);
+/* The next live item from *cursor on, or NULL. */
+void *fx_rhi__pool_next(const fx_rhi__pool *pool, uint32_t *cursor);
+
+typedef struct fx_rhi__native { void *native; } fx_rhi__native;
+
+struct fx_rhi_device {
+    fx_rhi_list list; /* first: fluxion_rhi.h's inline recording writes it */
+    fx_rhi_command scratch;
+    void *impl;
+    const fx_rhi_backend_vtable *vt;
+    fx_rhi_backend tag;
+    const char *name;
+    fx_rhi_clip clip;
+    fx_rhi_caps caps;
+
+    fx_rhi__pool buffers, textures, samplers, shaders, pipelines, surfaces;
+
+    fx_rhi_pass_desc *passes;
+    uint32_t pass_count, pass_capacity;
+    bool out_of_memory;
+
+    fx_rhi_log log;
+    char log_text[8192];
+};
+
+/* Refusals: the message (with "command N: " before it when at is not
+ * SIZE_MAX) becomes the diagnostics, and the result is returned. */
+fx_rhi_result fx_rhi__refuse(fx_rhi_device *device, fx_rhi_result result, size_t at, const char *message);
+#define FX_RHI_REFUSE(device, message) fx_rhi__refuse(device, FX_RHI_INVALID_ARGUMENT, SIZE_MAX, message)
+#define FX_RHI_LACKS(device, message) fx_rhi__refuse(device, FX_RHI_UNSUPPORTED, SIZE_MAX, message)
+static inline void fx_rhi__clear_log(fx_rhi_device *device) {
+    device->log.length = 0;
+    device->log_text[0] = 0;
+}
+
+/* The list's checks, before the backend sees it. */
+fx_rhi_result fx_rhi__validate(fx_rhi_device *device);
+
+/* The built-in backends' openers. */
+fx_rhi_result fx_rhi__none_open(const fx_rhi_device_desc *desc, void **impl, const fx_rhi_backend_vtable **vtable);
+fx_rhi_result fx_rhi__gl_open(const fx_rhi_device_desc *desc, void **impl, const fx_rhi_backend_vtable **vtable);
+fx_rhi_result fx_rhi__gles_open(const fx_rhi_device_desc *desc, void **impl, const fx_rhi_backend_vtable **vtable);
+fx_rhi_result fx_rhi__webgl_open(const fx_rhi_device_desc *desc, void **impl, const fx_rhi_backend_vtable **vtable);
+fx_rhi_result fx_rhi__d3d11_open(const fx_rhi_device_desc *desc, void **impl, const fx_rhi_backend_vtable **vtable);
+fx_rhi_result fx_rhi__d3d12_open(const fx_rhi_device_desc *desc, void **impl, const fx_rhi_backend_vtable **vtable);
+fx_rhi_result fx_rhi__vulkan_open(const fx_rhi_device_desc *desc, void **impl, const fx_rhi_backend_vtable **vtable);
+bool fx_rhi__vulkan_loader_available(void);
+
+#endif

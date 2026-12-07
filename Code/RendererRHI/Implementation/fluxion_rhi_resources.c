@@ -1,0 +1,342 @@
+/* SPDX-License-Identifier: BSL-1.0 */
+/* Buffers, textures, samplers, shaders, pipelines and surfaces: each request
+ * checked against what is wrong everywhere (INVALID_ARGUMENT), then against
+ * what this device lacks (UNSUPPORTED), before its backend is asked. */
+#include "fluxion_rhi_internal.h"
+
+/* The entry into its pool; out of memory, the native object goes again. */
+static fx_rhi_result keep(fx_rhi_device *device, fx_rhi__pool *pool, const void *entry, void (*destroy)(void *, void *), uint64_t *out) {
+    uint64_t handle = fx_rhi__pool_add(pool, entry);
+    if (!handle) {
+        destroy(device->impl, *(void *const *)entry);
+        return FX_RHI_OUT_OF_MEMORY;
+    }
+    *out = handle;
+    return FX_RHI_OK;
+}
+
+static fx_rhi_format_support support_of(const fx_rhi_device *device, fx_rhi_format format) {
+    return device->caps.formats[(unsigned)format < FX_RHI_FORMAT_COUNT ? format : 0];
+}
+
+/* ---- Buffers ------------------------------------------------------------ */
+
+fx_rhi_result fx_rhi_create_buffer(fx_rhi_device *device, const fx_rhi_buffer_desc *desc, fx_rhi_buffer *out) {
+    out->bits = 0;
+    if (desc->size == 0) return FX_RHI_REFUSE(device, "create_buffer: a buffer of zero bytes");
+    if (desc->data && desc->data_size > desc->size) return FX_RHI_REFUSE(device, "create_buffer: more data than size");
+    if ((unsigned)desc->kind > FX_RHI_UNIFORM_BUFFER) return FX_RHI_REFUSE(device, "create_buffer: no such kind");
+    fx_rhi_buffer_entry entry = {0};
+    fx_rhi_result r = device->vt->create_buffer(device->impl, desc, &entry.native);
+    if (r) return r;
+    entry.kind = desc->kind;
+    entry.size = desc->size;
+    entry.dynamic = desc->dynamic || desc->kind == FX_RHI_UNIFORM_BUFFER;
+    return keep(device, &device->buffers, &entry, device->vt->destroy_buffer, &out->bits);
+}
+
+void fx_rhi_destroy_buffer(fx_rhi_device *device, fx_rhi_buffer buffer) {
+    fx_rhi_buffer_entry *entry = fx_rhi__pool_remove(&device->buffers, buffer.bits);
+    if (entry) device->vt->destroy_buffer(device->impl, entry->native);
+}
+
+fx_rhi_result fx_rhi_update_buffer(fx_rhi_device *device, fx_rhi_buffer buffer, size_t offset, const void *bytes, size_t size) {
+    fx_rhi_buffer_entry *entry = fx_rhi__pool_get(&device->buffers, buffer.bits);
+    if (!entry) return FX_RHI_INVALID_HANDLE;
+    if (offset > entry->size || size > entry->size - offset) return FX_RHI_REFUSE(device, "update_buffer: past the end of the buffer");
+    return device->vt->update_buffer(device->impl, entry->native, offset, bytes, size);
+}
+
+/* ---- Textures ----------------------------------------------------------- */
+
+static uint32_t max_u32(uint32_t a, uint32_t b) { return a > b ? a : b; }
+
+fx_rhi_result fx_rhi_create_texture(fx_rhi_device *device, const fx_rhi_texture_desc *in, fx_rhi_texture *out) {
+    out->bits = 0;
+    const fx_rhi_limits *limits = &device->caps.limits;
+    fx_rhi_texture_desc desc = *in;
+    if (!desc.usage) desc.usage = FX_RHI_USAGE_SAMPLED;
+    if (!desc.samples) desc.samples = 1;
+    if (!desc.depth_or_layers) desc.depth_or_layers = 1;
+    if ((unsigned)desc.dimension > FX_RHI_D2_ARRAY) return FX_RHI_REFUSE(device, "create_texture: no such dimension");
+    if (desc.format == FX_RHI_FORMAT_NONE || (unsigned)desc.format >= FX_RHI_FORMAT_COUNT) return FX_RHI_REFUSE(device, "create_texture: no format");
+    if (desc.width == 0 || desc.height == 0) return FX_RHI_REFUSE(device, "create_texture: a texture with no area");
+    /* Which shapes a format comes in is asked before its sizes: a device with
+     * no volumes has no limit worth quoting. */
+    fx_rhi_format_support support = support_of(device, desc.format);
+    if (!(support.dimensions & 1u << desc.dimension))
+        return FX_RHI_LACKS(device, "create_texture: this device cannot make that shape of texture in that format");
+
+    uint32_t largest = max_u32(desc.width, desc.height);
+    switch (desc.dimension) {
+    case FX_RHI_D2:
+        if (desc.depth_or_layers != 1) return FX_RHI_REFUSE(device, "create_texture: a D2 texture has one layer - D2_ARRAY has more");
+        if (largest > limits->max_texture_2d) return FX_RHI_REFUSE(device, "create_texture: larger than the device's max_texture_2d");
+        break;
+    case FX_RHI_D2_ARRAY:
+        if (largest > limits->max_texture_2d) return FX_RHI_REFUSE(device, "create_texture: larger than the device's max_texture_2d");
+        if (desc.depth_or_layers > limits->max_texture_layers) return FX_RHI_REFUSE(device, "create_texture: more layers than the device's max_texture_layers");
+        break;
+    case FX_RHI_CUBE:
+        if (desc.width != desc.height) return FX_RHI_REFUSE(device, "create_texture: the faces of a cube are square");
+        if (largest > limits->max_texture_cube) return FX_RHI_REFUSE(device, "create_texture: larger than the device's max_texture_cube");
+        desc.depth_or_layers = 6;
+        break;
+    case FX_RHI_D3:
+        largest = max_u32(largest, desc.depth_or_layers);
+        if (largest > limits->max_texture_3d) return FX_RHI_REFUSE(device, "create_texture: larger than the device's max_texture_3d");
+        break;
+    }
+
+    uint32_t depth = desc.dimension == FX_RHI_D3 ? desc.depth_or_layers : 1;
+    uint32_t full = fx_rhi_full_mip_count(desc.width, desc.height, depth);
+    if (desc.mip_levels == FX_RHI_FULL_MIPS) desc.mip_levels = full;
+    else if (!desc.mip_levels) desc.mip_levels = 1;
+    else if (desc.mip_levels > full) return FX_RHI_REFUSE(device, "create_texture: more mip levels than the size has");
+
+    /* Mistakes first, then what this device happens to lack. */
+    const fx_rhi_format_info *f = fx_rhi_format_describe(desc.format);
+    bool compressed = f->block_width > 1, target = desc.usage & FX_RHI_USAGE_RENDER_TARGET, sampled = desc.usage & FX_RHI_USAGE_SAMPLED;
+    if (!sampled && !target) return FX_RHI_REFUSE(device, "create_texture: a texture that is neither sampled nor a render target");
+    if (compressed && target) return FX_RHI_REFUSE(device, "create_texture: a compressed format cannot be drawn into");
+    if (sampled && !(support.flags & FX_RHI_FORMAT_SAMPLED)) return FX_RHI_LACKS(device, "create_texture: this device cannot sample that format");
+    if (target && !(support.flags & FX_RHI_FORMAT_RENDER_TARGET)) return FX_RHI_LACKS(device, "create_texture: this device cannot draw into that format");
+    if (compressed && !(device->caps.features & FX_RHI_FEATURE_COMPRESSED_PARTIAL_BLOCKS) &&
+        (desc.width % f->block_width || desc.height % f->block_height))
+        return FX_RHI_LACKS(device, "create_texture: this device wants a compressed texture whose size is whole blocks");
+
+    if (desc.samples != 1) {
+        if (!target) return FX_RHI_REFUSE(device, "create_texture: samples above one need FX_RHI_USAGE_RENDER_TARGET");
+        if (sampled) return FX_RHI_REFUSE(device, "create_texture: a multisampled texture cannot be sampled - resolve it into one that can");
+        if (desc.dimension != FX_RHI_D2) return FX_RHI_REFUSE(device, "create_texture: only a D2 texture can be multisampled");
+        if (desc.mip_levels != 1) return FX_RHI_REFUSE(device, "create_texture: a multisampled texture has one mip level");
+        if (desc.data) return FX_RHI_REFUSE(device, "create_texture: a multisampled texture cannot be filled from memory");
+        bool power = (desc.samples & (desc.samples - 1)) == 0;
+        uint32_t bit = 0;
+        while (bit < 8 && (1u << bit) != desc.samples) bit++;
+        if (!power || bit >= 8 || !(support.sample_counts & 1u << bit))
+            return FX_RHI_LACKS(device, "create_texture: this device cannot multisample that format that many times");
+    }
+
+    if (f->depth && desc.data) return FX_RHI_REFUSE(device, "create_texture: a depth texture cannot be filled from memory");
+    if (desc.data) {
+        size_t tight = fx_rhi_format_row_bytes(desc.format, desc.width);
+        size_t pitch = desc.row_pitch ? desc.row_pitch : tight;
+        if (pitch < tight) return FX_RHI_REFUSE(device, "create_texture: a row pitch narrower than a row");
+        size_t rows = fx_rhi_format_row_count(desc.format, desc.height);
+        size_t slices = (size_t)(desc.dimension == FX_RHI_D3 ? 1 : desc.depth_or_layers) * depth;
+        size_t needed = pitch * rows * (slices - 1) + pitch * (rows - 1) + tight;
+        if (desc.data_size < needed) return FX_RHI_REFUSE(device, "create_texture: fewer bytes than the size and pitch need");
+        desc.row_pitch = pitch;
+    }
+
+    fx_rhi_texture_entry entry = {0};
+    fx_rhi_result r = device->vt->create_texture(device->impl, &desc, &entry.native);
+    if (r) return r;
+    entry.dimension = desc.dimension;
+    entry.width = desc.width;
+    entry.height = desc.height;
+    entry.depth_or_layers = desc.depth_or_layers;
+    entry.mip_levels = desc.mip_levels;
+    entry.samples = desc.samples;
+    entry.format = desc.format;
+    entry.usage = desc.usage;
+    return keep(device, &device->textures, &entry, device->vt->destroy_texture, &out->bits);
+}
+
+void fx_rhi_destroy_texture(fx_rhi_device *device, fx_rhi_texture texture) {
+    fx_rhi_texture_entry *entry = fx_rhi__pool_remove(&device->textures, texture.bits);
+    if (entry) device->vt->destroy_texture(device->impl, entry->native);
+}
+
+fx_rhi_result fx_rhi_write_texture(fx_rhi_device *device, fx_rhi_texture texture, const fx_rhi_texture_region *region,
+                                   const void *bytes, size_t size, size_t row_pitch, size_t slice_pitch) {
+    fx_rhi_texture_entry *entry = fx_rhi__pool_get(&device->textures, texture.bits);
+    if (!entry) return FX_RHI_INVALID_HANDLE;
+    const fx_rhi_format_info *f = fx_rhi_format_describe(entry->format);
+    if (f->depth) return FX_RHI_REFUSE(device, "write_texture: a depth texture cannot be filled from memory");
+    if (entry->samples != 1) return FX_RHI_REFUSE(device, "write_texture: a multisampled texture cannot be filled from memory");
+
+    static const fx_rhi_texture_region all;
+    fx_rhi_texture_region box = region ? *region : all;
+    if (box.mip >= entry->mip_levels) return FX_RHI_REFUSE(device, "write_texture: a mip level the texture does not have");
+    uint32_t width = fx_rhi_mip_extent(entry->width, box.mip), height = fx_rhi_mip_extent(entry->height, box.mip);
+    uint32_t slices = fx_rhi_texture_slices(entry, box.mip);
+    if (box.x >= width || box.y >= height || box.z >= slices) return FX_RHI_REFUSE(device, "write_texture: the region starts outside the level");
+    if (!box.width) box.width = width - box.x;
+    if (!box.height) box.height = height - box.y;
+    if (!box.depth) box.depth = slices - box.z;
+    if (box.width > width - box.x || box.height > height - box.y || box.depth > slices - box.z)
+        return FX_RHI_REFUSE(device, "write_texture: the region reaches past the level");
+
+    /* A compressed format is written in whole blocks: a box that starts inside
+     * one, or stops inside one short of the edge, has no bytes to say. */
+    if (f->block_width > 1 && (box.x % f->block_width || box.y % f->block_height ||
+                               (box.width % f->block_width && box.x + box.width != width) ||
+                               (box.height % f->block_height && box.y + box.height != height)))
+        return FX_RHI_REFUSE(device, "write_texture: a region of a compressed texture must be whole blocks");
+
+    size_t tight = fx_rhi_format_row_bytes(entry->format, box.width);
+    size_t pitch = row_pitch ? row_pitch : tight;
+    if (pitch < tight) return FX_RHI_REFUSE(device, "write_texture: a row pitch narrower than a row");
+    size_t rows = fx_rhi_format_row_count(entry->format, box.height);
+    size_t slice = slice_pitch ? slice_pitch : pitch * rows;
+    if (box.depth > 1 && slice < pitch * rows) return FX_RHI_REFUSE(device, "write_texture: a slice pitch smaller than a slice");
+    if (size < slice * (box.depth - 1) + pitch * (rows - 1) + tight) return FX_RHI_REFUSE(device, "write_texture: fewer bytes than the region needs");
+    return device->vt->write_texture(device->impl, entry->native, entry, &box, bytes, pitch, slice);
+}
+
+fx_rhi_result fx_rhi_read_texture(fx_rhi_device *device, fx_rhi_texture texture, const fx_rhi_subresource *sub, void *out, size_t capacity) {
+    fx_rhi_texture_entry *entry = fx_rhi__pool_get(&device->textures, texture.bits);
+    if (!entry) return FX_RHI_INVALID_HANDLE;
+    fx_rhi_subresource at = {0, 0};
+    if (sub) at = *sub;
+    const fx_rhi_format_info *f = fx_rhi_format_describe(entry->format);
+    if (f->depth) return FX_RHI_REFUSE(device, "read_texture: a depth texture cannot be read as colour");
+    if (f->block_width > 1) return FX_RHI_REFUSE(device, "read_texture: a compressed texture cannot be read as colour");
+    if (entry->samples != 1) return FX_RHI_REFUSE(device, "read_texture: a multisampled texture cannot be read - resolve it first");
+    if (at.mip >= entry->mip_levels) return FX_RHI_REFUSE(device, "read_texture: a mip level the texture does not have");
+    if (at.layer >= fx_rhi_texture_slices(entry, at.mip)) return FX_RHI_REFUSE(device, "read_texture: a layer, face or slice the texture does not have");
+    if (capacity < (size_t)fx_rhi_mip_extent(entry->width, at.mip) * fx_rhi_mip_extent(entry->height, at.mip) * 4)
+        return FX_RHI_REFUSE(device, "read_texture: out holds fewer than width * height * 4 bytes");
+    return device->vt->read_texture(device->impl, entry->native, entry, at, out);
+}
+
+fx_rhi_result fx_rhi_texture_info_of(fx_rhi_device *device, fx_rhi_texture texture, fx_rhi_texture_info *out) {
+    fx_rhi_texture_entry *e = fx_rhi__pool_get(&device->textures, texture.bits);
+    if (!e) return FX_RHI_INVALID_HANDLE;
+    fx_rhi_texture_info info = {e->dimension, e->width, e->height, e->depth_or_layers, e->mip_levels, e->samples, e->format, e->usage};
+    *out = info;
+    return FX_RHI_OK;
+}
+
+/* ---- Samplers, shaders, pipelines --------------------------------------- */
+
+fx_rhi_result fx_rhi_create_sampler(fx_rhi_device *device, const fx_rhi_sampler_desc *in, fx_rhi_sampler *out) {
+    out->bits = 0;
+    fx_rhi_sampler_desc desc = *in;
+    uint32_t features = device->caps.features;
+    if (desc.lod_min == 0 && desc.lod_max == 0) desc.lod_max = 1000;
+    if (desc.lod_min > desc.lod_max) return FX_RHI_REFUSE(device, "create_sampler: lod_min above lod_max");
+    bool border = desc.wrap_u == FX_RHI_BORDER || desc.wrap_v == FX_RHI_BORDER || desc.wrap_w == FX_RHI_BORDER;
+    if (border && !(features & FX_RHI_FEATURE_SAMPLER_BORDER)) return FX_RHI_LACKS(device, "create_sampler: this device has no border wrap");
+    if (desc.lod_bias != 0 && !(features & FX_RHI_FEATURE_SAMPLER_LOD_BIAS)) return FX_RHI_LACKS(device, "create_sampler: this device has no sampler lod bias");
+    /* More taps than the hardware has is not an error, just the most it has. */
+    uint32_t most = device->caps.limits.max_anisotropy ? device->caps.limits.max_anisotropy : 1;
+    if (desc.max_anisotropy < 1) desc.max_anisotropy = 1;
+    if (desc.max_anisotropy > most) desc.max_anisotropy = most;
+    fx_rhi__native entry;
+    fx_rhi_result r = device->vt->create_sampler(device->impl, &desc, &entry.native);
+    return r ? r : keep(device, &device->samplers, &entry, device->vt->destroy_sampler, &out->bits);
+}
+
+void fx_rhi_destroy_sampler(fx_rhi_device *device, fx_rhi_sampler sampler) {
+    fx_rhi__native *entry = fx_rhi__pool_remove(&device->samplers, sampler.bits);
+    if (entry) device->vt->destroy_sampler(device->impl, entry->native);
+}
+
+fx_rhi_result fx_rhi_create_shader(fx_rhi_device *device, const fx_rhi_shader_desc *desc, fx_rhi_shader *out) {
+    out->bits = 0;
+    fx_rhi__clear_log(device);
+    fx_rhi__native entry;
+    fx_rhi_result r = device->vt->create_shader(device->impl, desc, &device->log, &entry.native);
+    return r ? r : keep(device, &device->shaders, &entry, device->vt->destroy_shader, &out->bits);
+}
+
+void fx_rhi_destroy_shader(fx_rhi_device *device, fx_rhi_shader shader) {
+    fx_rhi__native *entry = fx_rhi__pool_remove(&device->shaders, shader.bits);
+    if (entry) device->vt->destroy_shader(device->impl, entry->native);
+}
+
+fx_rhi_result fx_rhi_create_pipeline(fx_rhi_device *device, const fx_rhi_pipeline_desc *in, fx_rhi_pipeline *out) {
+    out->bits = 0;
+    fx_rhi__native *shader = fx_rhi__pool_get(&device->shaders, in->shader.bits);
+    if (!shader) return FX_RHI_INVALID_HANDLE;
+    fx_rhi_pipeline_desc desc = *in;
+    if (!desc.samples) desc.samples = 1;
+    uint32_t slots = 0;
+    for (uint32_t i = 0; i < desc.attribute_count; i++) {
+        const fx_rhi_vertex_attribute *a = &desc.attributes[i];
+        if (a->buffer >= desc.buffer_count) return FX_RHI_REFUSE(device, "create_pipeline: an attribute reads a buffer slot the pipeline has not got");
+        if (a->offset + fx_rhi_vertex_format_size(a->format) > desc.buffers[a->buffer].stride)
+            return FX_RHI_REFUSE(device, "create_pipeline: an attribute reaches past its vertex stride");
+        if (a->buffer + 1 > slots) slots = a->buffer + 1;
+    }
+    uint32_t colors = 0;
+    while (colors < FX_RHI_MAX_COLOR_ATTACHMENTS && desc.color_formats[colors] != FX_RHI_FORMAT_NONE) {
+        if ((unsigned)desc.color_formats[colors] >= FX_RHI_FORMAT_COUNT) return FX_RHI_REFUSE(device, "create_pipeline: no such colour format");
+        if (fx_rhi_format_describe(desc.color_formats[colors])->depth) return FX_RHI_REFUSE(device, "create_pipeline: a colour format is a depth format");
+        colors++;
+    }
+    for (uint32_t i = colors; i < FX_RHI_MAX_COLOR_ATTACHMENTS; i++)
+        if (desc.color_formats[i] != FX_RHI_FORMAT_NONE) return FX_RHI_REFUSE(device, "create_pipeline: a colour format after a NONE");
+    if (desc.depth_format != FX_RHI_FORMAT_NONE &&
+        ((unsigned)desc.depth_format >= FX_RHI_FORMAT_COUNT || !fx_rhi_format_describe(desc.depth_format)->depth))
+        return FX_RHI_REFUSE(device, "create_pipeline: depth_format is not a depth format");
+    if (!colors && desc.depth_format == FX_RHI_FORMAT_NONE) return FX_RHI_REFUSE(device, "create_pipeline: a pipeline that draws into nothing");
+    if (desc.samples & (desc.samples - 1)) return FX_RHI_REFUSE(device, "create_pipeline: samples must be a power of two");
+    if (desc.depth.compare == FX_RHI_COMPARE_DEFAULT) desc.depth.compare = FX_RHI_LESS;
+
+    fx_rhi__clear_log(device);
+    fx_rhi_pipeline_entry entry = {0};
+    fx_rhi_result r = device->vt->create_pipeline(device->impl, &desc, shader->native, &device->log, &entry.native);
+    if (r) return r;
+    entry.topology = desc.topology;
+    entry.buffer_slots = slots;
+    entry.color_count = colors;
+    memcpy(entry.color_formats, desc.color_formats, sizeof entry.color_formats);
+    entry.depth_format = desc.depth_format;
+    entry.samples = desc.samples;
+    return keep(device, &device->pipelines, &entry, device->vt->destroy_pipeline, &out->bits);
+}
+
+void fx_rhi_destroy_pipeline(fx_rhi_device *device, fx_rhi_pipeline pipeline) {
+    fx_rhi_pipeline_entry *entry = fx_rhi__pool_remove(&device->pipelines, pipeline.bits);
+    if (entry) device->vt->destroy_pipeline(device->impl, entry->native);
+}
+
+/* ---- Surfaces ----------------------------------------------------------- */
+
+fx_rhi_result fx_rhi_create_surface(fx_rhi_device *device, const fx_rhi_surface_desc *desc, fx_rhi_surface *out) {
+    out->bits = 0;
+    fx_rhi_surface_entry entry = {0};
+    fx_rhi_result r = device->vt->create_surface(device->impl, desc, &entry.native);
+    if (r) return r;
+    entry.present_mode = desc->present_mode;
+    return keep(device, &device->surfaces, &entry, device->vt->destroy_surface, &out->bits);
+}
+
+void fx_rhi_destroy_surface(fx_rhi_device *device, fx_rhi_surface surface) {
+    fx_rhi_surface_entry *entry = fx_rhi__pool_remove(&device->surfaces, surface.bits);
+    if (entry) device->vt->destroy_surface(device->impl, entry->native);
+}
+
+fx_rhi_result fx_rhi_resize_surface(fx_rhi_device *device, fx_rhi_surface surface, uint32_t width, uint32_t height) {
+    fx_rhi_surface_entry *entry = fx_rhi__pool_get(&device->surfaces, surface.bits);
+    if (!entry) return FX_RHI_INVALID_HANDLE;
+    if (!width || !height) return FX_RHI_OK; /* minimised: nothing to resize to */
+    return device->vt->resize_surface(device->impl, entry->native, width, height);
+}
+
+fx_rhi_result fx_rhi_surface_size(fx_rhi_device *device, fx_rhi_surface surface, uint32_t *width, uint32_t *height) {
+    fx_rhi_surface_entry *entry = fx_rhi__pool_get(&device->surfaces, surface.bits);
+    if (!entry) return FX_RHI_INVALID_HANDLE;
+    uint32_t size[2];
+    device->vt->surface_size(device->impl, entry->native, size);
+    *width = size[0];
+    *height = size[1];
+    return FX_RHI_OK;
+}
+
+fx_rhi_result fx_rhi_set_present_mode(fx_rhi_device *device, fx_rhi_surface surface, fx_rhi_present_mode mode) {
+    fx_rhi_surface_entry *entry = fx_rhi__pool_get(&device->surfaces, surface.bits);
+    if (!entry) return FX_RHI_INVALID_HANDLE;
+    entry->present_mode = mode;
+    return FX_RHI_OK;
+}
+
+fx_rhi_result fx_rhi_present(fx_rhi_device *device, fx_rhi_surface surface) {
+    fx_rhi_surface_entry *entry = fx_rhi__pool_get(&device->surfaces, surface.bits);
+    if (!entry) return FX_RHI_INVALID_HANDLE;
+    return device->vt->present(device->impl, entry->native, entry->present_mode);
+}

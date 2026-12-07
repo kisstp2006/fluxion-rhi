@@ -1,0 +1,40 @@
+// SPDX-License-Identifier: BSL-1.0
+// What a shader and a pipeline are made from, as managed values: strings,
+// arrays and spans, laid out for the core only for the one create call.
+namespace Fluxion.Rhi;
+
+/// <summary>The stages in every language a program has them in; each backend takes its own.</summary>
+public sealed class ShaderSources
+{
+    public string? GlslVertex { get; init; }
+    public string? GlslFragment { get; init; }
+    public string? GlslEsVertex { get; init; }
+    public string? GlslEsFragment { get; init; }
+    public string? HlslVertex { get; init; }
+    public string? HlslFragment { get; init; }
+    public uint[]? SpirvVertex { get; init; }
+    public uint[]? SpirvFragment { get; init; }
+    public string? Label { get; init; }
+}
+
+public sealed class PipelineSetup
+{
+    public required Shader Shader { get; init; }
+    public VertexAttribute[] Attributes { get; init; } = [];
+    public VertexBufferLayout[] Buffers { get; init; } = [];
+    public Topology Topology { get; init; }
+    public BlendState Blend { get; init; }
+    public DepthState Depth { get; init; }
+    public Cull Cull { get; init; }
+    public FrontFace FrontFace { get; init; }
+    /// <summary>Uniform block names in slot order, for the backends that bind by name.</summary>
+    public string[] UniformBlocks { get; init; } = [];
+    /// <summary>Texture names in slot order, for the backends that bind by name.</summary>
+    public string[] Textures { get; init; } = [];
+    /// <summary>The pass's colour formats in order.</summary>
+    public Format[] ColorFormats { get; init; } = [];
+    public Format DepthFormat { get; init; }
+    /// <summary>Zero is one.</summary>
+    public uint Samples { get; init; }
+    public string? Label { get; init; }
+}

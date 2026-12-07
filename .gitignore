@@ -13,6 +13,10 @@ zig-cache/
 # is the package cache rather than anything this repo owns.
 zig-pkg/
 
+# What `dotnet build` leaves beside the C# layer and its tests.
+**/bin/
+**/obj/
+
 # Ad-hoc builds that bypass `zig build` - `zig build-exe`, `zig build-lib`,
 # `zig test some_file.zig` - drop their output next to the source instead.
 *.exe

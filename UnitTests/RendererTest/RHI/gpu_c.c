@@ -1,0 +1,363 @@
+/* SPDX-License-Identifier: BSL-1.0 */
+/* Each backend this machine has, on its GPU: what a pass clears and draws, a
+ * write, a resolve, a chain of levels and the GPU's clock, read back. A
+ * backend that cannot open here is passed over and said so. */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "fluxion_rhi.h"
+#include "fluxion_test.h"
+#include "rhi_gl_window.h"
+
+enum { SIDE = 64 };
+
+static const char glsl_vertex[] =
+    "#version 330 core\n"
+    "layout(location = 0) in vec2 position;\n"
+    "void main() { gl_Position = vec4(position, 0.0, 1.0); }\n";
+static const char glsl_fragment[] =
+    "#version 330 core\n"
+    "layout(std140) uniform Tint { vec4 color; };\n"
+    "out vec4 result;\n"
+    "void main() { result = color; }\n";
+
+static const char hlsl_vertex[] = "float4 main(float2 position : ATTR0) : SV_Position { return float4(position, 0, 1); }\n";
+static const char hlsl_fragment[] =
+    "cbuffer Tint : register(b0) { float4 color; };\n"
+    "float4 main() : SV_Target { return color; }\n";
+
+/* The same pair as SPIR-V. The vertex stage by hand:
+ *     layout(location = 0) in vec2 position;
+ *     void main() { gl_Position = vec4(position, 0, 1); }
+ * the fragment stage glslang's, of
+ *     layout(set = 0, binding = 0) uniform Look { vec4 colour; };
+ *     layout(location = 0) out vec4 target;
+ *     void main() { target = colour; } */
+static const uint32_t spirv_vertex[] = {
+    0x07230203, 0x00010000, 0, 18, 0,
+    0x00020011, 1,                                      /* OpCapability Shader */
+    0x0003000E, 0, 1,                                   /* OpMemoryModel Logical GLSL450 */
+    0x0007000F, 0, 12, 0x6E69616D, 0, 7, 9,             /* OpEntryPoint Vertex %12 "main" %7 %9 */
+    0x00040047, 7, 30, 0,                               /* OpDecorate %7 Location 0 */
+    0x00040047, 9, 11, 0,                               /* OpDecorate %9 BuiltIn Position */
+    0x00020013, 1,                                      /* %1 void */
+    0x00030021, 2, 1,                                   /* %2 fn() void */
+    0x00030016, 3, 32,                                  /* %3 float */
+    0x00040017, 4, 3, 4,                                /* %4 vec4 */
+    0x00040017, 5, 3, 2,                                /* %5 vec2 */
+    0x00040020, 6, 1, 5,                                /* %6 Input vec2* */
+    0x0004003B, 6, 7, 1,                                /* %7 position */
+    0x00040020, 8, 3, 4,                                /* %8 Output vec4* */
+    0x0004003B, 8, 9, 3,                                /* %9 gl_Position */
+    0x0004002B, 3, 10, 0,                               /* %10 0.0 */
+    0x0004002B, 3, 11, 0x3F800000,                      /* %11 1.0 */
+    0x00050036, 1, 12, 0, 2,                            /* %12 main */
+    0x000200F8, 13,                                     /* %13 label */
+    0x0004003D, 5, 14, 7,                               /* %14 load position */
+    0x00050051, 3, 15, 14, 0,                           /* %15 x */
+    0x00050051, 3, 16, 14, 1,                           /* %16 y */
+    0x00070050, 4, 17, 15, 16, 10, 11,                  /* %17 vec4(x, y, 0, 1) */
+    0x0003003E, 9, 17,                                  /* store */
+    0x000100FD, 0x00010038,                             /* return, end */
+};
+static const uint32_t spirv_fragment[] = {
+    0x07230203, 0x00010000, 0x0008000b, 0x00000012, 0x00000000, 0x00020011, 0x00000001, 0x0006000b,
+    0x00000001, 0x4c534c47, 0x6474732e, 0x3035342e, 0x00000000, 0x0003000e, 0x00000000, 0x00000001,
+    0x0006000f, 0x00000004, 0x00000004, 0x6e69616d, 0x00000000, 0x00000009, 0x00030010, 0x00000004,
+    0x00000007, 0x00030003, 0x00000002, 0x000001c2, 0x00040005, 0x00000004, 0x6e69616d, 0x00000000,
+    0x00040005, 0x00000009, 0x67726174, 0x00007465, 0x00040005, 0x0000000a, 0x6b6f6f4c, 0x00000000,
+    0x00050006, 0x0000000a, 0x00000000, 0x6f6c6f63, 0x00007275, 0x00030005, 0x0000000c, 0x00000000,
+    0x00040047, 0x00000009, 0x0000001e, 0x00000000, 0x00030047, 0x0000000a, 0x00000002, 0x00050048,
+    0x0000000a, 0x00000000, 0x00000023, 0x00000000, 0x00040047, 0x0000000c, 0x00000021, 0x00000000,
+    0x00040047, 0x0000000c, 0x00000022, 0x00000000, 0x00020013, 0x00000002, 0x00030021, 0x00000003,
+    0x00000002, 0x00030016, 0x00000006, 0x00000020, 0x00040017, 0x00000007, 0x00000006, 0x00000004,
+    0x00040020, 0x00000008, 0x00000003, 0x00000007, 0x0004003b, 0x00000008, 0x00000009, 0x00000003,
+    0x0003001e, 0x0000000a, 0x00000007, 0x00040020, 0x0000000b, 0x00000002, 0x0000000a, 0x0004003b,
+    0x0000000b, 0x0000000c, 0x00000002, 0x00040015, 0x0000000d, 0x00000020, 0x00000001, 0x0004002b,
+    0x0000000d, 0x0000000e, 0x00000000, 0x00040020, 0x0000000f, 0x00000002, 0x00000007, 0x00050036,
+    0x00000002, 0x00000004, 0x00000000, 0x00000003, 0x000200f8, 0x00000005, 0x00050041, 0x0000000f,
+    0x00000010, 0x0000000c, 0x0000000e, 0x0004003d, 0x00000007, 0x00000011, 0x00000010, 0x0003003e,
+    0x00000009, 0x00000011, 0x000100fd, 0x00010038,
+};
+
+typedef struct rgba { uint8_t r, g, b, a; } rgba;
+static uint8_t pixels[SIDE * SIDE * 4];
+
+static rgba at(uint32_t x, uint32_t y, uint32_t width) {
+    const uint8_t *p = pixels + ((size_t)y * width + x) * 4;
+    return (rgba){p[0], p[1], p[2], p[3]};
+}
+static bool is(rgba c, uint8_t r, uint8_t g, uint8_t b) { return c.r == r && c.g == g && c.b == b && c.a == 255; }
+
+static fx_rhi_texture target(fx_rhi_device *device, uint32_t samples, uint32_t mips) {
+    fx_rhi_texture_desc desc = {.width = SIDE, .height = SIDE, .format = FX_RHI_RGBA8_UNORM, .samples = samples, .mip_levels = mips,
+                                .usage = FX_RHI_USAGE_RENDER_TARGET | (samples > 1 ? 0 : FX_RHI_USAGE_SAMPLED)};
+    fx_rhi_texture t = {0};
+    FX_REQUIRE(fx_rhi_create_texture(device, &desc, &t) == FX_RHI_OK);
+    return t;
+}
+
+static bool read(fx_rhi_device *device, fx_rhi_texture t, uint32_t mip) {
+    fx_rhi_subresource sub = {mip, 0};
+    fx_rhi_result r = fx_rhi_read_texture(device, t, &sub, pixels, sizeof pixels);
+    if (r != FX_RHI_OK) fprintf(stderr, "read: %s\n", fx_rhi_device_diagnostics(device));
+    return r == FX_RHI_OK;
+}
+
+static fx_rhi_pass_desc clear_to(fx_rhi_texture t, float r, float g, float b) {
+    fx_rhi_pass_desc pass = {.color_count = 1};
+    pass.colors[0] = fx_rhi_color_to_texture(t);
+    pass.colors[0].clear_color[0] = r, pass.colors[0].clear_color[1] = g, pass.colors[0].clear_color[2] = b;
+    return pass;
+}
+
+static void a_pass_clears(fx_rhi_device *device) {
+    fx_rhi_texture t = target(device, 1, 1);
+    fx_rhi_pass_desc pass = clear_to(t, 1, 0, 0);
+    fx_rhi_begin(device);
+    fx_rhi_cmd_begin_pass(device, &pass);
+    fx_rhi_cmd_end_pass(device);
+    FX_CHECK(fx_rhi_submit(device) == FX_RHI_OK);
+    FX_REQUIRE(read(device, t, 0));
+    FX_CHECK(is(at(0, 0, SIDE), 255, 0, 0) && is(at(SIDE - 1, SIDE - 1, SIDE), 255, 0, 0));
+    fx_rhi_destroy_texture(device, t);
+}
+
+/* A green triangle over the top-left quarter of a blue target, by viewport,
+ * drawn plainly and by index: the picture's top row is read back first. */
+static void a_draw_lands_where_the_viewport_says(fx_rhi_device *device) {
+    fx_rhi_shader_desc sd = {.glsl = {glsl_vertex, glsl_fragment},
+                             .hlsl = {hlsl_vertex, hlsl_fragment},
+                             .spirv = {spirv_vertex, sizeof spirv_vertex / 4, spirv_fragment, sizeof spirv_fragment / 4}};
+    fx_rhi_shader shader;
+    FX_REQUIRE(fx_rhi_create_shader(device, &sd, &shader) == FX_RHI_OK);
+    static const fx_rhi_vertex_attribute attribute = {0, FX_RHI_FLOAT2, 0, 0};
+    static const fx_rhi_vertex_buffer_layout layout = {8, FX_RHI_PER_VERTEX};
+    static const char *const blocks[] = {"Tint"};
+    fx_rhi_pipeline_desc pd = {.shader = shader, .attributes = &attribute, .attribute_count = 1, .buffers = &layout, .buffer_count = 1,
+                               .uniform_blocks = blocks, .uniform_block_count = 1, .color_formats = {FX_RHI_RGBA8_UNORM}};
+    fx_rhi_pipeline pipeline;
+    FX_REQUIRE(fx_rhi_create_pipeline(device, &pd, &pipeline) == FX_RHI_OK);
+    static const float corners[] = {9, 9, -1, -1, 3, -1, -1, 3}; /* one vertex not drawn, then one big triangle */
+    static const float green[4] = {0, 1, 0, 1};
+    static const uint16_t indices[] = {0, 1, 2};
+    fx_rhi_buffer vertices, tint, index;
+    FX_REQUIRE(fx_rhi_create_buffer(device, &(fx_rhi_buffer_desc){.size = sizeof corners, .data = corners, .data_size = sizeof corners}, &vertices) == FX_RHI_OK);
+    FX_REQUIRE(fx_rhi_create_buffer(device, &(fx_rhi_buffer_desc){.kind = FX_RHI_UNIFORM_BUFFER, .size = 16, .data = green, .data_size = 16}, &tint) == FX_RHI_OK);
+    FX_REQUIRE(fx_rhi_create_buffer(device, &(fx_rhi_buffer_desc){.kind = FX_RHI_INDEX_BUFFER, .size = 6, .data = indices, .data_size = 6}, &index) == FX_RHI_OK);
+    fx_rhi_texture t = target(device, 1, 1);
+    for (int indexed = 0; indexed < 2; indexed++) {
+        fx_rhi_pass_desc pass = clear_to(t, 0, 0, 1);
+        fx_rhi_begin(device);
+        fx_rhi_cmd_begin_pass(device, &pass);
+        fx_rhi_cmd_set_pipeline(device, pipeline);
+        fx_rhi_cmd_set_viewport(device, (fx_rhi_viewport){0, 0, SIDE / 2, SIDE / 2, 0, 1});
+        fx_rhi_cmd_set_vertex_buffer(device, 0, vertices, 0);
+        fx_rhi_cmd_set_uniform_buffer(device, 0, tint, 0, 0);
+        if (indexed) {
+            fx_rhi_cmd_set_index_buffer(device, index, FX_RHI_INDEX_U16);
+            fx_rhi_cmd_draw_indexed(device, 3, 1, 0, 1);
+        } else {
+            fx_rhi_cmd_draw(device, 3, 1, 1);
+        }
+        fx_rhi_cmd_end_pass(device);
+        fx_rhi_result r = fx_rhi_submit(device);
+        if (r != FX_RHI_OK) fprintf(stderr, "draw: %s\n", fx_rhi_device_diagnostics(device));
+        FX_CHECK(r == FX_RHI_OK);
+        FX_REQUIRE(read(device, t, 0));
+        FX_CHECK(is(at(1, 1, SIDE), 0, 255, 0) && is(at(SIDE / 2 - 2, SIDE / 2 - 2, SIDE), 0, 255, 0));
+        FX_CHECK(is(at(SIDE - 2, 1, SIDE), 0, 0, 255) && is(at(1, SIDE - 2, SIDE), 0, 0, 255) && is(at(SIDE - 1, SIDE - 1, SIDE), 0, 0, 255));
+    }
+    fx_rhi_destroy_texture(device, t);
+    fx_rhi_destroy_buffer(device, vertices);
+    fx_rhi_destroy_buffer(device, tint);
+    fx_rhi_destroy_buffer(device, index);
+    fx_rhi_destroy_pipeline(device, pipeline);
+    fx_rhi_destroy_shader(device, shader);
+}
+
+/* Written from memory, read back as given, BGRA and a pitch included. */
+static void a_write_reads_back_as_given(fx_rhi_device *device) {
+    uint8_t image[2][12] = {{1, 2, 3, 4, 5, 6, 7, 8, 0xEE, 0xEE, 0xEE, 0xEE}, {9, 10, 11, 12, 13, 14, 15, 16, 0xEE, 0xEE, 0xEE, 0xEE}};
+    for (int bgra = 0; bgra < 2; bgra++) {
+        fx_rhi_texture_desc desc = {.width = 2, .height = 2, .format = bgra ? FX_RHI_BGRA8_UNORM : FX_RHI_RGBA8_UNORM,
+                                    .usage = FX_RHI_USAGE_SAMPLED | FX_RHI_USAGE_RENDER_TARGET, .data = image, .data_size = sizeof image, .row_pitch = 12};
+        fx_rhi_texture t;
+        FX_REQUIRE(fx_rhi_create_texture(device, &desc, &t) == FX_RHI_OK);
+        FX_REQUIRE(read(device, t, 0));
+        static const uint8_t rgba_order[16] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
+        static const uint8_t bgra_order[16] = {3, 2, 1, 4, 7, 6, 5, 8, 11, 10, 9, 12, 15, 14, 13, 16};
+        FX_CHECK(!memcmp(pixels, bgra ? bgra_order : rgba_order, 16));
+        fx_rhi_destroy_texture(device, t);
+    }
+}
+
+static void a_multisampled_pass_resolves(fx_rhi_device *device) {
+    if (!(fx_rhi_device_caps(device)->formats[FX_RHI_RGBA8_UNORM].sample_counts & 4)) return;
+    fx_rhi_texture many = target(device, 4, 1), one = target(device, 1, 1);
+    fx_rhi_pass_desc pass = clear_to(many, 0, 1, 0);
+    pass.colors[0].resolve_texture = one;
+    fx_rhi_begin(device);
+    fx_rhi_cmd_begin_pass(device, &pass);
+    fx_rhi_cmd_end_pass(device);
+    FX_CHECK(fx_rhi_submit(device) == FX_RHI_OK);
+    FX_REQUIRE(read(device, one, 0));
+    FX_CHECK(is(at(3, 3, SIDE), 0, 255, 0));
+    fx_rhi_destroy_texture(device, many);
+    fx_rhi_destroy_texture(device, one);
+}
+
+static void a_chain_of_levels_is_made(fx_rhi_device *device) {
+    fx_rhi_texture t = target(device, 1, FX_RHI_FULL_MIPS);
+    fx_rhi_pass_desc pass = clear_to(t, 1, 1, 0);
+    fx_rhi_begin(device);
+    fx_rhi_cmd_begin_pass(device, &pass);
+    fx_rhi_cmd_end_pass(device);
+    fx_rhi_cmd_generate_mips(device, t);
+    FX_CHECK(fx_rhi_submit(device) == FX_RHI_OK);
+    FX_REQUIRE(read(device, t, 2));
+    FX_CHECK(is(at(0, 0, SIDE >> 2), 255, 255, 0));
+    fx_rhi_destroy_texture(device, t);
+}
+
+/* Two marks around a pass, given back in order and nothing else, once done. */
+static void the_gpu_clock_marks(fx_rhi_device *device) {
+    if (!(fx_rhi_device_caps(device)->features & FX_RHI_FEATURE_TIMESTAMPS)) return;
+    fx_rhi_texture t = target(device, 1, 1);
+    fx_rhi_pass_desc pass = clear_to(t, 1, 0, 0);
+    fx_rhi_begin(device);
+    fx_rhi_cmd_timestamp(device, 2);
+    fx_rhi_cmd_begin_pass(device, &pass);
+    fx_rhi_cmd_end_pass(device);
+    fx_rhi_cmd_timestamp(device, 5);
+    FX_CHECK(fx_rhi_submit(device) == FX_RHI_OK);
+    fx_rhi_timings timings;
+    bool got = fx_rhi_device_timings(device, &timings);
+    for (int tries = 0; !got && tries < 20; tries++) {
+        read(device, t, 0);
+        got = fx_rhi_device_timings(device, &timings);
+    }
+    FX_CHECK(got && timings.kept == (1u << 2 | 1u << 5) && timings.marks[2] == 0);
+    FX_CHECK(!fx_rhi_device_timings(device, &timings)); /* read once: nothing more */
+    fx_rhi_destroy_texture(device, t);
+}
+
+/* A shader cache in memory: what a second device finds is not compiled again. */
+typedef struct memory_cache {
+    uint8_t keys[4][32];
+    uint8_t *bytes[4];
+    size_t sizes[4];
+    int count, hits, stores, sources;
+} memory_cache;
+
+static bool cache_load(void *context, const uint8_t key[32], const void **bytes, size_t *size) {
+    memory_cache *c = context;
+    for (int i = 0; i < c->count; i++)
+        if (!memcmp(c->keys[i], key, 32)) return c->hits++, *bytes = c->bytes[i], *size = c->sizes[i], true;
+    return false;
+}
+static void cache_store(void *context, const uint8_t key[32], const void *bytes, size_t size) {
+    memory_cache *c = context;
+    if (c->count == 4) return;
+    memcpy(c->keys[c->count], key, 32);
+    c->bytes[c->count] = malloc(size);
+    memcpy(c->bytes[c->count], bytes, size);
+    c->sizes[c->count++] = size;
+    c->stores++;
+}
+static void cache_keep(void *context, const uint8_t key[32], const char *target, const char *source, size_t size) {
+    (void)key, (void)target, (void)source, (void)size;
+    ((memory_cache *)context)->sources++;
+}
+
+/* Compiled by Direct3D 11 and found by it and by Direct3D 12: one key. */
+static void hlsl_is_kept_and_found(bool software) {
+    memory_cache kept = {0};
+    fx_rhi_shader_cache cache = {.context = &kept, .load = cache_load, .store = cache_store, .keep_source = cache_keep};
+    fx_rhi_shader_desc sd = {.hlsl = {hlsl_vertex, hlsl_fragment}};
+    static const fx_rhi_backend backends[] = {FX_RHI_D3D11, FX_RHI_D3D11, FX_RHI_D3D12};
+    for (int round = 0; round < 3; round++) {
+        fx_rhi_device_desc desc = {.backend = backends[round], .software = software, .shader_cache = &cache};
+        fx_rhi_device *device;
+        if (fx_rhi_device_open(&desc, &device) != FX_RHI_OK) {
+            FX_CHECK(round == 2); /* a machine may have 11 and not 12 */
+            kept.hits += 2, kept.sources += 2;
+            break;
+        }
+        fx_rhi_shader shader;
+        FX_CHECK(fx_rhi_create_shader(device, &sd, &shader) == FX_RHI_OK);
+        fx_rhi_device_close(device);
+    }
+    FX_CHECK(kept.stores == 2 && kept.hits == 4 && kept.sources == 6);
+    for (int i = 0; i < kept.count; i++) free(kept.bytes[i]);
+}
+
+#if defined(_WIN32)
+/* A window of its own, never shown, for a swap chain: cleared, presented,
+ * resized. Borderless, so the client area is the size asked; the window is
+ * resized first, as a Vulkan swap chain follows the window. */
+static void a_surface_presents_and_resizes(fx_rhi_device *device) {
+    HWND window = CreateWindowExA(0, "STATIC", "fluxion-rhi", WS_POPUP, 0, 0, SIDE, SIDE, NULL, NULL, NULL, NULL);
+    FX_REQUIRE(window != NULL);
+    fx_rhi_surface_desc sd = {.native_window = (uintptr_t)window, .width = SIDE, .height = SIDE};
+    fx_rhi_surface surface;
+    FX_REQUIRE(fx_rhi_create_surface(device, &sd, &surface) == FX_RHI_OK);
+    for (int frame = 0; frame < 2; frame++) {
+        fx_rhi_pass_desc pass = {.color_count = 1};
+        pass.colors[0] = fx_rhi_color_to_surface(surface);
+        fx_rhi_begin(device);
+        fx_rhi_cmd_begin_pass(device, &pass);
+        fx_rhi_cmd_end_pass(device);
+        FX_CHECK(fx_rhi_submit(device) == FX_RHI_OK);
+        FX_CHECK(fx_rhi_present(device, surface) == FX_RHI_OK);
+    }
+    SetWindowPos(window, NULL, 0, 0, SIDE / 2, SIDE / 4, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+    FX_CHECK(fx_rhi_resize_surface(device, surface, SIDE / 2, SIDE / 4) == FX_RHI_OK);
+    uint32_t w = 0, h = 0;
+    FX_CHECK(fx_rhi_surface_size(device, surface, &w, &h) == FX_RHI_OK && w == SIDE / 2 && h == SIDE / 4);
+    fx_rhi_destroy_surface(device, surface);
+    DestroyWindow(window);
+}
+#endif
+
+static void on(fx_rhi_backend backend, const fx_rhi_gl_hooks *gl, bool software) {
+    fx_rhi_device_desc desc = {.backend = backend, .gl = gl, .debug = true, .software = software};
+    fx_rhi_device *device;
+    if (fx_rhi_device_open(&desc, &device) != FX_RHI_OK) {
+        printf("gpu: no %d device here, passed over\n", (int)backend);
+        return;
+    }
+    printf("gpu: %s on %s\n", fx_rhi_device_info(device).name, fx_rhi_device_info(device).renderer);
+    a_pass_clears(device);
+    a_draw_lands_where_the_viewport_says(device);
+    a_write_reads_back_as_given(device);
+    a_multisampled_pass_resolves(device);
+    a_chain_of_levels_is_made(device);
+    the_gpu_clock_marks(device);
+#if defined(_WIN32)
+    if (backend != FX_RHI_GL) a_surface_presents_and_resizes(device);
+#endif
+    fx_rhi_device_close(device);
+}
+
+int main(void) {
+    rhi_gl_window window;
+    if (rhi_gl_window_open(&window, SIDE)) {
+        on(FX_RHI_GL, &window.hooks, false);
+        rhi_gl_window_close(&window);
+    } else {
+        printf("gpu: no OpenGL context here, passed over\n");
+    }
+    on(FX_RHI_D3D11, NULL, false);
+    on(FX_RHI_D3D11, NULL, true); /* WARP */
+    on(FX_RHI_D3D12, NULL, false);
+    on(FX_RHI_D3D12, NULL, true);
+    on(FX_RHI_VULKAN, NULL, false);
+    on(FX_RHI_VULKAN, NULL, true); /* a CPU device: lavapipe, SwiftShader */
+#if defined(_WIN32)
+    hlsl_is_kept_and_found(false);
+    hlsl_is_kept_and_found(true);
+#endif
+    return fx_test_result("fluxion_rhi on the GPU");
+}
