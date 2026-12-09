@@ -1,7 +1,8 @@
 /* SPDX-License-Identifier: BSL-1.0 */
 /* An OpenGL context on a hidden window, for the GPU tests and the benchmark
- * (Windows only): the hooks the GL backend opens with. rhi_gl_window_open
- * returns false where there is no context to be had. */
+ * (Windows only): the hooks the GL backend opens with, or with es an OpenGL
+ * ES 3.0 one (WGL_EXT_create_context_es2_profile) for the GLES backend.
+ * rhi_gl_window_open returns false where there is no context to be had. */
 #ifndef RHI_GL_WINDOW_H
 #define RHI_GL_WINDOW_H
 
@@ -39,7 +40,9 @@ static void rhi_gl_window_current(void *context) {
     wglMakeCurrent(w->dc, w->context);
 }
 
-static bool rhi_gl_window_open(rhi_gl_window *w, uint32_t size) {
+typedef HGLRC(WINAPI *rhi_gl_make_context)(HDC dc, HGLRC share, const int *attributes);
+
+static bool rhi_gl_window_open(rhi_gl_window *w, uint32_t size, bool es) {
     /* A system class, so there is none to register; never shown. */
     w->context = NULL;
     w->window = CreateWindowExW(0, L"STATIC", L"", WS_POPUP, 0, 0, (int)size, (int)size, NULL, NULL, NULL, NULL);
@@ -50,7 +53,20 @@ static bool rhi_gl_window_open(rhi_gl_window *w, uint32_t size) {
     format.dwFlags = PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_DOUBLEBUFFER;
     format.cColorBits = 32, format.cAlphaBits = 8, format.cDepthBits = 24, format.cStencilBits = 8;
     int index = w->dc ? ChoosePixelFormat(w->dc, &format) : 0;
-    if (!index || !SetPixelFormat(w->dc, index, &format) || !(w->context = wglCreateContext(w->dc)) || !wglMakeCurrent(w->dc, w->context)) {
+    bool made = index && SetPixelFormat(w->dc, index, &format) && (w->context = wglCreateContext(w->dc)) && wglMakeCurrent(w->dc, w->context);
+    /* An ES context comes from wglCreateContextAttribsARB, which only a
+     * current context can look up: the one above, put away after. Major 3,
+     * minor 0, the ES profile. */
+    if (made && es) {
+        static const int attributes[] = {0x2091, 3, 0x2092, 0, 0x9126, 0x4, 0};
+        rhi_gl_make_context make = (rhi_gl_make_context)(void *)wglGetProcAddress("wglCreateContextAttribsARB");
+        HGLRC desktop = w->context;
+        w->context = make ? make(w->dc, NULL, attributes) : NULL;
+        wglMakeCurrent(NULL, NULL);
+        wglDeleteContext(desktop);
+        made = w->context && wglMakeCurrent(w->dc, w->context);
+    }
+    if (!made) {
         if (w->context) wglDeleteContext(w->context);
         if (w->dc) ReleaseDC(w->window, w->dc);
         DestroyWindow(w->window);
@@ -72,7 +88,7 @@ static void rhi_gl_window_close(rhi_gl_window *w) {
 #else
 
 typedef struct rhi_gl_window { fx_rhi_gl_hooks hooks; } rhi_gl_window;
-static inline bool rhi_gl_window_open(rhi_gl_window *w, uint32_t size) { return (void)w, (void)size, false; }
+static inline bool rhi_gl_window_open(rhi_gl_window *w, uint32_t size, bool es) { return (void)w, (void)size, (void)es, false; }
 static inline void rhi_gl_window_close(rhi_gl_window *w) { (void)w; }
 
 #endif

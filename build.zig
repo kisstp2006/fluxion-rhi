@@ -170,7 +170,9 @@ pub fn build(b: *std.Build) void {
     const bench_mod = b.createModule(.{ .target = target, .optimize = core_optimize, .link_libc = true });
     includes(b, bench_mod, own);
     bench_mod.addIncludePath(b.path("Tools/Common"));
-    bench_mod.addCSourceFile(.{ .file = b.path("Tools/Bench/bench.c"), .flags = c_flags });
+    // C11 still, with C23's #embed for its shaders in Data/Base/Shaders/Bench/.
+    const bench_flags = std.mem.concat(b.allocator, []const u8, &.{ c_flags, &.{"-Wno-c23-extensions"} }) catch @panic("OOM");
+    bench_mod.addCSourceFile(.{ .file = b.path("Tools/Bench/bench.c"), .flags = bench_flags });
     bench_mod.linkLibrary(static);
     if (target.result.os.tag == .windows) for ([_][]const u8{ "user32", "gdi32", "opengl32" }) |lib| bench_mod.linkSystemLibrary(lib, .{});
     const bench = b.addExecutable(.{ .name = "fluxion-rhi-bench", .root_module = bench_mod });

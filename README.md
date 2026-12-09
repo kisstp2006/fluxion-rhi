@@ -178,6 +178,11 @@ GPU by reading the target back:
 | OpenGL: 2000 draws with state changes, finished | 8.64 ms | 7.62 ms | 12% less |
 | OpenGL: 2000 draws with state changes, submitted | 0.44 ms | 6.97 ms | the driver's queue: either one takes 0.4 or 7 ms from run to run |
 | OpenGL: a 1024² texture written | 656 µs | 585 µs | 11% less |
+| OpenGL ES: 2000 draws with state changes, submitted | 600 µs | 379 µs | 37% less (nine runs) |
+| OpenGL ES: a 4 MiB dynamic buffer written | 1.8 ms | 1.5 ms | 14% less |
+| OpenGL ES: a 64² target read back | 120 µs | 134 µs | within this machine's spread: alone 61 against 58 µs, and two builds of the same C differ as much |
+| Direct3D 11: a 960×540 window, 17 sprites, presented without vsync | 0.203 ms | 0.205 ms | even (the median frame, seven runs) |
+| Direct3D 12: the same | 0.362 ms | 0.361 ms | even |
 
 A frame is recorded in place, by calls the header inlines, and handed over in
 one call from C3 and C#; Direct3D 12 and Vulkan record uploads into an arena
@@ -193,7 +198,8 @@ what they take on both.
 | `Code/RendererRHI/` | The C headers (`fluxion_rhi.h`, and `fluxion_rhi_backend.h` for a backend of one's own), the C3 module (`C3/`) and the C# layer (`Managed/Fluxion.Rhi/`). |
 | `Code/RendererRHI/Implementation/` | The core (the device, handles, recording, validation, readback and timing), the backend that draws nothing (`Null/`), and each API's part: `GLCommon/` (what OpenGL and WebGL share), `GL/`, `WebGL/`, `D3DCommon/` (what Direct3D 11 and 12 share), `D3D11/`, `D3D12/` and `Vulkan/`. |
 | `UnitTests/RendererTest/RHI/` | The C tests (on `none`, against scripted drivers, and on this machine's GPU), the C3 and the C# tests. |
-| `Tools/Bench/`, `Tools/Common/` | The benchmark, and the hidden OpenGL window it and the GPU tests draw on. |
+| `Tools/Bench/`, `Tools/Common/` | The benchmark, and the hidden OpenGL (or ES) window it and the GPU tests draw on. |
+| `Data/Base/Shaders/` | The shaders the code embeds: Direct3D 12's mipmaps and the benchmark's. |
 
 ## Build
 

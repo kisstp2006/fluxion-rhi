@@ -343,7 +343,7 @@ static void on(fx_rhi_backend backend, const fx_rhi_gl_hooks *gl, bool software)
 
 int main(void) {
     rhi_gl_window window;
-    if (rhi_gl_window_open(&window, SIDE)) {
+    if (rhi_gl_window_open(&window, SIDE, false)) {
         on(FX_RHI_GL, &window.hooks, false);
         rhi_gl_window_close(&window);
     } else {

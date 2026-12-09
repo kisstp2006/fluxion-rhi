@@ -7,9 +7,11 @@
  *   zig build bench -- --backend d3d12,vulkan        some backends only
  *   zig build bench -- --only state --quick          some cases, five rounds
  *
- * Every device draws into a 64x64 texture and never presents, so no window is
- * shown and nothing waits for a display. OpenGL needs a context, which this
- * program makes on a hidden window of its own (Windows only).
+ * Every device draws into a 64x64 texture and never presents, so nothing waits
+ * for a display, but for window-960x540-frame on Direct3D 11 and 12, which
+ * shows a window and presents into it with vsync off. OpenGL and OpenGL ES
+ * need a context, which this program makes on a hidden window of its own
+ * (Windows only).
  *
  * Two times are taken where they differ:
  *   -submit  the CPU's side: recording, validation and handing the list to the
@@ -51,94 +53,50 @@ enum { DRAWS = 2000, TARGET = 64, UPLOAD_BYTES = 4 << 20, UPLOAD_SIDE = 1024, MA
 
 /* ---- What is drawn ------------------------------------------------------- */
 
-static const char glsl_vertex[] =
-    "#version 330 core\n"
-    "layout(location = 0) in vec3 position;\n"
-    "layout(location = 1) in vec4 colour;\n"
-    "out vec4 shade;\n"
-    "void main() { gl_Position = vec4(position, 1.0); shade = colour; }";
-static const char glsl_shaded[] =
-    "#version 330 core\n"
-    "in vec4 shade;\n"
-    "out vec4 target;\n"
-    "void main() { target = shade; }";
-static const char glsl_look[] =
-    "#version 330 core\n"
-    "layout(std140) uniform Look { vec4 colour; };\n"
-    "out vec4 target;\n"
-    "void main() { target = colour; }";
-static const char hlsl_vertex[] =
-    "struct In { float3 position : ATTR0; float4 colour : ATTR1; };\n"
-    "struct Out { float4 position : SV_POSITION; float4 colour : COLOR0; };\n"
-    "Out main(In i) { Out o; o.position = float4(i.position, 1); o.colour = i.colour; return o; }";
-static const char hlsl_shaded[] =
-    "struct Out { float4 position : SV_POSITION; float4 colour : COLOR0; };\n"
-    "float4 main(Out i) : SV_TARGET { return i.colour; }";
-static const char hlsl_look[] =
-    "cbuffer Look : register(b0) { float4 colour; };\n"
-    "struct Out { float4 position : SV_POSITION; float4 colour : COLOR0; };\n"
-    "float4 main(Out i) : SV_TARGET { return colour; }";
-
-/* glslangValidator's output for the GLSL above, Vulkan 1.0. */
-static const uint32_t spirv_vertex[] = {
-    0x07230203, 0x00010000, 0x000d000b, 0x0000001f, 0x00000000, 0x00020011, 0x00000001, 0x0006000b,
-    0x00000001, 0x4c534c47, 0x6474732e, 0x3035342e, 0x00000000, 0x0003000e, 0x00000000, 0x00000001,
-    0x0009000f, 0x00000000, 0x00000004, 0x6e69616d, 0x00000000, 0x0000000d, 0x00000012, 0x0000001b,
-    0x0000001d, 0x00030047, 0x0000000b, 0x00000002, 0x00050048, 0x0000000b, 0x00000000, 0x0000000b,
-    0x00000000, 0x00050048, 0x0000000b, 0x00000001, 0x0000000b, 0x00000001, 0x00050048, 0x0000000b,
-    0x00000002, 0x0000000b, 0x00000003, 0x00050048, 0x0000000b, 0x00000003, 0x0000000b, 0x00000004,
-    0x00040047, 0x00000012, 0x0000001e, 0x00000000, 0x00040047, 0x0000001b, 0x0000001e, 0x00000000,
-    0x00040047, 0x0000001d, 0x0000001e, 0x00000001, 0x00020013, 0x00000002, 0x00030021, 0x00000003,
-    0x00000002, 0x00030016, 0x00000006, 0x00000020, 0x00040017, 0x00000007, 0x00000006, 0x00000004,
-    0x00040015, 0x00000008, 0x00000020, 0x00000000, 0x0004002b, 0x00000008, 0x00000009, 0x00000001,
-    0x0004001c, 0x0000000a, 0x00000006, 0x00000009, 0x0006001e, 0x0000000b, 0x00000007, 0x00000006,
-    0x0000000a, 0x0000000a, 0x00040020, 0x0000000c, 0x00000003, 0x0000000b, 0x0004003b, 0x0000000c,
-    0x0000000d, 0x00000003, 0x00040015, 0x0000000e, 0x00000020, 0x00000001, 0x0004002b, 0x0000000e,
-    0x0000000f, 0x00000000, 0x00040017, 0x00000010, 0x00000006, 0x00000003, 0x00040020, 0x00000011,
-    0x00000001, 0x00000010, 0x0004003b, 0x00000011, 0x00000012, 0x00000001, 0x0004002b, 0x00000006,
-    0x00000014, 0x3f800000, 0x00040020, 0x00000019, 0x00000003, 0x00000007, 0x0004003b, 0x00000019,
-    0x0000001b, 0x00000003, 0x00040020, 0x0000001c, 0x00000001, 0x00000007, 0x0004003b, 0x0000001c,
-    0x0000001d, 0x00000001, 0x00050036, 0x00000002, 0x00000004, 0x00000000, 0x00000003, 0x000200f8,
-    0x00000005, 0x0004003d, 0x00000010, 0x00000013, 0x00000012, 0x00050051, 0x00000006, 0x00000015,
-    0x00000013, 0x00000000, 0x00050051, 0x00000006, 0x00000016, 0x00000013, 0x00000001, 0x00050051,
-    0x00000006, 0x00000017, 0x00000013, 0x00000002, 0x00070050, 0x00000007, 0x00000018, 0x00000015,
-    0x00000016, 0x00000017, 0x00000014, 0x00050041, 0x00000019, 0x0000001a, 0x0000000d, 0x0000000f,
-    0x0003003e, 0x0000001a, 0x00000018, 0x0004003d, 0x00000007, 0x0000001e, 0x0000001d, 0x0003003e,
-    0x0000001b, 0x0000001e, 0x000100fd, 0x00010038,
+/* The same two shaders in each language the backends read, from
+ * Data/Base/Shaders/Bench/: the vertex stage passes a position and a colour
+ * through, shaded writes the colour, look the colour of the uniform block in
+ * slot 0. The sources are closed with the NUL a compiler's call looks for;
+ * the SPIR-V is glslangValidator's output for the GLSL, Vulkan 1.0, read as
+ * words. */
+static const char glsl_vertex[] = {
+#embed "../../Data/Base/Shaders/Bench/vertex.glsl"
+    , 0};
+static const char glsl_shaded[] = {
+#embed "../../Data/Base/Shaders/Bench/shaded.glsl"
+    , 0};
+static const char glsl_look[] = {
+#embed "../../Data/Base/Shaders/Bench/look.glsl"
+    , 0};
+static const char glsl_es_vertex[] = {
+#embed "../../Data/Base/Shaders/Bench/vertex-es.glsl"
+    , 0};
+static const char glsl_es_shaded[] = {
+#embed "../../Data/Base/Shaders/Bench/shaded-es.glsl"
+    , 0};
+static const char glsl_es_look[] = {
+#embed "../../Data/Base/Shaders/Bench/look-es.glsl"
+    , 0};
+static const char hlsl_vertex[] = {
+#embed "../../Data/Base/Shaders/Bench/vertex.hlsl"
+    , 0};
+static const char hlsl_shaded[] = {
+#embed "../../Data/Base/Shaders/Bench/shaded.hlsl"
+    , 0};
+static const char hlsl_look[] = {
+#embed "../../Data/Base/Shaders/Bench/look.hlsl"
+    , 0};
+static _Alignas(4) const unsigned char spirv_vertex[] = {
+#embed "../../Data/Base/Shaders/Bench/vertex.spv"
 };
-static const uint32_t spirv_shaded[] = {
-    0x07230203, 0x00010000, 0x000d000b, 0x0000000d, 0x00000000, 0x00020011, 0x00000001, 0x0006000b,
-    0x00000001, 0x4c534c47, 0x6474732e, 0x3035342e, 0x00000000, 0x0003000e, 0x00000000, 0x00000001,
-    0x0007000f, 0x00000004, 0x00000004, 0x6e69616d, 0x00000000, 0x00000009, 0x0000000b, 0x00030010,
-    0x00000004, 0x00000007, 0x00040047, 0x00000009, 0x0000001e, 0x00000000, 0x00040047, 0x0000000b,
-    0x0000001e, 0x00000000, 0x00020013, 0x00000002, 0x00030021, 0x00000003, 0x00000002, 0x00030016,
-    0x00000006, 0x00000020, 0x00040017, 0x00000007, 0x00000006, 0x00000004, 0x00040020, 0x00000008,
-    0x00000003, 0x00000007, 0x0004003b, 0x00000008, 0x00000009, 0x00000003, 0x00040020, 0x0000000a,
-    0x00000001, 0x00000007, 0x0004003b, 0x0000000a, 0x0000000b, 0x00000001, 0x00050036, 0x00000002,
-    0x00000004, 0x00000000, 0x00000003, 0x000200f8, 0x00000005, 0x0004003d, 0x00000007, 0x0000000c,
-    0x0000000b, 0x0003003e, 0x00000009, 0x0000000c, 0x000100fd, 0x00010038,
+static _Alignas(4) const unsigned char spirv_shaded[] = {
+#embed "../../Data/Base/Shaders/Bench/shaded.spv"
 };
-static const uint32_t spirv_look[] = {
-    0x07230203, 0x00010000, 0x0008000b, 0x00000012, 0x00000000, 0x00020011, 0x00000001, 0x0006000b,
-    0x00000001, 0x4c534c47, 0x6474732e, 0x3035342e, 0x00000000, 0x0003000e, 0x00000000, 0x00000001,
-    0x0006000f, 0x00000004, 0x00000004, 0x6e69616d, 0x00000000, 0x00000009, 0x00030010, 0x00000004,
-    0x00000007, 0x00030003, 0x00000002, 0x000001c2, 0x00040005, 0x00000004, 0x6e69616d, 0x00000000,
-    0x00040005, 0x00000009, 0x67726174, 0x00007465, 0x00040005, 0x0000000a, 0x6b6f6f4c, 0x00000000,
-    0x00050006, 0x0000000a, 0x00000000, 0x6f6c6f63, 0x00007275, 0x00030005, 0x0000000c, 0x00000000,
-    0x00040047, 0x00000009, 0x0000001e, 0x00000000, 0x00030047, 0x0000000a, 0x00000002, 0x00050048,
-    0x0000000a, 0x00000000, 0x00000023, 0x00000000, 0x00040047, 0x0000000c, 0x00000021, 0x00000000,
-    0x00040047, 0x0000000c, 0x00000022, 0x00000000, 0x00020013, 0x00000002, 0x00030021, 0x00000003,
-    0x00000002, 0x00030016, 0x00000006, 0x00000020, 0x00040017, 0x00000007, 0x00000006, 0x00000004,
-    0x00040020, 0x00000008, 0x00000003, 0x00000007, 0x0004003b, 0x00000008, 0x00000009, 0x00000003,
-    0x0003001e, 0x0000000a, 0x00000007, 0x00040020, 0x0000000b, 0x00000002, 0x0000000a, 0x0004003b,
-    0x0000000b, 0x0000000c, 0x00000002, 0x00040015, 0x0000000d, 0x00000020, 0x00000001, 0x0004002b,
-    0x0000000d, 0x0000000e, 0x00000000, 0x00040020, 0x0000000f, 0x00000002, 0x00000007, 0x00050036,
-    0x00000002, 0x00000004, 0x00000000, 0x00000003, 0x000200f8, 0x00000005, 0x00050041, 0x0000000f,
-    0x00000010, 0x0000000c, 0x0000000e, 0x0004003d, 0x00000007, 0x00000011, 0x00000010, 0x0003003e,
-    0x00000009, 0x00000011, 0x000100fd, 0x00010038,
+static _Alignas(4) const unsigned char spirv_look[] = {
+#embed "../../Data/Base/Shaders/Bench/look.spv"
 };
 
-#define WORDS(a) (a), sizeof(a) / sizeof(a)[0]
+#define WORDS(a) (const uint32_t *)(const void *)(a), sizeof(a) / 4
 
 typedef struct vertex { float position[3], colour[4]; } vertex;
 
@@ -167,8 +125,14 @@ static bool scene_make(scene *s, fx_rhi_device *device) {
     TRY(fx_rhi_create_texture(device, &td, &s->target));
     fx_rhi_vertex_attribute attributes[] = {{0, FX_RHI_FLOAT3, 0, 0}, {1, FX_RHI_FLOAT4, 12, 0}};
     fx_rhi_vertex_buffer_layout layout = {sizeof(vertex), FX_RHI_PER_VERTEX};
-    fx_rhi_shader_desc plain_sd = {.glsl = {glsl_vertex, glsl_shaded}, .hlsl = {hlsl_vertex, hlsl_shaded}, .spirv = {WORDS(spirv_vertex), WORDS(spirv_shaded)}};
-    fx_rhi_shader_desc look_sd = {.glsl = {glsl_vertex, glsl_look}, .hlsl = {hlsl_vertex, hlsl_look}, .spirv = {WORDS(spirv_vertex), WORDS(spirv_look)}};
+    fx_rhi_shader_desc plain_sd = {.glsl = {glsl_vertex, glsl_shaded},
+                                   .glsl_es = {glsl_es_vertex, glsl_es_shaded},
+                                   .hlsl = {hlsl_vertex, hlsl_shaded},
+                                   .spirv = {WORDS(spirv_vertex), WORDS(spirv_shaded)}};
+    fx_rhi_shader_desc look_sd = {.glsl = {glsl_vertex, glsl_look},
+                                  .glsl_es = {glsl_es_vertex, glsl_es_look},
+                                  .hlsl = {hlsl_vertex, hlsl_look},
+                                  .spirv = {WORDS(spirv_vertex), WORDS(spirv_look)}};
     fx_rhi_shader plain_shader, look_shader;
     TRY(fx_rhi_create_shader(device, &plain_sd, &plain_shader));
     TRY(fx_rhi_create_shader(device, &look_sd, &look_shader));
@@ -282,6 +246,23 @@ static int compare(const void *a, const void *b) {
 static double rate(const result *r) { return (double)r->units / ((double)r->median / 1e9); }
 static double spread(const result *r) { return 100.0 * ((double)r->p95 - (double)r->median) / (double)r->median; }
 
+/* The median and the 95th percentile of count samples, kept and printed. */
+static result *keep(const char *full, uint64_t *samples, int count, uint64_t iters, uint64_t bytes, uint64_t units, const char *unit_name) {
+    qsort(samples, (size_t)count, sizeof *samples, compare);
+    int p95 = (count * 95 + 99) / 100 - 1;
+    if (p95 > count - 1) p95 = count - 1;
+    result *r = &results[result_count++];
+    snprintf(r->name, sizeof r->name, "%s", full);
+    r->median = samples[count / 2] ? samples[count / 2] : 1, r->p95 = samples[p95], r->iters = iters;
+    r->bytes = bytes, r->units = units, r->unit_name = unit_name, r->state_change_ns = -1;
+    printf("%-44s%9.3f ms%9.3f ms%7.1f%%", r->name, (double)r->median / 1e6, (double)r->p95 / 1e6, spread(r));
+    if (units) printf("%14.0f %s", rate(r), unit_name);
+    else if (r->bytes) printf("%14.3f GB/s", (double)r->bytes / (double)r->median);
+    printf("\n");
+    fflush(stdout);
+    return r;
+}
+
 /* Once to warm up, then as many runs as make a round of 30 ms, rounds times. */
 static result *run(const char *backend, const char *name, op_fn op, scene *s, uint64_t units, const char *unit_name) {
     char full[64];
@@ -297,20 +278,145 @@ static result *run(const char *backend, const char *name, op_fn op, scene *s, ui
             if (!op(s)) return fprintf(stderr, "%s: %s\n", full, fx_rhi_device_diagnostics(s->device)), NULL;
         samples[r] = (now_ns() - t) / reps;
     }
-    qsort(samples, (size_t)rounds, sizeof *samples, compare);
-    int p95 = (rounds * 95 + 99) / 100 - 1;
-    if (p95 > rounds - 1) p95 = rounds - 1;
-    result *r = &results[result_count++];
-    snprintf(r->name, sizeof r->name, "%s", full);
-    r->median = samples[rounds / 2] ? samples[rounds / 2] : 1, r->p95 = samples[p95], r->iters = reps * (uint64_t)rounds;
-    r->bytes = s->bytes, r->units = units, r->unit_name = unit_name, r->state_change_ns = -1;
-    printf("%-44s%9.3f ms%9.3f ms%7.1f%%", r->name, (double)r->median / 1e6, (double)r->p95 / 1e6, spread(r));
-    if (units) printf("%14.0f %s", rate(r), unit_name);
-    else if (r->bytes) printf("%14.3f GB/s", (double)r->bytes / (double)r->median);
-    printf("\n");
-    fflush(stdout);
-    return r;
+    return keep(full, samples, rounds, reps * (uint64_t)rounds, s->bytes, units, unit_name);
 }
+
+/* ---- A frame in a window (Windows, Direct3D) ----------------------------- */
+
+/* What a small 2D game draws: a 960x540 window cleared, a few textured quads
+ * from an instance buffer written every frame with a uniform block beside it,
+ * presented without waiting for the display. Each frame is timed alone, from
+ * the start of one to the start of the next, after a warm-up. The shaders are
+ * HLSL (sprite-*.hlsl), so Direct3D 11 and 12 only. */
+#ifdef _WIN32
+enum { WINDOW_WIDTH = 960, WINDOW_HEIGHT = 540, SPRITES = 17, SPRITE_ROOM = 256, WARM_FRAMES = 300, WINDOW_FRAMES = 3000 };
+
+static const char hlsl_sprite_vertex[] = {
+#embed "../../Data/Base/Shaders/Bench/sprite-vertex.hlsl"
+    , 0};
+static const char hlsl_sprite_pixel[] = {
+#embed "../../Data/Base/Shaders/Bench/sprite-pixel.hlsl"
+    , 0};
+
+typedef struct sprite { float place[4], colour[4]; } sprite;
+
+typedef struct window_scene {
+    HWND window;
+    fx_rhi_device *device;
+    fx_rhi_surface surface;
+    fx_rhi_pipeline pipeline;
+    fx_rhi_buffer quad, instances, frame;
+    fx_rhi_texture image;
+    fx_rhi_sampler sampler;
+    fx_rhi_pass_desc pass;
+} window_scene;
+
+static LRESULT CALLBACK window_proc(HWND w, UINT message, WPARAM wp, LPARAM lp) { return DefWindowProcW(w, message, wp, lp); }
+
+static void window_pump(void) {
+    MSG m;
+    while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) TranslateMessage(&m), DispatchMessageW(&m);
+}
+
+static bool window_make(window_scene *s, fx_rhi_device *device) {
+    memset(s, 0, sizeof *s);
+    s->device = device;
+    WNDCLASSW wc = {.lpfnWndProc = window_proc, .hInstance = GetModuleHandleW(NULL), .hCursor = LoadCursorW(NULL, (LPCWSTR)IDC_ARROW),
+                    .lpszClassName = L"fluxion-rhi-bench"};
+    RegisterClassW(&wc); /* a second device finds it registered */
+    RECT r = {0, 0, WINDOW_WIDTH, WINDOW_HEIGHT};
+    AdjustWindowRect(&r, WS_OVERLAPPEDWINDOW, FALSE);
+    s->window = CreateWindowExW(0, wc.lpszClassName, L"fluxion-rhi bench", WS_OVERLAPPEDWINDOW | WS_VISIBLE, CW_USEDEFAULT, CW_USEDEFAULT,
+                                r.right - r.left, r.bottom - r.top, NULL, NULL, wc.hInstance, NULL);
+    if (!s->window) return false;
+    window_pump();
+    fx_rhi_surface_desc sd = {.native_window = (uintptr_t)s->window, .native_instance = (uintptr_t)wc.hInstance,
+                              .width = WINDOW_WIDTH, .height = WINDOW_HEIGHT, .present_mode = FX_RHI_PRESENT_DISABLED};
+    TRY(fx_rhi_create_surface(device, &sd, &s->surface));
+
+    fx_rhi_shader_desc shader_desc = {.hlsl = {hlsl_sprite_vertex, hlsl_sprite_pixel}};
+    fx_rhi_shader shader;
+    TRY(fx_rhi_create_shader(device, &shader_desc, &shader));
+    fx_rhi_vertex_attribute attributes[] = {{0, FX_RHI_FLOAT2, 0, 0}, {1, FX_RHI_FLOAT4, 0, 1}, {2, FX_RHI_FLOAT4, 16, 1}};
+    fx_rhi_vertex_buffer_layout layouts[] = {{2 * sizeof(float), FX_RHI_PER_VERTEX}, {sizeof(sprite), FX_RHI_PER_INSTANCE}};
+    static const char *const blocks[] = {"Frame"}, *const textures[] = {"image"};
+    fx_rhi_pipeline_desc pd = {.shader = shader, .attributes = attributes, .attribute_count = 3, .buffers = layouts, .buffer_count = 2,
+                               .topology = FX_RHI_TRIANGLE_STRIP, .blend = FX_RHI_BLEND_ALPHA, .uniform_blocks = blocks,
+                               .uniform_block_count = 1, .textures = textures, .texture_count = 1};
+    pd.color_formats[0] = FX_RHI_RGBA8_UNORM;
+    TRY(fx_rhi_create_pipeline(device, &pd, &s->pipeline));
+
+    static const float corners[] = {0, 0, 1, 0, 0, 1, 1, 1};
+    fx_rhi_buffer_desc quad = {.kind = FX_RHI_VERTEX_BUFFER, .size = sizeof corners, .data = corners, .data_size = sizeof corners};
+    fx_rhi_buffer_desc instances = {.kind = FX_RHI_VERTEX_BUFFER, .size = SPRITE_ROOM * sizeof(sprite), .dynamic = true};
+    fx_rhi_buffer_desc frame = {.kind = FX_RHI_UNIFORM_BUFFER, .size = 8 * sizeof(float), .dynamic = true};
+    TRY(fx_rhi_create_buffer(device, &quad, &s->quad));
+    TRY(fx_rhi_create_buffer(device, &instances, &s->instances));
+    TRY(fx_rhi_create_buffer(device, &frame, &s->frame));
+
+    static uint32_t white[16 * 16];
+    for (int i = 0; i < 16 * 16; i++) white[i] = 0xffffffff;
+    fx_rhi_texture_desc td = {.width = 16, .height = 16, .format = FX_RHI_RGBA8_UNORM, .data = white, .data_size = sizeof white};
+    TRY(fx_rhi_create_texture(device, &td, &s->image));
+    fx_rhi_sampler_desc nearest = {0};
+    TRY(fx_rhi_create_sampler(device, &nearest, &s->sampler));
+    s->pass.color_count = 1;
+    s->pass.colors[0] = fx_rhi_color_to_surface(s->surface);
+    s->pass.colors[0].clear_color[0] = 0.1f, s->pass.colors[0].clear_color[1] = 0.1f, s->pass.colors[0].clear_color[2] = 0.15f;
+    return true;
+}
+
+static void window_close(window_scene *s) {
+    if (s->surface.bits) fx_rhi_destroy_surface(s->device, s->surface);
+    if (s->window) DestroyWindow(s->window);
+    window_pump();
+}
+
+/* The sprites move a little each frame, so every frame writes new ones. */
+static bool window_frame(window_scene *s, uint32_t n) {
+    fx_rhi_device *d = s->device;
+    window_pump();
+    sprite sprites[SPRITES];
+    for (uint32_t k = 0; k < SPRITES; k++) {
+        float t = (float)((n + k * 37) % 600) / 600;
+        sprites[k] = (sprite){{-0.9f + 1.6f * t, -0.9f + 0.1f * (float)k, 0.12f, 0.08f}, {1, (float)k / SPRITES, 0.5f, 0.9f}};
+    }
+    const float block[8] = {1, 1, 0, 0, 1, 1, 1, 1};
+    TRY(fx_rhi_update_buffer(d, s->instances, 0, sprites, sizeof sprites));
+    TRY(fx_rhi_update_buffer(d, s->frame, 0, block, sizeof block));
+    fx_rhi_begin(d);
+    fx_rhi_cmd_begin_pass(d, &s->pass);
+    fx_rhi_cmd_set_viewport(d, fx_rhi_viewport_of(WINDOW_WIDTH, WINDOW_HEIGHT));
+    fx_rhi_cmd_set_pipeline(d, s->pipeline);
+    fx_rhi_cmd_set_uniform_buffer(d, 0, s->frame, 0, 0);
+    fx_rhi_cmd_set_vertex_buffer(d, 0, s->quad, 0);
+    fx_rhi_cmd_set_texture(d, 0, s->image, s->sampler);
+    fx_rhi_cmd_set_vertex_buffer(d, 1, s->instances, 0);
+    fx_rhi_cmd_draw(d, 4, SPRITES, 0);
+    fx_rhi_cmd_end_pass(d);
+    TRY(fx_rhi_submit(d));
+    return fx_rhi_present(d, s->surface) == FX_RHI_OK;
+}
+
+static void run_window(const char *backend, fx_rhi_device *device) {
+    char full[64];
+    snprintf(full, sizeof full, "%s/window-960x540-frame", backend);
+    if (only && !strstr(full, only)) return;
+    window_scene s;
+    static uint64_t samples[WINDOW_FRAMES];
+    bool ok = window_make(&s, device);
+    uint64_t at = now_ns();
+    for (uint32_t n = 0; ok && n < WARM_FRAMES + WINDOW_FRAMES; n++) {
+        ok = window_frame(&s, n);
+        uint64_t next = now_ns();
+        if (n >= WARM_FRAMES) samples[n - WARM_FRAMES] = next - at;
+        at = next;
+    }
+    if (ok) keep(full, samples, WINDOW_FRAMES, WINDOW_FRAMES, 0, 0, "");
+    else fprintf(stderr, "%s: %s\n", full, fx_rhi_device_diagnostics(device));
+    window_close(&s);
+}
+#endif
 
 /* A state-change case against its plain one: what one change cost. */
 static void state_change_cost(result *changed, const char *backend, const char *plain) {
@@ -370,7 +476,7 @@ static bool write_json(const char *path) {
 /* ---- Each backend -------------------------------------------------------- */
 
 static const struct { const char *name; fx_rhi_backend backend; } names[] = {
-    {"none", FX_RHI_NONE}, {"gl", FX_RHI_GL}, {"d3d11", FX_RHI_D3D11}, {"d3d12", FX_RHI_D3D12}, {"vulkan", FX_RHI_VULKAN},
+    {"none", FX_RHI_NONE}, {"gl", FX_RHI_GL}, {"gles", FX_RHI_GLES}, {"d3d11", FX_RHI_D3D11}, {"d3d12", FX_RHI_D3D12}, {"vulkan", FX_RHI_VULKAN},
 };
 
 static void skip(const char *name, const char *why) {
@@ -381,13 +487,14 @@ static void skip(const char *name, const char *why) {
 static void bench_backend(const char *b, fx_rhi_backend backend, const uint8_t *data) {
     rhi_gl_window window;
     fx_rhi_device_desc desc = {.backend = backend};
-    if (backend == FX_RHI_GL) {
-        if (!rhi_gl_window_open(&window, TARGET)) return skip(b, "no OpenGL context");
+    bool gl = backend == FX_RHI_GL || backend == FX_RHI_GLES;
+    if (gl) {
+        if (!rhi_gl_window_open(&window, TARGET, backend == FX_RHI_GLES)) return skip(b, "no OpenGL context");
         desc.gl = &window.hooks;
     }
     fx_rhi_device *device;
     if (fx_rhi_device_open(&desc, &device) != FX_RHI_OK) {
-        if (backend == FX_RHI_GL) rhi_gl_window_close(&window);
+        if (gl) rhi_gl_window_close(&window);
         return skip(b, "no device");
     }
     fx_rhi_info info = fx_rhi_device_info(device);
@@ -413,13 +520,16 @@ static void bench_backend(const char *b, fx_rhi_backend backend, const uint8_t *
             run(b, "upload-texture-1024-rgba8", upload_texture, &s, 0, "");
             run(b, "upload-texture-1024-rgba8-finish", upload_texture_finish, &s, 0, "");
         }
+#ifdef _WIN32
+        if (backend == FX_RHI_D3D11 || backend == FX_RHI_D3D12) run_window(b, device);
+#endif
     }
     fx_rhi_device_close(device);
-    if (backend == FX_RHI_GL) rhi_gl_window_close(&window);
+    if (gl) rhi_gl_window_close(&window);
 }
 
 int main(int argc, char **argv) {
-    const char *out_path = NULL, *backends = "none,d3d11,d3d12,vulkan,gl";
+    const char *out_path = NULL, *backends = "none,d3d11,d3d12,vulkan,gl,gles";
     for (int i = 1; i < argc; i++) {
         const char *value = i + 1 < argc ? argv[i + 1] : "";
         if (!strcmp(argv[i], "--out")) out_path = value, i++;
