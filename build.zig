@@ -269,7 +269,9 @@ fn coreLibrary(
         flags.appendSlice(b.allocator, &.{ "-DFX_RHI_WITH_D3D11", "-DFX_RHI_WITH_D3D12" }) catch @panic("OOM");
         m.addCSourceFiles(.{ .root = b.path(impl_dir), .files = &.{d3dcommon_source}, .flags = flags.items });
         m.addCSourceFiles(.{ .root = b.path(impl_dir), .files = d3d11_sources, .flags = flags.items });
-        m.addCSourceFiles(.{ .root = b.path(impl_dir), .files = d3d12_sources, .flags = flags.items });
+        // C11 still, with C23's #embed for the mip shaders in Data/Base/Shaders/D3D12/.
+        const d3d12_flags = std.mem.concat(b.allocator, []const u8, &.{ flags.items, &.{"-Wno-c23-extensions"} }) catch @panic("OOM");
+        m.addCSourceFiles(.{ .root = b.path(impl_dir), .files = d3d12_sources, .flags = d3d12_flags });
         m.addCSourceFile(.{ .file = b.dependency("fluxion_d3d", .{}).path("Code/RendererD3D/Implementation/fluxion_d3d.c"), .flags = c_flags });
     }
     if (backends.vulkan) {

@@ -120,23 +120,17 @@ void fx_rhi__d3d12_destroy_pipeline(void *impl, void *native) {
 }
 
 /* A triangle over the target from three vertex ids, and the level above
- * read at the same place, filtered. */
-static const char mip_vertex_source[] =
-    "struct Corner { float4 position : SV_Position; float2 uv : UV; };\n"
-    "Corner main(uint id : SV_VertexID) {\n"
-    "    Corner o;\n"
-    "    o.uv = float2((id << 1) & 2, id & 2);\n"
-    "    o.position = float4(o.uv * float2(2, -2) + float2(-1, 1), 0, 1);\n"
-    "    return o;\n"
-    "}\n";
-static const char mip_pixel_source[] =
-    "Texture2D above : register(t0);\n"
-    "SamplerState linear_clamp : register(s0);\n"
-    "float4 main(float4 position : SV_Position, float2 uv : UV) : SV_Target { return above.SampleLevel(linear_clamp, uv, 0); }\n";
-static const char mip_layered_source[] =
-    "Texture2DArray above : register(t0);\n"
-    "SamplerState linear_clamp : register(s0);\n"
-    "float4 main(float4 position : SV_Position, float2 uv : UV) : SV_Target { return above.SampleLevel(linear_clamp, float3(uv, 0), 0); }\n";
+ * read at the same place, filtered: Data/Base/Shaders/D3D12/, each closed with
+ * the NUL the HLSL compiler's call looks for. */
+static const char mip_vertex_source[] = {
+#embed "../../../../Data/Base/Shaders/D3D12/mip-vertex.hlsl"
+    , 0 };
+static const char mip_pixel_source[] = {
+#embed "../../../../Data/Base/Shaders/D3D12/mip-pixel.hlsl"
+    , 0 };
+static const char mip_layered_source[] = {
+#embed "../../../../Data/Base/Shaders/D3D12/mip-pixel-layered.hlsl"
+    , 0 };
 
 /* Made the first time a format's chain is: its shaders through the cache. */
 fx_rhi_result fx_rhi__d3d12_mip_pipeline(d3d12_device *d, fx_rhi_format format, bool layered, ID3D12PipelineState **out) {
