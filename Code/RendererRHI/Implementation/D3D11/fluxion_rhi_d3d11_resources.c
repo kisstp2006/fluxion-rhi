@@ -124,6 +124,55 @@ fx_rhi_result fx_rhi__d3d11_read_buffer(void *impl, void *native, size_t offset,
     return result;
 }
 
+/* A readback's staging buffer, and the event that says its copy is made. */
+typedef struct d3d11_later {
+    ID3D11Buffer *staging;
+    ID3D11Query *done;
+} d3d11_later;
+
+static void forget_later(d3d11_later *later) {
+    D3D11_RELEASE(later->staging);
+    D3D11_RELEASE(later->done);
+    free(later);
+}
+
+/* A buffer shaders write copied into a staging buffer of its own, an event behind the copy: mapped only once the event
+ * is reached, so nothing waits. */
+fx_rhi_result fx_rhi__d3d11_read_later(void *impl, void *native, size_t offset, size_t size, void **out) {
+    d3d11_device *d = impl;
+    d3d11_buffer *b = native;
+    d3d11_later *later = calloc(1, sizeof *later);
+    if (!later) return FX_RHI_OUT_OF_MEMORY;
+    D3D11_BUFFER_DESC bd = {.ByteWidth = (UINT)size, .Usage = D3D11_USAGE_STAGING, .CPUAccessFlags = D3D11_CPU_ACCESS_READ};
+    D3D11_QUERY_DESC event = {D3D11_QUERY_EVENT, 0};
+    if (FAILED(ID3D11Device_CreateBuffer(d->device, &bd, NULL, &later->staging)) || FAILED(ID3D11Device_CreateQuery(d->device, &event, &later->done))) {
+        forget_later(later);
+        return FX_RHI_OUT_OF_MEMORY;
+    }
+    D3D11_BOX box = {(UINT)offset, 0, 0, (UINT)(offset + size), 1, 1};
+    ID3D11DeviceContext_CopySubresourceRegion(d->context, (ID3D11Resource *)later->staging, 0, 0, 0, 0, (ID3D11Resource *)b->buffer, 0, &box);
+    ID3D11DeviceContext_End(d->context, (ID3D11Asynchronous *)later->done);
+    *out = later;
+    return FX_RHI_OK;
+}
+
+bool fx_rhi__d3d11_take_later(void *impl, void *pending, void *out, size_t size) {
+    d3d11_device *d = impl;
+    d3d11_later *later = pending;
+    if (ID3D11DeviceContext_GetData(d->context, (ID3D11Asynchronous *)later->done, NULL, 0, 0) != S_OK) return false;
+    D3D11_MAPPED_SUBRESOURCE mapped;
+    if (FAILED(ID3D11DeviceContext_Map(d->context, (ID3D11Resource *)later->staging, 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &mapped))) return false;
+    memcpy(out, mapped.pData, size);
+    ID3D11DeviceContext_Unmap(d->context, (ID3D11Resource *)later->staging, 0);
+    forget_later(later);
+    return true;
+}
+
+void fx_rhi__d3d11_drop_later(void *impl, void *pending) {
+    (void)impl;
+    forget_later(pending);
+}
+
 fx_rhi_result fx_rhi__d3d11_update_buffer(void *impl, void *native, size_t offset, const void *bytes, size_t size) {
     d3d11_device *d = impl;
     d3d11_buffer *b = native;

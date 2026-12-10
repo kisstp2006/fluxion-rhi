@@ -100,6 +100,25 @@ public sealed unsafe class Device : IDisposable
         fixed (T* p = into) Check(Native.fx_rhi_read_buffer(Live, buffer, offset, p, (nuint)(into.Length * sizeof(T))));
     }
 
+    /// <summary>The same bytes without waiting for them: copied behind everything submitted so far, to take with
+    /// <see cref="TryTake{T}"/> once the GPU is past it. A device that cannot copy behind its work reads them at once.</summary>
+    public Readback ReadBufferLater(GpuBuffer buffer, nuint offset, nuint size)
+    {
+        Readback readback;
+        Check(Native.fx_rhi_read_buffer_later(Live, buffer, offset, size, &readback));
+        return readback;
+    }
+
+    /// <summary>The bytes of a readback once the GPU has copied them, never waiting: false until then; true with them in
+    /// <paramref name="into"/>, which must hold as many as were asked, and the readback gone.</summary>
+    public bool TryTake<T>(Readback readback, Span<T> into) where T : unmanaged
+    {
+        fixed (T* p = into) return Native.fx_rhi_take_readback(Live, readback, p);
+    }
+
+    /// <summary>A readback not wanted any more.</summary>
+    public void Drop(Readback readback) => Native.fx_rhi_drop_readback(Live, readback);
+
     public void Destroy(GpuBuffer buffer) => Native.fx_rhi_destroy_buffer(Live, buffer);
 
     // --- Textures ------------------------------------------------------------

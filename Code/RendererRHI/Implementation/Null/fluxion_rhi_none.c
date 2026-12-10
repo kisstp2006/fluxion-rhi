@@ -125,6 +125,7 @@ static const fx_rhi_backend_vtable vtable = {
     create_surface, destroy, resize_surface, surface_size, present,
     submit, NULL, NULL, NULL,
     NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
+    NULL, NULL, NULL,
 };
 
 fx_rhi_result fx_rhi__none_open(const fx_rhi_device_desc *desc, void **impl, const fx_rhi_backend_vtable **vt) {

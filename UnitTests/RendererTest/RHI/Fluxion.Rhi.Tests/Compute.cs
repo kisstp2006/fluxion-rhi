@@ -112,11 +112,18 @@ static unsafe partial class Program
         list.Barrier(values, Access.Read);
         list.Barrier(counter, Access.Read);
         device.Submit(list);
+        Readback later = device.ReadBufferLater(values, 0, Filled * 4), dropped = device.ReadBufferLater(values, 4, 4);
         Span<uint> got = stackalloc uint[(int)Filled];
         device.ReadBuffer(values, 0, got);
         bool right = true;
         for (int i = 0; i < got.Length; i++) right &= got[i] == i * 3 + Bias;
         Check(right && ReadWord(device, counter) == Filled, "a dispatch fills a buffer and counts with an atomic");
+
+        // ReadBuffer waited for everything, so the copy made behind the dispatch is there to take, once.
+        Span<uint> taken = stackalloc uint[(int)Filled];
+        bool took = device.TryTake(later, taken);
+        Check(took && taken.SequenceEqual(got) && !device.TryTake(later, taken), "a readback is taken once the GPU is past it");
+        device.Drop(dropped);
 
         // A write to a buffer still in Read is refused, and so is a dispatch inside a pass.
         list.Clear();

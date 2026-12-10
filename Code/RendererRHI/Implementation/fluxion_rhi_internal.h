@@ -36,6 +36,8 @@ void *fx_rhi__pool_next(const fx_rhi__pool *pool, uint32_t *cursor);
 
 typedef struct fx_rhi__native { void *native; } fx_rhi__native;
 typedef struct fx_rhi__shader_entry { void *native; uint32_t stages; } fx_rhi__shader_entry;
+/* A buffer's bytes on their way back: the backend's copy, or the core's own where they were read at once. */
+typedef struct fx_rhi__readback_entry { void *native; uint8_t *copy; size_t size; } fx_rhi__readback_entry;
 
 struct fx_rhi_device {
     fx_rhi_list list; /* first: fluxion_rhi.h's inline recording writes it */
@@ -47,7 +49,7 @@ struct fx_rhi_device {
     fx_rhi_clip clip;
     fx_rhi_caps caps;
 
-    fx_rhi__pool buffers, textures, samplers, shaders, pipelines, surfaces, bindless;
+    fx_rhi__pool buffers, textures, samplers, shaders, pipelines, surfaces, bindless, readbacks;
 
     fx_rhi_pass_desc *passes;
     uint32_t pass_count, pass_capacity;

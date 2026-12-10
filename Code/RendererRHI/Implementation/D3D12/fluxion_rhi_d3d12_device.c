@@ -326,6 +326,9 @@ static const fx_rhi_backend_vtable vtable = {
     .color_spaces = fx_rhi__d3d12_color_spaces,
     .set_color_space = fx_rhi__d3d12_set_color_space,
     .surface_format = fx_rhi__d3d12_surface_format,
+    .read_later = fx_rhi__d3d12_read_later,
+    .take_later = fx_rhi__d3d12_take_later,
+    .drop_later = fx_rhi__d3d12_drop_later,
 };
 
 /* The fastest card where a machine has two, or WARP; the default where the

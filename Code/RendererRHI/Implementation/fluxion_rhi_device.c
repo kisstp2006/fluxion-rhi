@@ -92,6 +92,7 @@ fx_rhi_result fx_rhi_device_open_with(const fx_rhi_device_desc *desc, const fx_r
     fx_rhi__pool_init(&device->pipelines, sizeof(fx_rhi_pipeline_entry));
     fx_rhi__pool_init(&device->surfaces, sizeof(fx_rhi_surface_entry));
     fx_rhi__pool_init(&device->bindless, sizeof(fx_rhi_bindless_entry));
+    fx_rhi__pool_init(&device->readbacks, sizeof(fx_rhi__readback_entry));
     device->log.text = device->log_text;
     device->log.capacity = sizeof device->log_text;
     *out = device;
@@ -120,6 +121,12 @@ fx_rhi_result fx_rhi_device_open(const fx_rhi_device_desc *desc, fx_rhi_device *
 void fx_rhi_device_close(fx_rhi_device *device) {
     if (!device) return;
     void *entry;
+    for (uint32_t at = 0; (entry = fx_rhi__pool_next(&device->readbacks, &at)) != NULL;) {
+        fx_rhi__readback_entry *readback = entry;
+        if (readback->copy) free(readback->copy);
+        else device->vt->drop_later(device->impl, readback->native);
+    }
+    fx_rhi__pool_free(&device->readbacks);
     DESTROY_ALL(pipelines, fx_rhi_pipeline_entry, destroy_pipeline);
     DESTROY_ALL(shaders, fx_rhi__shader_entry, destroy_shader);
     DESTROY_ALL(bindless, fx_rhi_bindless_entry, destroy_bindless);

@@ -74,7 +74,7 @@
 extern "C" {
 #endif
 
-#define FX_RHI_ABI_VERSION 2
+#define FX_RHI_ABI_VERSION 3
 #define FX_RHI_MAX_COLOR_ATTACHMENTS 8
 #define FX_RHI_MAX_VERTEX_BUFFERS 32
 #define FX_RHI_MAX_TEXTURE_SLOTS 16
@@ -129,6 +129,8 @@ FX_RHI_HANDLE(bindless);
 
 /* A point on a queue's timeline: a submit's end. Zero is none. */
 typedef struct fx_rhi_fence { uint64_t bits; } fx_rhi_fence;
+/* A buffer's bytes on their way back to the CPU. */
+typedef struct fx_rhi_readback { uint64_t bits; } fx_rhi_readback;
 
 typedef struct fx_rhi_device fx_rhi_device;
 
@@ -662,6 +664,14 @@ FX_RHI_API void fx_rhi_destroy_buffer(fx_rhi_device *device, fx_rhi_buffer buffe
 FX_RHI_API fx_rhi_result fx_rhi_update_buffer(fx_rhi_device *device, fx_rhi_buffer buffer, size_t offset, const void *bytes, size_t size);
 /* What the GPU left in a buffer, once everything submitted is done. */
 FX_RHI_API fx_rhi_result fx_rhi_read_buffer(fx_rhi_device *device, fx_rhi_buffer buffer, size_t offset, void *out, size_t size);
+/* The same bytes without waiting for them: copied behind everything
+ * submitted so far, to take once the GPU is past it. Taking never waits:
+ * false until the copy is made, then true with the bytes in out (size of
+ * them) and the readback gone. One not wanted any more is dropped. A device
+ * that cannot copy behind its work reads them at once, as read_buffer does. */
+FX_RHI_API fx_rhi_result fx_rhi_read_buffer_later(fx_rhi_device *device, fx_rhi_buffer buffer, size_t offset, size_t size, fx_rhi_readback *out);
+FX_RHI_API bool fx_rhi_take_readback(fx_rhi_device *device, fx_rhi_readback readback, void *out);
+FX_RHI_API void fx_rhi_drop_readback(fx_rhi_device *device, fx_rhi_readback readback);
 
 FX_RHI_API fx_rhi_result fx_rhi_create_texture(fx_rhi_device *device, const fx_rhi_texture_desc *desc, fx_rhi_texture *out);
 FX_RHI_API void fx_rhi_destroy_texture(fx_rhi_device *device, fx_rhi_texture texture);

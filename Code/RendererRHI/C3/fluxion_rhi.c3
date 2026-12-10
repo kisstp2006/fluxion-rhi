@@ -25,7 +25,7 @@
 *>
 module fluxion::rhi;
 
-const uint ABI_VERSION = 2;
+const uint ABI_VERSION = 3;
 const usz MAX_COLOR_ATTACHMENTS = 8;
 const usz MAX_VERTEX_BUFFERS = 32;
 const usz MAX_TEXTURE_SLOTS = 16;
@@ -88,6 +88,8 @@ typedef Surface = ulong;
 typedef Bindless = ulong;
 <* A point in a queue's work: its queue in the top byte, the queue's value below; zero waits for nothing. *>
 typedef Fence = ulong;
+<* A buffer's bytes on their way back to the CPU. *>
+typedef Readback = ulong;
 typedef Device = void*;
 
 // --- Formats ------------------------------------------------------------------
@@ -538,6 +540,10 @@ extern fn Result fx_rhi_create_buffer(Device device, BufferDesc* desc, Buffer* o
 extern fn void Device.destroy_buffer(self, Buffer buffer) @cname("fx_rhi_destroy_buffer");
 extern fn Result fx_rhi_update_buffer(Device device, Buffer buffer, usz offset, void* bytes, usz size);
 extern fn Result fx_rhi_read_buffer(Device device, Buffer buffer, usz offset, void* out, usz size);
+extern fn Result fx_rhi_read_buffer_later(Device device, Buffer buffer, usz offset, usz size, Readback* out);
+extern fn bool fx_rhi_take_readback(Device device, Readback readback, void* out);
+<* A readback not wanted any more. *>
+extern fn void Device.drop_readback(self, Readback readback) @cname("fx_rhi_drop_readback");
 extern fn Result fx_rhi_create_texture(Device device, TextureDesc* desc, Texture* out);
 extern fn void Device.destroy_texture(self, Texture texture) @cname("fx_rhi_destroy_texture");
 extern fn Result fx_rhi_write_texture(Device device, Texture texture, TextureRegion* region, void* bytes, usz size, usz row_pitch, usz slice_pitch);
@@ -575,6 +581,15 @@ fn Buffer? Device.create_buffer(self, BufferDesc* desc)
 fn void? Device.update_buffer(self, Buffer buffer, usz offset, char[] bytes) => check(fx_rhi_update_buffer(self, buffer, offset, bytes.ptr, bytes.len));
 <* What the GPU left in a buffer, once everything submitted is done. *>
 fn void? Device.read_buffer(self, Buffer buffer, usz offset, char[] out) => check(fx_rhi_read_buffer(self, buffer, offset, out.ptr, out.len));
+<* The same bytes without waiting for them: copied behind everything submitted so far, to take once the GPU is past it. *>
+fn Readback? Device.read_buffer_later(self, Buffer buffer, usz offset, usz size)
+{
+	Readback out;
+	check(fx_rhi_read_buffer_later(self, buffer, offset, size, &out))!;
+	return out;
+}
+<* Never waits: false until the copy is made, then true with the bytes in out, which holds as many as were asked, and the readback gone. *>
+fn bool Device.take_readback(self, Readback readback, char[] out) => fx_rhi_take_readback(self, readback, out.ptr);
 
 fn Texture? Device.create_texture(self, TextureDesc* desc)
 {

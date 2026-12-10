@@ -82,6 +82,9 @@ internal static unsafe class Native
     [DllImport(Lib, ExactSpelling = true)] internal static extern void fx_rhi_destroy_buffer(void* device, GpuBuffer buffer);
     [DllImport(Lib, ExactSpelling = true)] internal static extern Result fx_rhi_update_buffer(void* device, GpuBuffer buffer, nuint offset, void* bytes, nuint size);
     [DllImport(Lib, ExactSpelling = true)] internal static extern Result fx_rhi_read_buffer(void* device, GpuBuffer buffer, nuint offset, void* out_, nuint size);
+    [DllImport(Lib, ExactSpelling = true)] internal static extern Result fx_rhi_read_buffer_later(void* device, GpuBuffer buffer, nuint offset, nuint size, Readback* out_);
+    [DllImport(Lib, ExactSpelling = true)] internal static extern bool fx_rhi_take_readback(void* device, Readback readback, void* out_);
+    [DllImport(Lib, ExactSpelling = true)] internal static extern void fx_rhi_drop_readback(void* device, Readback readback);
     [DllImport(Lib, ExactSpelling = true)] internal static extern Result fx_rhi_create_texture(void* device, TextureDesc* desc, Texture* out_);
     [DllImport(Lib, ExactSpelling = true)] internal static extern void fx_rhi_destroy_texture(void* device, Texture texture);
     [DllImport(Lib, ExactSpelling = true)]

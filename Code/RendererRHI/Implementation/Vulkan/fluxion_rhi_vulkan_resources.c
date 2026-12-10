@@ -159,6 +159,55 @@ fx_rhi_result fx_rhi__vk_read_buffer(void *impl, void *native, size_t offset, vo
     return FX_RHI_OK;
 }
 
+/* Copied as read_buffer copies, into a landing buffer of its own that is busy until the recording handed over now is
+ * done, and not waited for. */
+fx_rhi_result fx_rhi__vk_read_later(void *impl, void *native, size_t offset, size_t size, void **out) {
+    vkr_device *d = impl;
+    vkr_buffer *b = native;
+    vkr_version *landing = calloc(1, sizeof *landing);
+    if (!landing) return FX_RHI_OUT_OF_MEMORY;
+    VkMemoryPropertyFlags host = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    fx_rhi_result r = fx_rhi__vk_buffer(d, size, VK_BUFFER_USAGE_TRANSFER_DST_BIT, host, VK_MEMORY_PROPERTY_HOST_CACHED_BIT, landing);
+    if (r || (r = fx_rhi__vk_ensure(d))) {
+        if (landing->buffer) fx_rhi__vk_free_version(d, landing);
+        free(landing);
+        return r;
+    }
+    const vkr_masks *m = &d->masks[VKR_GRAPHICS];
+    fx_rhi__vk_memory_barrier(d, m->shaders, VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+    VkBufferCopy copy = {offset, 0, size};
+    d->vk.cmdCopyBuffer(d->cmd, b->current.buffer, landing->buffer, 1, &copy);
+    fx_rhi__vk_memory_barrier(d, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
+    b->current.busy[VKR_GRAPHICS] = landing->busy[VKR_GRAPHICS] = vkr_serial(d);
+    fx_rhi__vk_poll(d);
+    d->wait_compute = d->compute.submitted;
+    r = fx_rhi__vk_finish(d);
+    d->wait_compute = 0;
+    if (r) {
+        fx_rhi__vk_bury(d, (vkr_grave){.kind = VKR_GRAVE_VERSION, .u.version = *landing});
+        free(landing);
+        return r;
+    }
+    *out = landing;
+    return FX_RHI_OK;
+}
+
+bool fx_rhi__vk_take_later(void *impl, void *pending, void *out, size_t size) {
+    vkr_device *d = impl;
+    vkr_version *landing = pending;
+    if (!fx_rhi__vk_idle(d, landing)) return false;
+    memcpy(out, landing->mapped, size);
+    fx_rhi__vk_free_version(d, landing);
+    free(landing);
+    return true;
+}
+
+void fx_rhi__vk_drop_later(void *impl, void *pending) {
+    vkr_version *landing = pending;
+    fx_rhi__vk_bury(impl, (vkr_grave){.kind = VKR_GRAVE_VERSION, .u.version = *landing});
+    free(landing);
+}
+
 /* ---- Textures ----------------------------------------------------------- */
 
 static VkImageAspectFlags aspect_of(fx_rhi_format format) {

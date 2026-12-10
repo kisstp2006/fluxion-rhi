@@ -142,10 +142,17 @@ fn void a_dispatch_fills_a_buffer(rhi::Device device)
 		rhi::barrier_buffer(values, rhi::Access.READ), rhi::barrier_buffer(counter, rhi::Access.READ),
 	});
 	device.submit()!!;
+	rhi::Readback later = device.read_buffer_later(values, 0, FILLED * 4)!!;
+	rhi::Readback dropped = device.read_buffer_later(values, 4, 4)!!;
 	uint[FILLED] got;
 	device.read_buffer(values, 0, ((char*)&got)[:got.len * 4])!!;
 	foreach (i, word : got) assert(word == i * 3 + BIAS, "fill's value %d", i);
 	assert(read_word(device, counter) == FILLED);
+	// read_buffer waited for everything: the copy behind the dispatch is made.
+	uint[FILLED] taken;
+	assert(device.take_readback(later, ((char*)&taken)[:taken.len * 4]) && taken == got);
+	assert(!device.take_readback(later, ((char*)&taken)[:taken.len * 4]));
+	device.drop_readback(dropped);
 
 	// A write to a buffer still in READ is refused.
 	device.begin();

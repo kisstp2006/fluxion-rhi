@@ -147,6 +147,12 @@ typedef struct fx_rhi_backend_vtable {
     uint32_t (*color_spaces)(void *impl, void *surface);
     fx_rhi_result (*set_color_space)(void *impl, void *surface, fx_rhi_color_space space);
     fx_rhi_format (*surface_format)(void *impl, void *surface);
+    /* May be NULL: a storage buffer's bytes are then read at once. A copy of
+     * them behind everything submitted, not waited for; whether it is made,
+     * and then its bytes, the copy let go; and one let go unread. */
+    fx_rhi_result (*read_later)(void *impl, void *native, size_t offset, size_t size, void **later);
+    bool (*take_later)(void *impl, void *later, void *out, size_t size);
+    void (*drop_later)(void *impl, void *later);
 } fx_rhi_backend_vtable;
 
 struct fx_rhi_opener {

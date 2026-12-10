@@ -125,7 +125,13 @@ it from one to the other, or from writing to writing, and the core keeps
 where each one is. So a storage write without its barrier, a dispatch inside
 a pass or an offset off `limits.storage_offset_alignment` is refused like any
 other mistake, on every backend; the backends only record what the core
-hands them. `fx_rhi_read_buffer` gives back what the GPU left in a buffer.
+hands them. `fx_rhi_read_buffer` gives back what the GPU left in a buffer,
+once everything submitted is done. `fx_rhi_read_buffer_later` copies the same
+bytes behind the work submitted so far without waiting for it, and
+`fx_rhi_take_readback` hands them over once the GPU is past the copy, never
+waiting, so a renderer can read what a frame measured a frame or two later;
+Direct3D 11, 12 and Vulkan copy storage buffers that way, and anything else is
+read at once.
 
 `fx_rhi_submit_to(device, FX_RHI_QUEUE_COMPUTE, wait, &done)` sends a list of
 dispatches to a second queue, which runs beside the one that draws; the fence

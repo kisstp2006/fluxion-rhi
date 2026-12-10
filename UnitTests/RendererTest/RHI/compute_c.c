@@ -235,12 +235,27 @@ static void a_dispatch_fills_a_buffer(fx_rhi_device *device) {
     fx_rhi_cmd_barrier_buffer(device, counter, FX_RHI_ACCESS_READ);
     FX_CHECK(submit(device) == FX_RHI_OK);
 
+    /* The same bytes copied behind the dispatch without waiting, one let go
+     * unread, and a uniform buffer's, which are read at once. */
+    fx_rhi_readback later, dropped, uniform;
+    FX_CHECK(fx_rhi_read_buffer_later(device, values, 0, FILLED * 4, &later) == FX_RHI_OK);
+    FX_CHECK(fx_rhi_read_buffer_later(device, values, 4, 4, &dropped) == FX_RHI_OK);
+    FX_CHECK(fx_rhi_read_buffer_later(device, look, 0, sizeof bias, &uniform) == FX_RHI_OK);
+    FX_CHECK(fx_rhi_read_buffer_later(device, values, 0, 0, &dropped) == FX_RHI_INVALID_ARGUMENT);
+    FX_CHECK(fx_rhi_read_buffer_later(device, values, 4, FILLED * 4, &dropped) == FX_RHI_INVALID_ARGUMENT);
     static uint32_t got[FILLED];
     FX_CHECK(fx_rhi_read_buffer(device, values, 0, got, sizeof got) == FX_RHI_OK);
     bool right = true;
     for (uint32_t i = 0; i < FILLED; i++) right = right && got[i] == i * 3 + BIAS;
     FX_CHECK(right);
     FX_CHECK(read_word(device, counter, 0) == FILLED);
+    /* read_buffer waited for everything: the copies are made. */
+    static uint32_t taken[FILLED];
+    uint32_t bias_back[4] = {0};
+    FX_CHECK(fx_rhi_take_readback(device, later, taken) && memcmp(taken, got, sizeof got) == 0);
+    FX_CHECK(!fx_rhi_take_readback(device, later, taken));
+    FX_CHECK(fx_rhi_take_readback(device, uniform, bias_back) && bias_back[0] == BIAS);
+    fx_rhi_drop_readback(device, dropped);
     fx_rhi_destroy_buffer(device, values);
     fx_rhi_destroy_buffer(device, counter);
     fx_rhi_destroy_buffer(device, look);

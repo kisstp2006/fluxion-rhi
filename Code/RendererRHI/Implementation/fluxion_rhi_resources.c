@@ -56,6 +56,50 @@ fx_rhi_result fx_rhi_read_buffer(fx_rhi_device *device, fx_rhi_buffer buffer, si
     return device->vt->read_buffer(device->impl, entry->native, offset, out, size);
 }
 
+/* A storage buffer's bytes copied behind the GPU's work where the backend can; any other's, and every buffer's on a
+ * backend that cannot, read at once into the core's own copy. */
+fx_rhi_result fx_rhi_read_buffer_later(fx_rhi_device *device, fx_rhi_buffer buffer, size_t offset, size_t size, fx_rhi_readback *out) {
+    out->bits = 0;
+    fx_rhi_buffer_entry *entry = fx_rhi__pool_get(&device->buffers, buffer.bits);
+    if (!entry) return FX_RHI_INVALID_HANDLE;
+    if (!size) return FX_RHI_REFUSE(device, "read_buffer_later: no bytes to read");
+    if (offset > entry->size || size > entry->size - offset) return FX_RHI_REFUSE(device, "read_buffer_later: past the end of the buffer");
+    if (!device->vt->read_buffer) return FX_RHI_LACKS(device, "read_buffer_later: this device cannot read buffers back");
+    fx_rhi__readback_entry later = {NULL, NULL, size};
+    fx_rhi_result r;
+    if ((entry->usage & FX_RHI_BUFFER_STORAGE) && device->vt->read_later) {
+        r = device->vt->read_later(device->impl, entry->native, offset, size, &later.native);
+    } else {
+        if (!(later.copy = malloc(size))) return FX_RHI_OUT_OF_MEMORY;
+        if ((r = device->vt->read_buffer(device->impl, entry->native, offset, later.copy, size))) free(later.copy);
+    }
+    if (r) return r;
+    if ((out->bits = fx_rhi__pool_add(&device->readbacks, &later))) return FX_RHI_OK;
+    if (later.copy) free(later.copy);
+    else device->vt->drop_later(device->impl, later.native);
+    return FX_RHI_OUT_OF_MEMORY;
+}
+
+bool fx_rhi_take_readback(fx_rhi_device *device, fx_rhi_readback readback, void *out) {
+    fx_rhi__readback_entry *entry = fx_rhi__pool_get(&device->readbacks, readback.bits);
+    if (!entry) return false;
+    if (entry->copy) {
+        memcpy(out, entry->copy, entry->size);
+        free(entry->copy);
+    } else if (!device->vt->take_later(device->impl, entry->native, out, entry->size)) {
+        return false;
+    }
+    fx_rhi__pool_remove(&device->readbacks, readback.bits);
+    return true;
+}
+
+void fx_rhi_drop_readback(fx_rhi_device *device, fx_rhi_readback readback) {
+    fx_rhi__readback_entry *entry = fx_rhi__pool_remove(&device->readbacks, readback.bits);
+    if (!entry) return;
+    if (entry->copy) free(entry->copy);
+    else device->vt->drop_later(device->impl, entry->native);
+}
+
 void fx_rhi_destroy_buffer(fx_rhi_device *device, fx_rhi_buffer buffer) {
     fx_rhi_buffer_entry *entry = fx_rhi__pool_remove(&device->buffers, buffer.bits);
     if (entry) device->vt->destroy_buffer(device->impl, entry->native);

@@ -27,6 +27,9 @@ public readonly record struct Bindless(ulong Bits) { public bool IsNone => Bits 
 /// <summary>A point in a queue's work: its queue in the top byte, the queue's value below. None waits for nothing.</summary>
 public readonly record struct Fence(ulong Bits) { public bool IsNone => Bits == 0; }
 
+/// <summary>A buffer's bytes on their way back to the CPU, from <see cref="Device.ReadBufferLater"/>.</summary>
+public readonly record struct Readback(ulong Bits) { public bool IsNone => Bits == 0; }
+
 public record struct Color4(float R, float G, float B, float A)
 {
     public static readonly Color4 Black = new(0, 0, 0, 1);

@@ -188,6 +188,9 @@ fx_rhi_result fx_rhi__d3d11_create_buffer(void *impl, const fx_rhi_buffer_desc *
 void fx_rhi__d3d11_destroy_buffer(void *impl, void *native);
 fx_rhi_result fx_rhi__d3d11_update_buffer(void *impl, void *native, size_t offset, const void *bytes, size_t size);
 fx_rhi_result fx_rhi__d3d11_read_buffer(void *impl, void *native, size_t offset, void *out, size_t size);
+fx_rhi_result fx_rhi__d3d11_read_later(void *impl, void *native, size_t offset, size_t size, void **out);
+bool fx_rhi__d3d11_take_later(void *impl, void *pending, void *out, size_t size);
+void fx_rhi__d3d11_drop_later(void *impl, void *pending);
 fx_rhi_result fx_rhi__d3d11_create_texture(void *impl, const fx_rhi_texture_desc *desc, void **native);
 void fx_rhi__d3d11_destroy_texture(void *impl, void *native);
 fx_rhi_result fx_rhi__d3d11_write_texture(void *impl, void *native, const fx_rhi_texture_entry *entry, const fx_rhi_texture_region *region,
