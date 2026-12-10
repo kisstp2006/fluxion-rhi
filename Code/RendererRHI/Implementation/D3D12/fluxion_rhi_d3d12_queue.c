@@ -8,16 +8,22 @@ enum { ARENA_MOST = 16 << 20 }; /* larger uploads have a staging buffer of their
 
 /* The root signature on each side a list has, the visible heaps, and the
  * table of null storage textures a binding tier of 2 wants set whether a
- * shader reads it or not. */
+ * shader reads it or not - and below tier 3, which reads no table it is not
+ * told to, the null storage buffers too. */
 void fx_rhi__d3d12_open_list(d3d12_device *d, ID3D12GraphicsCommandList *list, bool graphics) {
     ID3D12DescriptorHeap *heaps[2] = {d->ring_srv_heap, d->ring_sampler_heap};
     ID3D12GraphicsCommandList_SetDescriptorHeaps(list, 2, heaps);
     D3D12_GPU_DESCRIPTOR_HANDLE nulls = d3d12_gpu_at(d->ring_srv_gpu, D3D12_NULL_IMAGES, d->srv_step);
-    bool images = d->tier >= D3D12_RESOURCE_BINDING_TIER_2;
+    D3D12_GPU_DESCRIPTOR_HANDLE no_storage = d3d12_gpu_at(d->ring_srv_gpu, D3D12_NULL_STORAGE, d->srv_step);
+    bool images = d->tier >= D3D12_RESOURCE_BINDING_TIER_2, storage = d->tier < D3D12_RESOURCE_BINDING_TIER_3;
     ID3D12GraphicsCommandList_SetComputeRootSignature(list, d->root);
+    for (UINT i = 0; storage && i < D3D12_STORAGE_BUFFERS; i++)
+        ID3D12GraphicsCommandList_SetComputeRootDescriptorTable(list, D3D12_ROOT_STORAGE + i, no_storage);
     if (images) ID3D12GraphicsCommandList_SetComputeRootDescriptorTable(list, D3D12_ROOT_IMAGES, nulls);
     if (!graphics) return;
     ID3D12GraphicsCommandList_SetGraphicsRootSignature(list, d->root);
+    for (UINT i = 0; storage && i < D3D12_STORAGE_BUFFERS; i++)
+        ID3D12GraphicsCommandList_SetGraphicsRootDescriptorTable(list, D3D12_ROOT_STORAGE + i, no_storage);
     if (images) ID3D12GraphicsCommandList_SetGraphicsRootDescriptorTable(list, D3D12_ROOT_IMAGES, nulls);
 }
 
@@ -93,17 +99,22 @@ void fx_rhi__d3d12_collect(d3d12_device *d) {
             i++;
             continue;
         }
-        IUnknown_Release(d->graves[i].what);
+        if (d->graves[i].what) IUnknown_Release(d->graves[i].what);
+        else fx_rhi__d3d12_give(&d->storage_views, d->graves[i].view);
         d->graves[i] = d->graves[--d->grave_count];
     }
 }
 
 /* Released once both queues are past everything executed so far and the
  * open list, which may use it too; at once where they already are. */
-void fx_rhi__d3d12_bury(d3d12_device *d, void *what) {
-    if (!what) return;
+static void lay_to_rest(d3d12_device *d, IUnknown *what, uint32_t view) {
+    if (what) IUnknown_Release(what);
+    else fx_rhi__d3d12_give(&d->storage_views, view);
+}
+
+static void bury(d3d12_device *d, IUnknown *what, uint32_t view) {
     if (!d->recording && d->completed >= d->fence_value && fx_rhi__d3d12_compute_done(d, d->compute.fence_value)) {
-        IUnknown_Release((IUnknown *)what);
+        lay_to_rest(d, what, view);
         return;
     }
     if (d->grave_count == d->grave_capacity) {
@@ -112,13 +123,20 @@ void fx_rhi__d3d12_bury(d3d12_device *d, void *what) {
         if (!grown) {
             /* No room to wait: wait now instead. */
             fx_rhi__d3d12_wait_idle(d);
-            IUnknown_Release((IUnknown *)what);
+            lay_to_rest(d, what, view);
             return;
         }
         d->graves = grown, d->grave_capacity = capacity;
     }
-    d->graves[d->grave_count++] = (d3d12_grave){{d->recording ? d->fence_value + 1 : d->fence_value, d->compute.fence_value}, what};
+    d->graves[d->grave_count++] = (d3d12_grave){{d->recording ? d->fence_value + 1 : d->fence_value, d->compute.fence_value}, what, view};
 }
+
+void fx_rhi__d3d12_bury(d3d12_device *d, void *what) {
+    if (what) bury(d, what, 0);
+}
+
+/* A storage view is read by the lists that bound it: given back after them. */
+void fx_rhi__d3d12_bury_view(d3d12_device *d, uint32_t view) { bury(d, NULL, view); }
 
 void fx_rhi__d3d12_barrier(d3d12_device *d, ID3D12Resource *resource, UINT subresource, D3D12_RESOURCE_STATES from, D3D12_RESOURCE_STATES to) {
     D3D12_RESOURCE_BARRIER b = {.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION, .Transition = {resource, subresource, from, to}};

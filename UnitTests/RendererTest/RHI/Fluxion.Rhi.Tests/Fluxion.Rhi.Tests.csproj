@@ -6,13 +6,16 @@
     <Nullable>enable</Nullable>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <!-- Fluxion Shader, for the .fxs tests: `zig build test-managed` passes the package it fetched; by hand, a checkout beside this one. -->
+    <FluxionShaderRoot Condition="'$(FluxionShaderRoot)' == ''">$(MSBuildThisFileDirectory)../../../../../fluxion-shader</FluxionShaderRoot>
   </PropertyGroup>
   <ItemGroup>
     <!-- The test shaders, by file name. -->
-    <EmbeddedResource Include="../../../../Data/Base/Shaders/Tests/*.hlsl;../../../../Data/Base/Shaders/Tests/*.spv;../../../../Data/Base/Shaders/Tests/*.dxil"
+    <EmbeddedResource Include="../../../../Data/Base/Shaders/Tests/*.hlsl;../../../../Data/Base/Shaders/Tests/*.spv;../../../../Data/Base/Shaders/Tests/*.dxil;../../../../Data/Base/Shaders/Tests/*.fxs"
                       LogicalName="%(Filename)%(Extension)" />
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="../../../../Code/RendererRHI/Managed/Fluxion.Rhi/Fluxion.Rhi.csproj" />
+    <ProjectReference Include="$(FluxionShaderRoot)/Code/ShaderCompiler/Managed/Fluxion.ShaderCompiler.csproj" />
   </ItemGroup>
 </Project>

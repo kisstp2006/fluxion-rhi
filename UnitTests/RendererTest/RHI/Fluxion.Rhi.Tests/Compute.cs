@@ -594,6 +594,7 @@ static unsafe partial class Program
                 MeshletsDraw(device, list);
                 ATablePicksByIndex(device, list);
                 TheComputeQueueRunsBeside(device, list);
+                FluxionShaderOnThisCard(device, list);
                 ASurfaceChangesColourSpace(device, list);
                 bool caches = Has(device, Features.PipelineCache);
                 device.Dispose();

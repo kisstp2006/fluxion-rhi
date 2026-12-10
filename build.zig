@@ -213,12 +213,22 @@ pub fn build(b: *std.Build) void {
     c3.setCwd(c3_scratch.getDirectory());
     b.step("test-c3", "Run the C3 module's tests").dependOn(&c3.step);
 
-    // zig build test-managed: the C# layer against the shared library.
+    // zig build test-managed: the C# layer against the shared library, with
+    // the tests' .fxs shaders compiled by Fluxion Shader. Only this package's
+    // own build asks for that one, so a program using the library never
+    // fetches it.
     const dotnet = b.option([]const u8, "dotnet", "Path to the .NET SDK's dotnet") orelse "dotnet";
     const managed = b.addSystemCommand(&.{ dotnet, "run", "--project" });
     managed.addFileArg(b.path(test_dir ++ "Fluxion.Rhi.Tests/Fluxion.Rhi.Tests.csproj"));
     managed.addArgs(&.{ "--configuration", "Release" });
     managed.addDirectoryArg2(shared.getEmittedBin().dirname(), .{ .prefix = "--property:FluxionRhiNativeDir=", .make_absolute = true });
+    if (b.isRoot()) if (b.lazyDependency("fluxion_shader", .{ .target = target })) |shader| {
+        managed.addDirectoryArg2(shader.path(""), .{ .prefix = "--property:FluxionShaderRoot=", .make_absolute = true });
+        managed.addDirectoryArg2(nativeOf(shader, "fluxion_shader").getEmittedBin().dirname(), .{ .prefix = "--property:FluxionShaderNativeDir=", .make_absolute = true });
+        // Direct3D 12's DXIL through the DXC it fetches.
+        if (dxcFolder(target)) |folder| if (shader.builder.lazyDependency("dxc", .{})) |dxc|
+            managed.addDirectoryArg2(dxc.path(folder), .{ .prefix = "--property:FluxionDxcDir=", .make_absolute = true });
+    };
     b.step("test-managed", "Run the C# layer's tests (.NET 10)").dependOn(&managed.step);
     for ([_]std.Target.Os.Tag{ .freestanding, .wasi }) |os| {
         const page = b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = os });
@@ -320,4 +330,26 @@ fn coreLibrary(
         lib.installHeader(b.path(core_dir ++ header), header);
     lib.installHeader(b.dependency("fluxion_foundation", .{}).path("Code/Foundation/Basics/fluxion_basics.h"), "fluxion_basics.h");
     return lib;
+}
+
+/// A library a dependency builds for its `native` step.
+fn nativeOf(dep: *std.Build.Dependency, name: []const u8) *std.Build.Step.Compile {
+    const native = dep.builder.top_level_steps.get("native") orelse @panic("no native step");
+    for (native.step.dependencies.items) |step| {
+        const install = step.cast(std.Build.Step.InstallArtifact) orelse continue;
+        if (std.mem.eql(u8, install.artifact.name, name)) return install.artifact;
+    }
+    std.debug.panic("no {s} in the native step", .{name});
+}
+
+/// Where DXC's package keeps `dxcompiler.dll` and `dxil.dll` for `target`;
+/// null off Windows.
+fn dxcFolder(target: std.Build.ResolvedTarget) ?[]const u8 {
+    if (target.result.os.tag != .windows) return null;
+    return switch (target.result.cpu.arch) {
+        .x86_64 => "bin/x64",
+        .aarch64 => "bin/arm64",
+        .x86 => "bin/x86",
+        else => null,
+    };
 }

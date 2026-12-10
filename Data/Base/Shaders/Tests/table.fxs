@@ -1,0 +1,11 @@
+// The table from a compute stage: each of its textures read at a texel, and
+// another sampled through one of its samplers.
+texture2d pictures[];
+sampler samplers[];
+buffer vec4 colours : 0;
+
+compute(4) {
+    uint index = global_id.x;
+    colours[index * 2u] = texel_fetch(pictures[index], ivec2(0, 0), 0);
+    colours[index * 2u + 1u] = sample_level(texture2d(pictures[3u - index], samplers[index % 2u]), vec2(0.5, 0.5), 0.0);
+}

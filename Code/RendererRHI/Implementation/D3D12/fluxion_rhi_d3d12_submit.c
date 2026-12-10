@@ -20,11 +20,6 @@ static void root_uniform(d3d12_device *d, uint32_t side, UINT index, D3D12_GPU_V
     else ID3D12GraphicsCommandList_SetComputeRootConstantBufferView(d->list, index, address);
 }
 
-static void root_storage(d3d12_device *d, uint32_t side, UINT index, D3D12_GPU_VIRTUAL_ADDRESS address) {
-    if (side == D3D12_DRAWING) ID3D12GraphicsCommandList_SetGraphicsRootUnorderedAccessView(d->list, index, address);
-    else ID3D12GraphicsCommandList_SetComputeRootUnorderedAccessView(d->list, index, address);
-}
-
 static void root_table(d3d12_device *d, uint32_t side, UINT index, D3D12_GPU_DESCRIPTOR_HANDLE table) {
     if (side == D3D12_DRAWING) ID3D12GraphicsCommandList_SetGraphicsRootDescriptorTable(d->list, index, table);
     else ID3D12GraphicsCommandList_SetComputeRootDescriptorTable(d->list, index, table);
@@ -88,7 +83,7 @@ static fx_rhi_result restart(d3d12_device *d) {
         for (UINT i = 0; i < D3D12_UNIFORM_SLOTS; i++)
             if (side->uniforms[i]) root_uniform(d, which, i, side->uniforms[i]);
         for (UINT i = 0; i < D3D12_STORAGE_BUFFERS; i++)
-            if (side->storage[i]) root_storage(d, which, D3D12_ROOT_STORAGE + i, side->storage[i]);
+            if (side->storage[i].ptr) root_table(d, which, D3D12_ROOT_STORAGE + i, side->storage[i]);
         if (side->bindless) bindless_tables(d, which, side->bindless);
         side->textures_dirty = side->samplers_dirty = side->images_dirty = true;
     }
@@ -314,17 +309,32 @@ static void set_index_buffer(d3d12_device *d, d3d12_buffer *b, const fx_rhi_comm
     ID3D12GraphicsCommandList_IASetIndexBuffer(d->list, &view);
 }
 
-/* A root CBV or UAV is an address: a part of a buffer is its offset. */
-static fx_rhi_result set_buffer(d3d12_device *d, d3d12_buffer *b, const fx_rhi_command *c, bool storage) {
-    if (c->slot >= (storage ? D3D12_STORAGE_BUFFERS : D3D12_UNIFORM_SLOTS)) return FX_RHI_UNSUPPORTED;
+/* A root CBV is an address: a part of a buffer is its offset. */
+static fx_rhi_result set_uniform_buffer(d3d12_device *d, d3d12_buffer *b, const fx_rhi_command *c) {
+    if (c->slot >= D3D12_UNIFORM_SLOTS) return FX_RHI_UNSUPPORTED;
     fx_rhi__d3d12_use(d, b);
     uint32_t which = side_now(d);
     D3D12_GPU_VIRTUAL_ADDRESS address = b->current.address + c->u.range.offset;
-    D3D12_GPU_VIRTUAL_ADDRESS *said = storage ? &d->sides[which].storage[c->slot] : &d->sides[which].uniforms[c->slot];
+    D3D12_GPU_VIRTUAL_ADDRESS *said = &d->sides[which].uniforms[c->slot];
     if (*said == address) return FX_RHI_OK;
     *said = address;
-    if (storage) root_storage(d, which, D3D12_ROOT_STORAGE + c->slot, address);
-    else root_uniform(d, which, c->slot, address);
+    root_uniform(d, which, c->slot, address);
+    return FX_RHI_OK;
+}
+
+/* A storage buffer is the table of its part's raw view; a function of its
+ * own, out of the way of a draw's. */
+static FX_NOINLINE fx_rhi_result set_storage_buffer(d3d12_device *d, d3d12_buffer *b, const fx_rhi_command *c) {
+    if (c->slot >= D3D12_STORAGE_BUFFERS) return FX_RHI_UNSUPPORTED;
+    fx_rhi__d3d12_use(d, b);
+    uint32_t which = side_now(d);
+    D3D12_GPU_DESCRIPTOR_HANDLE view;
+    fx_rhi_result r = fx_rhi__d3d12_storage_view(d, b, c->u.range.offset, c->u.range.size, &view);
+    if (r) return r;
+    D3D12_GPU_DESCRIPTOR_HANDLE *said = &d->sides[which].storage[c->slot];
+    if (said->ptr == view.ptr) return FX_RHI_OK;
+    *said = view;
+    root_table(d, which, D3D12_ROOT_STORAGE + c->slot, view);
     return FX_RHI_OK;
 }
 
@@ -502,8 +512,8 @@ static fx_rhi_result run(d3d12_device *d, fx_rhi_device *device, const fx_rhi_co
         return FX_RHI_OK;
     }
     case FX_RHI_CMD_SET_INDEX_BUFFER: set_index_buffer(d, buffer_native(device, c->handle), c); return FX_RHI_OK;
-    case FX_RHI_CMD_SET_UNIFORM_BUFFER: return set_buffer(d, buffer_native(device, c->handle), c, false);
-    case FX_RHI_CMD_SET_STORAGE_BUFFER: return set_buffer(d, buffer_native(device, c->handle), c, true);
+    case FX_RHI_CMD_SET_UNIFORM_BUFFER: return set_uniform_buffer(d, buffer_native(device, c->handle), c);
+    case FX_RHI_CMD_SET_STORAGE_BUFFER: return set_storage_buffer(d, buffer_native(device, c->handle), c);
     case FX_RHI_CMD_SET_TEXTURE: set_texture(d, device, c); return FX_RHI_OK;
     case FX_RHI_CMD_SET_STORAGE_TEXTURE: set_storage_texture(d, device, c); return FX_RHI_OK;
     case FX_RHI_CMD_SET_BINDLESS: set_bindless(d, device, c); return FX_RHI_OK;

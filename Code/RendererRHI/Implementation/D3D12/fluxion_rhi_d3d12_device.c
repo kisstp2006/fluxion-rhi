@@ -89,21 +89,24 @@ static D3D12_ROOT_PARAMETER table_of(const D3D12_DESCRIPTOR_RANGE *range) {
     return (D3D12_ROOT_PARAMETER){.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE, .DescriptorTable = {1, range}};
 }
 
-/* A root CBV a uniform slot, a table of textures, one of samplers, a root
- * UAV a storage buffer; with a binding tier of 2, a table of storage
- * textures and the bindless tables, unbounded, in space 1. Every stage sees
- * all of them. */
+/* A root CBV a uniform slot, a table of textures, one of samplers, a table
+ * of one raw view a storage buffer (a root UAV has no size for a shader to
+ * ask); with a binding tier of 2, a table of storage textures and the
+ * bindless tables, unbounded, in space 1. Every stage sees all of them. */
 static bool make_root(d3d12_device *d) {
     D3D12_DESCRIPTOR_RANGE textures = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, D3D12_TEXTURE_SLOTS, 0, 0, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND};
     D3D12_DESCRIPTOR_RANGE samplers = {D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER, D3D12_TEXTURE_SLOTS, 0, 0, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND};
     D3D12_DESCRIPTOR_RANGE images = {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, D3D12_STORAGE_TEXTURES, D3D12_STORAGE_BUFFERS, 0, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND};
     D3D12_DESCRIPTOR_RANGE bindless_textures = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, UINT_MAX, 0, 1, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND};
     D3D12_DESCRIPTOR_RANGE bindless_samplers = {D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER, UINT_MAX, 0, 1, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND};
+    D3D12_DESCRIPTOR_RANGE storage[D3D12_STORAGE_BUFFERS];
     D3D12_ROOT_PARAMETER params[D3D12_ROOT_PARAMETERS];
     for (UINT i = 0; i < D3D12_UNIFORM_SLOTS; i++)
         params[i] = (D3D12_ROOT_PARAMETER){.ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV, .Descriptor = {i, 0}, .ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL};
-    for (UINT i = 0; i < D3D12_STORAGE_BUFFERS; i++)
-        params[D3D12_ROOT_STORAGE + i] = (D3D12_ROOT_PARAMETER){.ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV, .Descriptor = {i, 0}};
+    for (UINT i = 0; i < D3D12_STORAGE_BUFFERS; i++) {
+        storage[i] = (D3D12_DESCRIPTOR_RANGE){D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, i, 0, 0};
+        params[D3D12_ROOT_STORAGE + i] = table_of(&storage[i]);
+    }
     params[D3D12_ROOT_TEXTURES] = table_of(&textures);
     params[D3D12_ROOT_SAMPLERS] = table_of(&samplers);
     params[D3D12_ROOT_IMAGES] = table_of(&images);
@@ -157,6 +160,9 @@ static bool make_heaps(d3d12_device *d) {
     for (uint32_t i = 0; i < D3D12_STORAGE_TEXTURES; i++)
         ID3D12Device_CopyDescriptorsSimple(d->device, 1, d3d12_at(d->ring_srv_cpu, D3D12_NULL_IMAGES + i, d->srv_step), null_uav,
                                            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    /* And an empty storage buffer slot: a raw view of nothing, its length 0. */
+    D3D12_UNORDERED_ACCESS_VIEW_DESC null_storage = {DXGI_FORMAT_R32_TYPELESS, D3D12_UAV_DIMENSION_BUFFER, .Buffer = {.Flags = D3D12_BUFFER_UAV_FLAG_RAW}};
+    ID3D12Device_CreateUnorderedAccessView(d->device, NULL, NULL, &null_storage, d3d12_at(d->ring_srv_cpu, D3D12_NULL_STORAGE, d->srv_step));
     d->bindless_textures.limit = D3D12_BINDLESS_TEXTURES, d->bindless_samplers.limit = D3D12_BINDLESS_SAMPLERS;
     D3D12_SAMPLER_DESC plain = {D3D12_FILTER_MIN_MAG_MIP_LINEAR, D3D12_TEXTURE_ADDRESS_MODE_CLAMP, D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
                                 D3D12_TEXTURE_ADDRESS_MODE_CLAMP, 0, 1, D3D12_COMPARISON_FUNC_NEVER, {0, 0, 0, 0}, 0, 0};
@@ -164,7 +170,8 @@ static bool make_heaps(d3d12_device *d) {
     plain.MaxLOD = FLT_MAX;
     ID3D12Device_CreateSampler(d->device, &plain, d3d12_at(d->sampler_start, D3D12_MIP_SAMPLER, d->sampler_step));
     return make_slots(&d->srv_slots, D3D12_FIRST_SRV, D3D12_SRV_DESCRIPTORS) && make_slots(&d->sampler_slots, D3D12_FIRST_SAMPLER, D3D12_SAMPLER_DESCRIPTORS) &&
-           make_slots(&d->rtv_slots, D3D12_FIRST_RTV, D3D12_RTV_DESCRIPTORS) && make_slots(&d->dsv_slots, D3D12_FIRST_DSV, D3D12_DSV_DESCRIPTORS);
+           make_slots(&d->rtv_slots, D3D12_FIRST_RTV, D3D12_RTV_DESCRIPTORS) && make_slots(&d->dsv_slots, D3D12_FIRST_DSV, D3D12_DSV_DESCRIPTORS) &&
+           make_slots(&d->storage_views, 0, D3D12_STORAGE_VIEWS);
 }
 
 /* Best-effort: a queue that keeps no time is timed by nothing. */
@@ -197,7 +204,8 @@ static void close_device(void *impl) {
     D3D12_RELEASE(c->list);
     D3D12_RELEASE(c->fence);
     D3D12_RELEASE(c->queue);
-    for (uint32_t i = 0; i < d->grave_count; i++) IUnknown_Release(d->graves[i].what);
+    for (uint32_t i = 0; i < d->grave_count; i++)
+        if (d->graves[i].what) IUnknown_Release(d->graves[i].what);
     free(d->graves);
     free(d->used);
     for (uint32_t i = 0; i < D3D12_SLOTS; i++) {
@@ -228,6 +236,7 @@ static void close_device(void *impl) {
     free(d->sampler_slots.free);
     free(d->rtv_slots.free);
     free(d->dsv_slots.free);
+    free(d->storage_views.free);
     fx_rhi_hlsl_close(&d->hlsl);
     fx_d3d_d3d12_unload(&d->lib);
     fx_rhi_dxgi_close(&d->dxgi);

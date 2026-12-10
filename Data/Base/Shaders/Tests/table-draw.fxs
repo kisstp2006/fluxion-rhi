@@ -1,0 +1,28 @@
+// A full-screen triangle whose pixels take their colour from the table,
+// through the material a readonly buffer holds, and count themselves.
+struct Material {
+    uint picture;
+    uint filtering;
+}
+
+uniform Look : 0 {
+    uint material;
+}
+
+readonly buffer Material materials : 0;
+buffer uint counts : 1;
+texture2d pictures[];
+sampler samplers[];
+
+varying vec2 uv;
+
+vertex {
+    vec2 corner = vec2(float((vertex_index << 1) & 2), float(vertex_index & 2));
+    uv = corner;
+    position = vec4(corner * 2.0 - 1.0, 0.0, 1.0);
+}
+
+fragment {
+    atomic_add(counts[0], 1u);
+    target = sample(texture2d(pictures[materials[material].picture], samplers[materials[material].filtering]), uv);
+}

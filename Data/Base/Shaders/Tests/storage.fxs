@@ -1,0 +1,32 @@
+// Fluxion Shader's storage on every backend that dispatches: a readonly
+// buffer and a writable one of structs laid out under std430, counters
+// bumped by atomics, each buffer's length, and an image, at the slots the
+// shader contract names.
+struct Particle {
+    vec3 place;
+    float weight;
+    vec4 colour;
+}
+
+uniform Look : 0 {
+    uint bias;
+}
+
+readonly buffer uint sources : 0;
+buffer Particle particles : 1;
+buffer uint counters : 2;
+image2d rgba8 picture : 0;
+
+compute(64) {
+    uint index = global_id.x;
+    particles[index].place = vec3(float(sources[index] * 3u + bias), 1.0, 2.0);
+    particles[index].weight = float(index);
+    particles[index].colour = vec4(0.0);
+    particles[index].colour.zw = vec2(0.5, 0.25);
+    atomic_add(counters[0], 1u);
+    atomic_max(counters[1], buffer_length(sources));
+    atomic_max(counters[2], buffer_length(particles));
+    if (index < 16u) {
+        picture[ivec2(int(index), 0)] = vec4(1.0, 0.0, 0.0, 1.0);
+    }
+}

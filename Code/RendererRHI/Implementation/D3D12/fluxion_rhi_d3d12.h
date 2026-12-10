@@ -73,7 +73,7 @@ enum {
     D3D12_ATTRIBUTES = 16,
     D3D12_UNIFORM_SLOTS = 12,              /* b0..b11: two words each of the root's 64 */
     D3D12_TEXTURE_SLOTS = FX_RHI_MAX_TEXTURE_SLOTS,
-    D3D12_STORAGE_BUFFERS = FX_RHI_MAX_STORAGE_BUFFERS,   /* u0..u7, root UAVs */
+    D3D12_STORAGE_BUFFERS = FX_RHI_MAX_STORAGE_BUFFERS,   /* u0..u7, a table of one raw view each */
     D3D12_STORAGE_TEXTURES = FX_RHI_MAX_STORAGE_TEXTURES, /* u8..u11, a table */
     /* The root's parameters, those a binding tier of 1 has not got last. */
     D3D12_ROOT_TEXTURES = D3D12_UNIFORM_SLOTS,
@@ -109,7 +109,13 @@ enum {
     D3D12_RING_SRVS = 65536 / D3D12_SLOTS,
     D3D12_RING_SAMPLERS = (2048 - D3D12_BINDLESS_SAMPLERS) / D3D12_SLOTS,
     D3D12_NULL_IMAGES = D3D12_RING_SRVS * D3D12_SLOTS,
-    D3D12_VISIBLE_BINDLESS = D3D12_NULL_IMAGES + D3D12_STORAGE_TEXTURES,
+    D3D12_NULL_STORAGE = D3D12_NULL_IMAGES + D3D12_STORAGE_TEXTURES, /* an empty storage buffer slot */
+    /* The raw views storage buffers are bound through, a buffer's or a
+     * part's each: a root UAV carries no size, and a shader asks a buffer
+     * its length. */
+    D3D12_STORAGE_VIEWS = 16384,
+    D3D12_VISIBLE_STORAGE = D3D12_NULL_STORAGE + 1,
+    D3D12_VISIBLE_BINDLESS = D3D12_VISIBLE_STORAGE + D3D12_STORAGE_VIEWS,
     D3D12_VISIBLE_SRVS = D3D12_VISIBLE_BINDLESS + D3D12_BINDLESS_TEXTURES,
     D3D12_VISIBLE_SAMPLERS = D3D12_RING_SAMPLERS * D3D12_SLOTS + D3D12_BINDLESS_SAMPLERS,
     D3D12_TABLES = 64,                     /* bindless tables alive at once */
@@ -133,6 +139,10 @@ typedef struct d3d12_version {
     uint64_t busy[D3D12_QUEUES];
 } d3d12_version;
 
+/* A storage buffer's part as a shader writes it: a raw view at index of
+ * the visible heap's storage views, made the first time the part is bound. */
+typedef struct d3d12_view { uint32_t offset, size, index; } d3d12_view;
+
 /* The state a list being recorded left a buffer in; another list's is gone. */
 typedef struct d3d12_held { uint64_t list; D3D12_RESOURCE_STATES state; } d3d12_held;
 
@@ -150,6 +160,8 @@ typedef struct d3d12_buffer {
     bool tracked;                /* local and storage or indirect: its states are said, never promoted */
     fx_rhi_access access;
     d3d12_held held[D3D12_QUEUES];
+    d3d12_view *views;           /* a storage buffer's, kept until it goes */
+    uint32_t view_count;
 } d3d12_buffer;
 
 typedef struct d3d12_texture {
@@ -228,7 +240,9 @@ typedef struct d3d12_slot {
     uint64_t arena_size, arena_used;
 } d3d12_slot;
 
-typedef struct d3d12_grave { uint64_t value[D3D12_QUEUES]; IUnknown *what; } d3d12_grave;
+/* What waits for both queues to be past it: an object to release, or (what
+ * NULL) a storage view to give back. */
+typedef struct d3d12_grave { uint64_t value[D3D12_QUEUES]; IUnknown *what; uint32_t view; } d3d12_grave;
 
 /* A free list over one of the fixed heaps. */
 typedef struct d3d12_slots {
@@ -244,7 +258,7 @@ typedef struct d3d12_staging { ID3D12Resource *resource; uint64_t offset; uint8_
 typedef struct d3d12_side {
     d3d12_pipeline *pipeline;
     D3D12_GPU_VIRTUAL_ADDRESS uniforms[D3D12_UNIFORM_SLOTS];
-    D3D12_GPU_VIRTUAL_ADDRESS storage[D3D12_STORAGE_BUFFERS];
+    D3D12_GPU_DESCRIPTOR_HANDLE storage[D3D12_STORAGE_BUFFERS]; /* a raw view's table; 0: the null one */
     D3D12_CPU_DESCRIPTOR_HANDLE textures[D3D12_TEXTURE_SLOTS], samplers[D3D12_TEXTURE_SLOTS];
     d3d12_texture *images[D3D12_STORAGE_TEXTURES]; /* storage textures, a UAV each written at the dispatch or draw */
     uint32_t image_mips[D3D12_STORAGE_TEXTURES];
@@ -300,7 +314,7 @@ typedef struct d3d12_device {
     UINT srv_step, sampler_step, rtv_step, dsv_step;
     D3D12_CPU_DESCRIPTOR_HANDLE srv_start, sampler_start, rtv_start, dsv_start, ring_srv_cpu, ring_sampler_cpu;
     D3D12_GPU_DESCRIPTOR_HANDLE ring_srv_gpu, ring_sampler_gpu;
-    d3d12_slots srv_slots, sampler_slots, rtv_slots, dsv_slots;
+    d3d12_slots srv_slots, sampler_slots, rtv_slots, dsv_slots, storage_views;
     d3d12_spans bindless_textures, bindless_samplers;
     uint32_t ring_srv_used, ring_sampler_used;
 
@@ -374,6 +388,8 @@ fx_rhi_result fx_rhi__d3d12_wait_for(d3d12_device *d, uint64_t value);
 void fx_rhi__d3d12_wait_idle(d3d12_device *d);
 void fx_rhi__d3d12_collect(d3d12_device *d);
 void fx_rhi__d3d12_bury(d3d12_device *d, void *what);
+void fx_rhi__d3d12_bury_view(d3d12_device *d, uint32_t view);
+fx_rhi_result fx_rhi__d3d12_storage_view(d3d12_device *d, d3d12_buffer *b, uint32_t offset, uint32_t size, D3D12_GPU_DESCRIPTOR_HANDLE *out);
 void fx_rhi__d3d12_transition(d3d12_device *d, d3d12_texture *t, D3D12_RESOURCE_STATES to);
 void fx_rhi__d3d12_barrier(d3d12_device *d, ID3D12Resource *resource, UINT subresource, D3D12_RESOURCE_STATES from, D3D12_RESOURCE_STATES to);
 void fx_rhi__d3d12_abandon(d3d12_device *d);

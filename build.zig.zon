@@ -35,6 +35,13 @@
             .url = "git+https://github.com/kisstp2006/fluxion-vulkan#4afa529d6556a05964846e5bc4df019c3dff9a02",
             .hash = "fluxion_vulkan-0.3.0-8VC-cVTyAQDBZnZTLxABQOUon1O7ipySsKze-tO0eIem",
         },
+        // The C# tests' shaders, compiled from Fluxion Shader's language; this
+        // package's own tests alone fetch it.
+        .fluxion_shader = .{
+            .url = "git+https://github.com/kisstp2006/fluxion-shader#ddb19ec40e084675784ef2a0880609392df28983",
+            .hash = "fluxion_shader-0.3.0-FqFMEtFLCwDzanGALRQsSu5n95vsMXllalPcL84OPycr",
+            .lazy = true,
+        },
     },
     .paths = .{
         "build.zig",

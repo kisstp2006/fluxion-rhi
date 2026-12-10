@@ -127,6 +127,8 @@ static fx_rhi_result write_version(d3d12_device *d, d3d12_buffer *b, size_t offs
 }
 
 static void release_buffer(d3d12_device *d, d3d12_buffer *b) {
+    for (uint32_t i = 0; i < b->view_count; i++) fx_rhi__d3d12_bury_view(d, b->views[i].index);
+    free(b->views);
     fx_rhi__d3d12_bury(d, b->current.resource);
     for (uint32_t i = 0; i < b->spare_count; i++) fx_rhi__d3d12_bury(d, b->spare[i].resource);
     free(b->spare);
@@ -173,6 +175,30 @@ fx_rhi_result fx_rhi__d3d12_create_buffer(void *impl, const fx_rhi_buffer_desc *
 }
 
 void fx_rhi__d3d12_destroy_buffer(void *impl, void *native) { release_buffer(impl, native); }
+
+/* The raw view a shader writes a storage buffer's part through - its words
+ * from offset, size bytes (0: to the end) - in the visible heap, where a
+ * table of one finds it and a shader asks it its length; made the first
+ * time the part is bound, kept until the buffer goes. */
+fx_rhi_result fx_rhi__d3d12_storage_view(d3d12_device *d, d3d12_buffer *b, uint32_t offset, uint32_t size, D3D12_GPU_DESCRIPTOR_HANDLE *out) {
+    enum { WORD = 4 };
+    if (!size) size = b->size - offset;
+    uint32_t index = UINT32_MAX;
+    for (uint32_t i = 0; i < b->view_count && index == UINT32_MAX; i++)
+        if (b->views[i].offset == offset && b->views[i].size == size) index = b->views[i].index;
+    if (index == UINT32_MAX) {
+        d3d12_view *grown = realloc(b->views, (b->view_count + 1) * sizeof *grown);
+        if (!grown) return FX_RHI_OUT_OF_MEMORY;
+        b->views = grown;
+        if (!fx_rhi__d3d12_take(&d->storage_views, &index)) return FX_RHI_OUT_OF_MEMORY;
+        D3D12_UNORDERED_ACCESS_VIEW_DESC view = {DXGI_FORMAT_R32_TYPELESS, D3D12_UAV_DIMENSION_BUFFER,
+                                                 .Buffer = {offset / WORD, size / WORD, 0, 0, D3D12_BUFFER_UAV_FLAG_RAW}};
+        ID3D12Device_CreateUnorderedAccessView(d->device, b->local, NULL, &view, d3d12_at(d->ring_srv_cpu, D3D12_VISIBLE_STORAGE + index, d->srv_step));
+        b->views[b->view_count++] = (d3d12_view){offset, size, index};
+    }
+    *out = d3d12_gpu_at(d->ring_srv_gpu, D3D12_VISIBLE_STORAGE + index, d->srv_step);
+    return FX_RHI_OK;
+}
 
 fx_rhi_result fx_rhi__d3d12_update_buffer(void *impl, void *native, size_t offset, const void *bytes, size_t size) {
     d3d12_device *d = impl;

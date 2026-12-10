@@ -1,0 +1,31 @@
+// A column a workgroup, its edges from a readonly buffer; each column's
+// pixels take their colour from the table, by the column's number, and
+// count themselves.
+readonly buffer vec4 spans : 0;
+buffer uint counts : 1;
+texture2d pictures[];
+sampler samplers[];
+
+varying vec2 uv;
+varying int column;
+
+mesh(1) triangles(4, 2) {
+    uint which = group_id.x;
+    set_mesh_outputs(4u, 2u);
+    vec4 span = spans[which];
+    position[0] = vec4(span.x, span.z, 0.0, 1.0);
+    position[1] = vec4(span.y, span.z, 0.0, 1.0);
+    position[2] = vec4(span.x, span.w, 0.0, 1.0);
+    position[3] = vec4(span.y, span.w, 0.0, 1.0);
+    for (uint corner = 0u; corner < 4u; corner += 1u) {
+        uv[corner] = vec2(0.5, 0.5);
+        column[corner] = int(which);
+    }
+    indices[0] = uvec3(0u, 1u, 2u);
+    indices[1] = uvec3(1u, 3u, 2u);
+}
+
+fragment {
+    atomic_add(counts[uint(column)], 1u);
+    target = sample(texture2d(pictures[uint(column)], samplers[0]), uv);
+}

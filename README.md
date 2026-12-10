@@ -150,9 +150,9 @@ from one source. What has to agree between them:
 | Uniform buffer in slot `n` | block named in `uniform_blocks[n]`, `std140` | `register(bn)` | set 0, binding `n` |
 | Texture in slot `n` | sampler named in `textures[n]` | `register(tn)` and `register(sn)` | set 1, binding `n`, combined |
 | Fragment colour | `out vec4` | `SV_TARGET` | `Location 0` |
-| Storage buffer in slot `n` | | `RWByteAddressBuffer`, `register(un)` | set 2, binding `n` |
+| Storage buffer in slot `n`, read-only or not | | `RWByteAddressBuffer`, `register(un)` | set 2, binding `n` |
 | Storage texture in slot `n` | | `RWTexture2D`, `register(u(8 + n))` | set 2, binding `8 + n`, its format named |
-| Bindless table | | `register(t0, space1)` and `register(s0, space1)` | set 3: samplers at binding 0, images at 1 |
+| Bindless table | | an unbounded `Texture2D` array at `register(t0, space1)` and a `SamplerState` array at `register(s0, space1)` | set 3: samplers at binding 0, sampled images at 1, as many as the table holds |
 | Task and mesh stages | | DXIL in `fx_rhi_shader_desc.dxil`, shader model 6.5 | `TaskEXT` and `MeshEXT` |
 
 Sixteen texture slots on every backend, and at least eight uniform buffer
@@ -163,15 +163,30 @@ at most 65536 bytes, from an offset that is a multiple of
 
 Eight storage buffer slots and four storage texture slots where
 `limits.max_storage_buffers` and `max_storage_textures` say so. A storage
-buffer is raw bytes (`ByteAddressBuffer` in HLSL) on every backend; a storage
-texture is one level of a texture made with `FX_RHI_USAGE_STORAGE`, in a
-format whose support has `FX_RHI_FORMAT_STORAGE`, and a SPIR-V one names its
-format (`[[spv::format_rgba8]]` for glslang). HLSL is compiled for shader
+buffer is raw bytes (`ByteAddressBuffer` in HLSL) on every backend, and one a
+shader only reads is a storage buffer too: bound with
+`fx_rhi_cmd_set_storage_buffer` and in `STORAGE` like one it writes, since a
+texture slot holds textures. A shader may ask a buffer its length
+(`GetDimensions`, `OpArrayLength`), which is the part bound's; so Direct3D 12
+binds each through a raw view in a table of one - made the first time that
+part is bound, kept until the buffer goes, 16384 at once - rather than as a
+root UAV, which has no size to ask. A storage texture is one level of a texture made with
+`FX_RHI_USAGE_STORAGE`, in a format whose support has
+`FX_RHI_FORMAT_STORAGE`, and a SPIR-V one names its format
+(`[[spv::format_rgba8]]` for glslang).
+
+A bindless table's textures and samplers are two arrays, and a shader pairs
+any texture with any sampler by index: Direct3D 12's sampler heap holds
+2048, which a sampler for each of thousands of textures would not fit in,
+and a few samplers serve them all. HLSL is compiled for shader
 model 5.0, and on Direct3D 12 for 5.1 where the source names a register space
 or a pixel stage writes storage. Direct3D 12 takes task and mesh stages
 compiled already, as DXIL, since `d3dcompiler_47.dll` does not know them. The
 tests' shaders are in `Data/Base/Shaders/Tests`, their SPIR-V and DXIL built
-by `Tools/Shaders/compile-test-shaders.ps1`.
+by `Tools/Shaders/compile-test-shaders.ps1`; the C# tests compile the `.fxs`
+ones there with Fluxion Shader and run them on each backend that has what
+they use - storage, the bindless table from a dispatch, a draw and meshlets -
+so the two keep to one contract.
 
 Direct3D compiles HLSL at run time with `d3dcompiler_47.dll`, which is slow.
 `fx_rhi_device_desc.shader_cache` keeps each stage's bytecode under a SHA-256
@@ -285,6 +300,12 @@ median of five runs taken in turn:
 The core checks a draw with one mask test against what the pass has bound,
 and each backend looks in line at whether a draw binds anything new, with
 the work for what changed in a function of its own.
+
+Direct3D 12's storage buffers through raw views in place of root UAVs, against
+7a16b41, five runs taken in turn: every case even or faster (state changes
+submitted 0.81 → 0.68 ms, finished 1.27 → 1.09 ms), but 2000 draws submitted,
+43 → 48 µs, where nothing new runs; a build of 7a16b41 with one unused
+function added reads 46.5 µs, so most of that is where the code lands.
 
 ## Layout
 
