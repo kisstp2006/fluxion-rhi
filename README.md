@@ -9,6 +9,10 @@ backend that draws nothing for build servers and tests. A frame is a list of
 commands checked once, by the core, and handed to the backend whole: the same
 answer on every backend, and a list a backend can take for granted.
 
+Beyond drawing, where the card has it: compute and storage, indirect and mesh
+draws, bindless tables, a second queue with fences, pipelines kept between
+runs and HDR surfaces, with the caps saying which device has what.
+
 ## Use
 
 ```c
@@ -94,6 +98,45 @@ display, `ENABLED` waits for its refresh, `ADAPTIVE` waits but shows a late
 frame at once, `MAILBOX` shows the newest frame at each refresh. A mode a
 backend has not is shown as `ENABLED`.
 
+### Beyond drawing
+
+```c
+/* draws: FX_RHI_STORAGE_BUFFER with FX_RHI_BUFFER_INDIRECT, a draw an object */
+fx_rhi_begin(device);
+fx_rhi_cmd_barrier_buffer(device, draws, FX_RHI_ACCESS_STORAGE);
+fx_rhi_cmd_set_pipeline(device, cull);                /* a compute pipeline */
+fx_rhi_cmd_set_storage_buffer(device, 0, draws, 0, 0);
+fx_rhi_cmd_dispatch(device, objects / 64, 1, 1);
+fx_rhi_cmd_barrier_buffer(device, draws, FX_RHI_ACCESS_READ);
+fx_rhi_cmd_begin_pass(device, &pass);
+fx_rhi_cmd_set_pipeline(device, scene);
+fx_rhi_cmd_set_vertex_buffer(device, 0, vertices, 0);
+fx_rhi_cmd_set_index_buffer(device, indices, FX_RHI_INDEX_U32);
+fx_rhi_cmd_draw_indexed_indirect(device, draws, 0, objects, 0, (fx_rhi_buffer){0}, 0);
+fx_rhi_cmd_end_pass(device);
+fx_rhi_submit(device);
+```
+
+Outside a pass a pipeline and its bindings are a dispatch's, inside one a
+draw's. Every buffer and texture shaders write is in one of two accesses,
+`READ` (draws, dispatches, copies and indirect arguments read it) or
+`STORAGE` (bound for shaders to write), and starts in `READ`; a barrier moves
+it from one to the other, or from writing to writing, and the core keeps
+where each one is. So a storage write without its barrier, a dispatch inside
+a pass or an offset off `limits.storage_offset_alignment` is refused like any
+other mistake, on every backend; the backends only record what the core
+hands them. `fx_rhi_read_buffer` gives back what the GPU left in a buffer.
+
+`fx_rhi_submit_to(device, FX_RHI_QUEUE_COMPUTE, wait, &done)` sends a list of
+dispatches to a second queue, which runs beside the one that draws; the fence
+it gives back is what another submit waits for, or what
+`fx_rhi_fence_reached` and `fx_rhi_wait_fence` ask after on the CPU. A
+bindless table (`fx_rhi_create_bindless`) holds textures and samplers a shader
+picks by index. `fx_rhi_cmd_draw_mesh` draws with a task and a mesh stage in
+place of vertices. `fx_rhi_set_color_space` remakes a surface in scRGB or
+HDR10 where `fx_rhi_surface_color_spaces` says the display takes it, and
+`fx_rhi_surface_format` names the format its pipelines draw in.
+
 ## The shader contract
 
 There is no cross-compiler here. A shader is source in each backend's own
@@ -107,6 +150,10 @@ from one source. What has to agree between them:
 | Uniform buffer in slot `n` | block named in `uniform_blocks[n]`, `std140` | `register(bn)` | set 0, binding `n` |
 | Texture in slot `n` | sampler named in `textures[n]` | `register(tn)` and `register(sn)` | set 1, binding `n`, combined |
 | Fragment colour | `out vec4` | `SV_TARGET` | `Location 0` |
+| Storage buffer in slot `n` | | `RWByteAddressBuffer`, `register(un)` | set 2, binding `n` |
+| Storage texture in slot `n` | | `RWTexture2D`, `register(u(8 + n))` | set 2, binding `8 + n`, its format named |
+| Bindless table | | `register(t0, space1)` and `register(s0, space1)` | set 3: samplers at binding 0, images at 1 |
+| Task and mesh stages | | DXIL in `fx_rhi_shader_desc.dxil`, shader model 6.5 | `TaskEXT` and `MeshEXT` |
 
 Sixteen texture slots on every backend, and at least eight uniform buffer
 slots: twelve on Vulkan and Direct3D 12, fourteen on Direct3D 11. A part of a
@@ -114,11 +161,25 @@ uniform buffer (`fx_rhi_cmd_set_uniform_buffer` with an offset and a size) is
 at most 65536 bytes, from an offset that is a multiple of
 `limits.uniform_offset_alignment`.
 
+Eight storage buffer slots and four storage texture slots where
+`limits.max_storage_buffers` and `max_storage_textures` say so. A storage
+buffer is raw bytes (`ByteAddressBuffer` in HLSL) on every backend; a storage
+texture is one level of a texture made with `FX_RHI_USAGE_STORAGE`, in a
+format whose support has `FX_RHI_FORMAT_STORAGE`, and a SPIR-V one names its
+format (`[[spv::format_rgba8]]` for glslang). HLSL is compiled for shader
+model 5.0, and on Direct3D 12 for 5.1 where the source names a register space
+or a pixel stage writes storage. Direct3D 12 takes task and mesh stages
+compiled already, as DXIL, since `d3dcompiler_47.dll` does not know them. The
+tests' shaders are in `Data/Base/Shaders/Tests`, their SPIR-V and DXIL built
+by `Tools/Shaders/compile-test-shaders.ps1`.
+
 Direct3D compiles HLSL at run time with `d3dcompiler_47.dll`, which is slow.
 `fx_rhi_device_desc.shader_cache` keeps each stage's bytecode under a SHA-256
 of its source and target and takes it from there the next time, without
-loading the compiler; Direct3D 11 and 12 read each other's. Vulkan keeps its
-pipeline cache itself.
+loading the compiler; Direct3D 11 and 12 read each other's. Where
+`FX_RHI_FEATURE_PIPELINE_CACHE` says so, Direct3D 12 (a pipeline library) and
+Vulkan (a pipeline cache) keep the driver's compiled pipelines there too,
+under a key of the card and the driver, read at open and written at close.
 
 ## The backends
 
@@ -149,6 +210,23 @@ installed. Its clip space is Direct3D's (a negative viewport height).
 there, and `fx_rhi_device_timings` gives back the newest finished frame's
 marks in nanoseconds, never waiting. Vulkan, Direct3D 11 and 12 and OpenGL
 have it; WebGL does not, and `FX_RHI_FEATURE_TIMESTAMPS` says which.
+
+**Beyond drawing.** What each backend has, where the card and driver have it
+too; OpenGL, OpenGL ES, WebGL and `none` have none of it and refuse it as
+`FX_RHI_UNSUPPORTED`. `fx_rhi_device_desc.adapter` picks the card that uses
+least power where there are two.
+
+| `FX_RHI_FEATURE_` | Direct3D 11 | Direct3D 12 | Vulkan |
+| --- | --- | --- | --- |
+| `COMPUTE`: dispatches, storage, atomics, barriers | Yes; storage textures from feature level 11.1 | Yes; storage textures from resource binding tier 2 | Yes |
+| `GRAPHICS_STORAGE`: storage in vertex and pixel stages | No | Yes | With `vertexPipelineStoresAndAtomics` and `fragmentStoresAndAtomics` |
+| `INDIRECT`: draws and dispatches from a buffer | Yes | Yes | With `multiDrawIndirect` and `drawIndirectFirstInstance` |
+| `INDIRECT_COUNT`: as many draws as a buffer counts | No | Yes | With `drawIndirectCount` |
+| `MESH_SHADERS` | No | With mesh shader tier 1 | With `VK_EXT_mesh_shader` |
+| `BINDLESS` | No | From resource binding tier 2 | With descriptor indexing, updated after bind |
+| `ASYNC_COMPUTE`: a compute queue and fences | No | Yes | A compute family's queue, or a second queue of the graphics family |
+| `PIPELINE_CACHE` | No | A pipeline library | A pipeline cache |
+| `HDR`: scRGB and HDR10 surfaces | Where the display takes them | Where the display takes them | With `VK_EXT_swapchain_colorspace`, where the display takes them |
 
 ## Speed
 
@@ -191,6 +269,23 @@ one; OpenGL pipelines with the same vertex layout share one vertex array. A
 copy into memory the GPU reads, and the driver's own work behind a map, take
 what they take on both.
 
+Compute, storage, indirect and mesh draws, bindless tables and the async
+queue cost these cases nothing. Against ddb27c5, the commit before them, the
+median of five runs taken in turn:
+
+- `none`: 2000 draws submitted in 8.5 µs (was 9.0); with state changes,
+  34.3 µs (was 33.4, within the runs' spread).
+- Direct3D 11: 2000 draws submitted in 25.5 µs (was 30.6).
+- Direct3D 12: 2000 draws finished in 192 µs (was 200); the windowed frame
+  in 218 µs (was 240).
+- Vulkan: 2000 draws with state changes submitted in 2.1 ms (was 3.2).
+- OpenGL and OpenGL ES: even. Their 4 MiB uploads move by up to 15% from run
+  to run on the same code.
+
+The core checks a draw with one mask test against what the pass has bound,
+and each backend looks in line at whether a draw binds anything new, with
+the work for what changed in a function of its own.
+
 ## Layout
 
 | Folder | What is in it |
@@ -199,17 +294,18 @@ what they take on both.
 | `Code/RendererRHI/Implementation/` | The core (the device, handles, recording, validation, readback and timing), the backend that draws nothing (`Null/`), and each API's part: `GLCommon/` (what OpenGL and WebGL share), `GL/`, `WebGL/`, `D3DCommon/` (what Direct3D 11 and 12 share), `D3D11/`, `D3D12/` and `Vulkan/`. |
 | `UnitTests/RendererTest/RHI/` | The C tests (on `none`, against scripted drivers, and on this machine's GPU), the C3 and the C# tests. |
 | `Tools/Bench/`, `Tools/Common/` | The benchmark, and the hidden OpenGL (or ES) window it and the GPU tests draw on. |
-| `Data/Base/Shaders/` | The shaders the code embeds: Direct3D 12's mipmaps and the benchmark's. |
+| `Data/Base/Shaders/` | The shaders the code embeds: Direct3D 12's mipmaps, the benchmark's and the tests'. |
+| `Tools/Shaders/` | `compile-test-shaders.ps1`, which builds the tests' SPIR-V (glslang) and DXIL (the Windows SDK's dxc). |
 
 ## Build
 
 ```bash
 zig build test                    # the C API on none, the GL and WebGL rules, Direct3D on WARP
-zig build test-gpu                # every backend this machine has, on its GPU
+zig build test-gpu                # every backend this machine has, on its GPU, and beyond drawing on each card
 zig build native                  # fluxion_rhi (shared) and fluxion_rhi_static
 zig build native -Dtarget=wasm32-freestanding
-zig build test-c3 -Dc3c=<c3c>     # the C3 module
-zig build test-managed            # the C# layer (.NET 10)
+zig build test-c3 -Dc3c=<c3c>     # the C3 module, on none and on each card
+zig build test-managed            # the C# layer (.NET 10), on none and on each card
 zig build bench [-- --out rhi.json]
 ```
 
