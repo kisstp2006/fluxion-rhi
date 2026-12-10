@@ -1,8 +1,9 @@
 /* SPDX-License-Identifier: BSL-1.0 */
 /* Opening: the loader, an instance with every surface extension the loader
- * has, the device that draws best with dynamic rendering, its one graphics
- * queue, the ring, the one pipeline layout, the pipeline cache and the clock.
- * What the device can do, its timings, closing. */
+ * has (HDR colour spaces too), the device that draws best with dynamic
+ * rendering (or uses least power, where asked), its graphics queue and a
+ * compute queue beside it, the rings, the one pipeline layout, the pipeline
+ * cache and the clock. What the device can do, its timings, closing. */
 #include "fluxion_rhi_vulkan.h"
 
 #include <math.h>
@@ -53,21 +54,71 @@ VkSampleCountFlagBits fx_rhi__vk_samples(uint32_t count) { return count >= 1 && 
 
 /* ---- What it can do ----------------------------------------------------- */
 
-/* Each format as the device says it is sampled, filtered, drawn into and
- * blended; a chain of levels blitted down where it blits both ways,
- * filtered. A compressed format is sampled only, where its family was
- * turned on; depth is drawn into and read where it can be: a shadow map. */
-static void compute_caps(vkr_device *d, const VkPhysicalDeviceFeatures *on) {
+/* What the device was opened with beyond Vulkan 1.0, and what it says of
+ * descriptors that are written after they are bound and of meshlets. */
+typedef struct vkr_enabled {
+    VkPhysicalDeviceFeatures core;
+    VkPhysicalDeviceVulkan12Features v12;
+    VkPhysicalDeviceMeshShaderFeaturesEXT mesh;
+    VkPhysicalDeviceDynamicRenderingFeatures dynamic;
+    VkPhysicalDeviceVulkan12Properties v12_limits;
+    VkPhysicalDeviceMeshShaderPropertiesEXT mesh_limits;
+} vkr_enabled;
+
+static uint32_t least(uint32_t a, uint32_t b) { return a < b ? a : b; }
+
+/* Bindless where a texture and a sampler can be written into a table the
+ * GPU is reading other indices of; as many textures as one set takes, past
+ * the slots' own. */
+static uint32_t bindless_textures(const vkr_enabled *on) {
+    const VkPhysicalDeviceVulkan12Features *f = &on->v12;
+    const VkPhysicalDeviceVulkan12Properties *l = &on->v12_limits;
+    if (!f->runtimeDescriptorArray || !f->descriptorBindingPartiallyBound || !f->descriptorBindingVariableDescriptorCount ||
+        !f->descriptorBindingSampledImageUpdateAfterBind || !f->descriptorBindingUpdateUnusedWhilePending ||
+        least(l->maxPerStageDescriptorUpdateAfterBindSamplers, l->maxDescriptorSetUpdateAfterBindSamplers) < VKR_BINDLESS_SAMPLERS + VKR_TEXTURE_SLOTS)
+        return 0;
+    uint32_t room = least(l->maxPerStageDescriptorUpdateAfterBindSampledImages, l->maxDescriptorSetUpdateAfterBindSampledImages);
+    return room > VKR_TEXTURE_SLOTS ? least(room - VKR_TEXTURE_SLOTS, VKR_BINDLESS_TEXTURES) : 0;
+}
+
+/* Each format as the device says it is sampled, filtered, drawn into,
+ * blended and written by shaders; a chain of levels blitted down where it
+ * blits both ways, filtered. A compressed format is sampled only, where its
+ * family was turned on; depth is drawn into and read where it can be: a
+ * shadow map. Compute always, as the graphics queue's family dispatches. */
+static void compute_caps(vkr_device *d, const vkr_enabled *enabled, uint32_t bindless) {
     const VkPhysicalDeviceLimits *l = &d->properties.limits;
+    const VkPhysicalDeviceFeatures *on = &enabled->core;
     fx_rhi_caps *c = &d->caps;
     uint32_t colors = l->maxColorAttachments < FX_RHI_MAX_COLOR_ATTACHMENTS ? l->maxColorAttachments : FX_RHI_MAX_COLOR_ATTACHMENTS;
+    uint32_t dispatch = least(least(l->maxComputeWorkGroupCount[0], l->maxComputeWorkGroupCount[1]), l->maxComputeWorkGroupCount[2]);
+    bool mesh = d->mesh_stages != 0, indirect = on->multiDrawIndirect && on->drawIndirectFirstInstance;
+    if (mesh) {
+        const VkPhysicalDeviceMeshShaderPropertiesEXT *m = &enabled->mesh_limits;
+        for (uint32_t axis = 0; axis < 3; axis++) dispatch = least(dispatch, least(m->maxTaskWorkGroupCount[axis], m->maxMeshWorkGroupCount[axis]));
+    }
     c->limits = (fx_rhi_limits){
-        l->maxImageDimension2D, l->maxImageDimension3D, l->maxImageDimensionCube, l->maxImageArrayLayers,
-        on->samplerAnisotropy ? (uint32_t)floorf(l->maxSamplerAnisotropy) : 1, colors,
-        l->minUniformBufferOffsetAlignment ? (uint32_t)l->minUniformBufferOffsetAlignment : 1,
+        .max_texture_2d = l->maxImageDimension2D,
+        .max_texture_3d = l->maxImageDimension3D,
+        .max_texture_cube = l->maxImageDimensionCube,
+        .max_texture_layers = l->maxImageArrayLayers,
+        .max_anisotropy = on->samplerAnisotropy ? (uint32_t)floorf(l->maxSamplerAnisotropy) : 1,
+        .max_color_attachments = colors,
+        .uniform_offset_alignment = l->minUniformBufferOffsetAlignment ? (uint32_t)l->minUniformBufferOffsetAlignment : 1,
+        .storage_offset_alignment = l->minStorageBufferOffsetAlignment ? (uint32_t)l->minStorageBufferOffsetAlignment : 1,
+        .max_storage_buffers = VKR_STORAGE_BUFFERS,
+        .max_storage_textures = VKR_STORAGE_TEXTURES,
+        .max_dispatch = dispatch,
+        .max_bindless_textures = bindless,
+        .max_bindless_samplers = bindless ? VKR_BINDLESS_SAMPLERS : 0,
     };
-    c->features = FX_RHI_FEATURE_SAMPLER_BORDER | FX_RHI_FEATURE_SAMPLER_LOD_BIAS | FX_RHI_FEATURE_COMPRESSED_PARTIAL_BLOCKS |
-                  (d->queries ? FX_RHI_FEATURE_TIMESTAMPS : 0);
+    c->features = FX_RHI_FEATURE_SAMPLER_BORDER | FX_RHI_FEATURE_SAMPLER_LOD_BIAS | FX_RHI_FEATURE_COMPRESSED_PARTIAL_BLOCKS | FX_RHI_FEATURE_COMPUTE |
+                  (d->queries ? FX_RHI_FEATURE_TIMESTAMPS : 0) |
+                  (on->fragmentStoresAndAtomics && on->vertexPipelineStoresAndAtomics ? FX_RHI_FEATURE_GRAPHICS_STORAGE : 0) |
+                  (indirect ? FX_RHI_FEATURE_INDIRECT : 0) | (indirect && enabled->v12.drawIndirectCount ? FX_RHI_FEATURE_INDIRECT_COUNT : 0) |
+                  (mesh ? FX_RHI_FEATURE_MESH_SHADERS : 0) | (bindless ? FX_RHI_FEATURE_BINDLESS : 0) |
+                  (d->compute.queue ? FX_RHI_FEATURE_ASYNC_COMPUTE : 0) | (d->pipeline_cache ? FX_RHI_FEATURE_PIPELINE_CACHE : 0) |
+                  (d->hdr ? FX_RHI_FEATURE_HDR : 0);
     uint8_t color_counts = (uint8_t)(l->framebufferColorSampleCounts & 0xF) | 1, depth_counts = (uint8_t)(l->framebufferDepthSampleCounts & 0xF) | 1;
     for (uint32_t f = 1; f < FX_RHI_FORMAT_COUNT; f++) {
         if (!formats[f]) continue;
@@ -96,7 +147,8 @@ static void compute_caps(vkr_device *d, const VkPhysicalDeviceFeatures *on) {
         bool drawn = has & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT;
         bool blits = (has & VK_FORMAT_FEATURE_BLIT_SRC_BIT) && (has & VK_FORMAT_FEATURE_BLIT_DST_BIT) && filtered;
         s->flags = (uint8_t)(FX_RHI_FORMAT_SAMPLED | (filtered ? FX_RHI_FORMAT_FILTERABLE : 0) | (drawn ? FX_RHI_FORMAT_RENDER_TARGET : 0) |
-                             (has & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT ? FX_RHI_FORMAT_BLENDABLE : 0) | (blits ? FX_RHI_FORMAT_GENERATE_MIPS : 0));
+                             (has & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT ? FX_RHI_FORMAT_BLENDABLE : 0) | (blits ? FX_RHI_FORMAT_GENERATE_MIPS : 0) |
+                             (has & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT ? FX_RHI_FORMAT_STORAGE : 0));
         s->sample_counts = drawn ? color_counts : 1;
         s->dimensions = 1 << FX_RHI_D2 | 1 << FX_RHI_D2_ARRAY | 1 << FX_RHI_CUBE | 1 << FX_RHI_D3;
     }
@@ -203,8 +255,8 @@ static void close_device(void *impl) {
         fx_rhi__vk_free_dummies(d);
         fx_rhi__vk_collect(d);
         fx_rhi__vk_free_version(d, &d->landing);
-        for (uint32_t i = 0; i < VKR_SLOTS; i++) {
-            vkr_slot *s = &d->slots[i];
+        for (uint32_t i = 0; i < 2 * VKR_SLOTS; i++) {
+            vkr_slot *s = i < VKR_SLOTS ? &d->slots[i] : &d->compute.slots[i - VKR_SLOTS];
             for (uint32_t p = 0; p < s->pool_count; p++) d->vk.destroyDescriptorPool(d->device, s->pools[p], NULL);
             free(s->pools);
             fx_rhi__vk_free_version(d, &s->arena);
@@ -214,9 +266,12 @@ static void close_device(void *impl) {
         }
         if (d->queries) d->vk.destroyQueryPool(d->device, d->queries, NULL);
         if (d->layout) d->vk.destroyPipelineLayout(d->device, d->layout, NULL);
-        if (d->uniform_layout) d->vk.destroyDescriptorSetLayout(d->device, d->uniform_layout, NULL);
-        if (d->texture_layout) d->vk.destroyDescriptorSetLayout(d->device, d->texture_layout, NULL);
+        for (uint32_t i = 0; i < VKR_SETS; i++)
+            if (d->layouts[i]) d->vk.destroyDescriptorSetLayout(d->device, d->layouts[i], NULL);
         if (d->command_pool) d->vk.destroyCommandPool(d->device, d->command_pool, NULL);
+        if (d->compute.pool) d->vk.destroyCommandPool(d->device, d->compute.pool, NULL);
+        if (d->timeline) d->vk.destroySemaphore(d->device, d->timeline, NULL);
+        if (d->compute.timeline) d->vk.destroySemaphore(d->device, d->compute.timeline, NULL);
         if (d->pipeline_cache) d->vk.destroyPipelineCache(d->device, d->pipeline_cache, NULL);
         d->vk.destroyDevice(d->device, NULL);
     }
@@ -233,6 +288,7 @@ static const fx_rhi_backend_vtable vtable = {
     .create_buffer = fx_rhi__vk_create_buffer,
     .destroy_buffer = fx_rhi__vk_destroy_buffer,
     .update_buffer = fx_rhi__vk_update_buffer,
+    .read_buffer = fx_rhi__vk_read_buffer,
     .create_texture = fx_rhi__vk_create_texture,
     .destroy_texture = fx_rhi__vk_destroy_texture,
     .write_texture = fx_rhi__vk_write_texture,
@@ -242,13 +298,24 @@ static const fx_rhi_backend_vtable vtable = {
     .create_shader = fx_rhi__vk_create_shader,
     .destroy_shader = fx_rhi__vk_destroy_shader,
     .create_pipeline = fx_rhi__vk_create_pipeline,
+    .create_compute_pipeline = fx_rhi__vk_create_compute_pipeline,
     .destroy_pipeline = fx_rhi__vk_destroy_pipeline,
+    .create_bindless = fx_rhi__vk_create_bindless,
+    .destroy_bindless = fx_rhi__vk_destroy_bindless,
+    .bindless_texture = fx_rhi__vk_bindless_texture,
+    .bindless_sampler = fx_rhi__vk_bindless_sampler,
     .create_surface = fx_rhi__vk_create_surface,
     .destroy_surface = fx_rhi__vk_destroy_surface,
     .resize_surface = fx_rhi__vk_resize_surface,
     .surface_size = fx_rhi__vk_surface_size,
     .present = fx_rhi__vk_present,
+    .color_spaces = fx_rhi__vk_color_spaces,
+    .set_color_space = fx_rhi__vk_set_color_space,
+    .surface_format = fx_rhi__vk_surface_format,
     .submit = fx_rhi__vk_submit,
+    .submit_to = fx_rhi__vk_submit_to,
+    .fence_reached = fx_rhi__vk_fence_reached,
+    .wait_fence = fx_rhi__vk_wait_fence,
     .timings = timings,
     .vulkan_instance = vulkan_instance,
 };
@@ -258,8 +325,9 @@ static const fx_rhi_backend_vtable vtable = {
 enum { MOST_EXTENSIONS = 512, MOST_DEVICES = 16 };
 
 /* VK_KHR_surface and every VK_KHR_*_surface the loader has (so no platform
- * of its own here), portability enumeration where there is one (MoltenVK),
- * and the validation layer when asked for and installed. */
+ * of its own here), the colour spaces past sRGB, portability enumeration
+ * where there is one (MoltenVK), and the validation layer when asked for
+ * and installed. */
 static fx_rhi_result make_instance(vkr_device *d, bool debug) {
     uint32_t version = VK_API_VERSION_1_0;
     if (d->g.enumerateInstanceVersion) d->g.enumerateInstanceVersion(&version);
@@ -278,6 +346,7 @@ static fx_rhi_result make_instance(vkr_device *d, bool debug) {
         if (!strcmp(e, "VK_KHR_surface") || (!strncmp(e, "VK_KHR_", 7) && len > 8 && !strcmp(e + len - 8, "_surface")) || !strcmp(e, "VK_EXT_metal_surface"))
             names[n++] = e;
         else if (!strcmp(e, "VK_KHR_portability_enumeration")) names[n++] = e, flags |= VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR;
+        else if (!strcmp(e, VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME)) names[n++] = e, d->hdr = true;
     }
     const char *layer = "VK_LAYER_KHRONOS_validation";
     bool validate = false;
@@ -297,14 +366,18 @@ static fx_rhi_result make_instance(vkr_device *d, bool debug) {
     return fx_vk_load_instance(&d->in, d->loader.get_instance_proc_addr, d->instance, NULL) ? FX_RHI_NO_DEVICE : FX_RHI_OK;
 }
 
+/* compute_family: UINT32_MAX where there is no queue beside the graphics
+ * one; the graphics family's second queue where compute_index is 1. */
 typedef struct vkr_candidate {
     VkPhysicalDevice physical;
     VkPhysicalDeviceProperties properties;
-    uint32_t family;
-    bool needs_extension, swapchain, portability;
+    uint32_t family, compute_family, compute_index;
+    bool needs_extension, swapchain, portability, mesh;
 } vkr_candidate;
 
-/* Dynamic rendering, a graphics queue: Vulkan 1.3, or 1.2 with the extension. */
+/* Dynamic rendering, a queue that draws and dispatches: Vulkan 1.3, or 1.2
+ * with the extension. A family that only dispatches is the compute queue's,
+ * or else the graphics family's second queue. */
 static bool usable(vkr_device *d, VkPhysicalDevice pd, vkr_candidate *out) {
     *out = (vkr_candidate){.physical = pd};
     d->in.getPhysicalDeviceProperties(pd, &out->properties);
@@ -318,6 +391,7 @@ static bool usable(vkr_device *d, VkPhysicalDevice pd, vkr_candidate *out) {
     bool dynamic = !out->needs_extension || fx_vk_has_extension(have, count, VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME);
     out->swapchain = fx_vk_has_extension(have, count, VK_KHR_SWAPCHAIN_EXTENSION_NAME);
     out->portability = fx_vk_has_extension(have, count, "VK_KHR_portability_subset");
+    out->mesh = fx_vk_has_extension(have, count, VK_EXT_MESH_SHADER_EXTENSION_NAME);
     free(have);
     VkPhysicalDeviceDynamicRenderingFeatures dr = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES};
     VkPhysicalDeviceFeatures2 f2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &dr};
@@ -326,53 +400,134 @@ static bool usable(vkr_device *d, VkPhysicalDevice pd, vkr_candidate *out) {
     VkQueueFamilyProperties families[32];
     uint32_t fc = 32;
     d->in.getPhysicalDeviceQueueFamilyProperties(pd, &fc, families);
-    out->family = fx_vk_queue_family(families, fc, VK_QUEUE_GRAPHICS_BIT);
-    return out->family != UINT32_MAX;
+    out->family = fx_vk_queue_family(families, fc, VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT);
+    if (out->family == UINT32_MAX) return false;
+    uint32_t compute = fx_vk_queue_family(families, fc, VK_QUEUE_COMPUTE_BIT);
+    out->compute_family = UINT32_MAX;
+    if (compute != out->family) out->compute_family = compute;
+    else if (families[out->family].queueCount > 1) out->compute_family = out->family, out->compute_index = 1;
+    return true;
 }
 
-/* A discrete card first, then integrated, virtual, anything; software asks
- * for a CPU one alone. */
-static fx_rhi_result pick_device(vkr_device *d, bool software, vkr_candidate *chosen) {
+/* A discrete card first, then integrated, virtual, anything (integrated
+ * first where the least power is asked for); software asks for a CPU one
+ * alone. */
+static fx_rhi_result pick_device(vkr_device *d, const fx_rhi_device_desc *desc, vkr_candidate *chosen) {
     VkPhysicalDevice all[MOST_DEVICES];
     uint32_t count = MOST_DEVICES;
     VkResult r = d->in.enumeratePhysicalDevices(d->instance, &count, all);
     if (r && r != VK_INCOMPLETE) return fx_rhi__vk_result(r);
     static const int rank[] = {[VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU] = 4, [VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU] = 3,
                                [VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU] = 2, [VK_PHYSICAL_DEVICE_TYPE_CPU] = 1, [VK_PHYSICAL_DEVICE_TYPE_OTHER] = 1};
+    static const int low_power_rank[] = {[VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU] = 3, [VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU] = 4,
+                                         [VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU] = 2, [VK_PHYSICAL_DEVICE_TYPE_CPU] = 1, [VK_PHYSICAL_DEVICE_TYPE_OTHER] = 1};
+    const int *ranks = desc->adapter == FX_RHI_ADAPTER_LOW_POWER ? low_power_rank : rank;
     int best = 0;
     for (uint32_t i = 0; i < count; i++) {
         vkr_candidate c;
         if (!usable(d, all[i], &c)) continue;
-        bool cpu = c.properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU;
-        if (software != cpu) continue;
-        int score = c.properties.deviceType <= VK_PHYSICAL_DEVICE_TYPE_CPU ? rank[c.properties.deviceType] : 1;
+        VkPhysicalDeviceType type = c.properties.deviceType;
+        if (desc->software != (type == VK_PHYSICAL_DEVICE_TYPE_CPU)) continue;
+        int score = type <= VK_PHYSICAL_DEVICE_TYPE_CPU ? ranks[type] : 1;
         if (score > best) best = score, *chosen = c;
     }
     return best ? FX_RHI_OK : FX_RHI_NO_DEVICE;
 }
 
-static fx_rhi_result make_device(vkr_device *d, const vkr_candidate *c, VkPhysicalDeviceFeatures *on) {
+/* What the device offers of what fluxion-rhi uses, turned on: storage in
+ * every stage, indirect draws (counted too), meshlets, bindless tables,
+ * timeline semaphores for the compute queue, dynamic rendering. */
+static void choose_features(vkr_device *d, const vkr_candidate *c, vkr_enabled *on) {
+    vkr_enabled offered = {
+        .v12 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES},
+        .mesh = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT},
+    };
+    offered.v12.pNext = c->mesh ? &offered.mesh : NULL;
+    VkPhysicalDeviceFeatures2 f2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &offered.v12};
+    d->in.getPhysicalDeviceFeatures2(d->physical, &f2);
+    const VkPhysicalDeviceFeatures *has = &f2.features;
+    const VkPhysicalDeviceVulkan12Features *v12 = &offered.v12;
+    bool meshlets = offered.mesh.taskShader && offered.mesh.meshShader;
+    *on = (vkr_enabled){
+        .core = {
+            .samplerAnisotropy = has->samplerAnisotropy,
+            .textureCompressionBC = has->textureCompressionBC,
+            .textureCompressionETC2 = has->textureCompressionETC2,
+            .textureCompressionASTC_LDR = has->textureCompressionASTC_LDR,
+            .fragmentStoresAndAtomics = has->fragmentStoresAndAtomics,
+            .vertexPipelineStoresAndAtomics = has->vertexPipelineStoresAndAtomics,
+            .shaderStorageImageReadWithoutFormat = has->shaderStorageImageReadWithoutFormat,
+            .shaderStorageImageWriteWithoutFormat = has->shaderStorageImageWriteWithoutFormat,
+            .multiDrawIndirect = has->multiDrawIndirect,
+            .drawIndirectFirstInstance = has->drawIndirectFirstInstance,
+        },
+        .v12 = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
+            .drawIndirectCount = v12->drawIndirectCount,
+            .timelineSemaphore = v12->timelineSemaphore,
+            .runtimeDescriptorArray = v12->runtimeDescriptorArray,
+            .shaderSampledImageArrayNonUniformIndexing = v12->shaderSampledImageArrayNonUniformIndexing,
+            .descriptorBindingPartiallyBound = v12->descriptorBindingPartiallyBound,
+            .descriptorBindingVariableDescriptorCount = v12->descriptorBindingVariableDescriptorCount,
+            .descriptorBindingSampledImageUpdateAfterBind = v12->descriptorBindingSampledImageUpdateAfterBind,
+            .descriptorBindingUpdateUnusedWhilePending = v12->descriptorBindingUpdateUnusedWhilePending,
+        },
+        .mesh = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT, .taskShader = meshlets, .meshShader = meshlets},
+        .dynamic = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES, NULL, VK_TRUE},
+        .v12_limits = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES},
+        .mesh_limits = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_PROPERTIES_EXT},
+    };
+    on->v12.pNext = meshlets ? (void *)&on->mesh : (void *)&on->dynamic;
+    on->mesh.pNext = &on->dynamic;
+    if (d->in.getPhysicalDeviceProperties2) {
+        on->v12_limits.pNext = meshlets ? &on->mesh_limits : NULL;
+        VkPhysicalDeviceProperties2 p2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &on->v12_limits};
+        d->in.getPhysicalDeviceProperties2(d->physical, &p2);
+    }
+}
+
+/* A command of Vulkan 1.2's or VK_EXT_mesh_shader's, NULL where the device has not got it. */
+#define VKR_COMMAND(name) ((PFN_##name)d->in.getDeviceProcAddr(d->device, #name))
+
+static fx_rhi_result make_device(vkr_device *d, const vkr_candidate *c, vkr_enabled *on) {
     d->physical = c->physical, d->properties = c->properties, d->family = c->family;
-    VkPhysicalDeviceFeatures offered;
-    d->in.getPhysicalDeviceFeatures(d->physical, &offered);
-    *on = (VkPhysicalDeviceFeatures){0};
-    on->samplerAnisotropy = offered.samplerAnisotropy;
-    on->textureCompressionBC = offered.textureCompressionBC;
-    on->textureCompressionETC2 = offered.textureCompressionETC2;
-    on->textureCompressionASTC_LDR = offered.textureCompressionASTC_LDR;
-    const char *extensions[3];
+    choose_features(d, c, on);
+    const char *extensions[4];
     uint32_t n = 0;
     if (c->swapchain) extensions[n++] = VK_KHR_SWAPCHAIN_EXTENSION_NAME;
     if (c->needs_extension) extensions[n++] = VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME;
     if (c->portability) extensions[n++] = "VK_KHR_portability_subset";
-    float priority = 1;
-    VkDeviceQueueCreateInfo queue = {VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, NULL, 0, d->family, 1, &priority};
-    VkPhysicalDeviceDynamicRenderingFeatures dr = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES, NULL, VK_TRUE};
-    VkDeviceCreateInfo ci = {VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &dr, 0, 1, &queue, 0, NULL, n, extensions, on};
+    if (on->mesh.meshShader) extensions[n++] = VK_EXT_MESH_SHADER_EXTENSION_NAME;
+    /* The compute queue is waited on through timelines: none without them. */
+    bool beside = c->compute_family != UINT32_MAX && on->v12.timelineSemaphore, shares = beside && c->compute_family == c->family;
+    static const float priorities[2] = {1, 1};
+    VkDeviceQueueCreateInfo queues[2] = {{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, NULL, 0, d->family, shares ? 2 : 1, priorities},
+                                         {VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, NULL, 0, c->compute_family, 1, priorities}};
+    VkDeviceCreateInfo ci = {VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &on->v12, 0, beside && !shares ? 2 : 1, queues, 0, NULL, n, extensions, &on->core};
     VkResult r = d->in.createDevice(d->physical, &ci, NULL, &d->device);
     if (r) return fx_rhi__vk_result(r);
     if (fx_vk_load_device(&d->vk, d->in.getDeviceProcAddr, d->device, NULL) || !d->vk.cmdBeginRendering || !d->vk.cmdEndRendering) return FX_RHI_NO_DEVICE;
     d->vk.getDeviceQueue(d->device, d->family, 0, &d->queue);
+    d->families[0] = d->family, d->family_count = 1;
+    d->more = (vkr_commands){
+        .drawIndirectCount = VKR_COMMAND(vkCmdDrawIndirectCount),
+        .drawIndexedIndirectCount = VKR_COMMAND(vkCmdDrawIndexedIndirectCount),
+        .waitSemaphores = VKR_COMMAND(vkWaitSemaphores),
+        .getSemaphoreCounterValue = VKR_COMMAND(vkGetSemaphoreCounterValue),
+    };
+    if (!d->more.drawIndirectCount || !d->more.drawIndexedIndirectCount) on->v12.drawIndirectCount = VK_FALSE;
+    if (beside && d->more.waitSemaphores && d->more.getSemaphoreCounterValue) {
+        d->compute.family = c->compute_family;
+        d->vk.getDeviceQueue(d->device, c->compute_family, c->compute_index, &d->compute.queue);
+        if (!shares) d->families[d->family_count++] = c->compute_family;
+    }
+    if (on->mesh.meshShader) {
+        d->more.drawMeshTasks = VKR_COMMAND(vkCmdDrawMeshTasksEXT);
+        d->more.drawMeshTasksIndirect = VKR_COMMAND(vkCmdDrawMeshTasksIndirectEXT);
+        d->more.drawMeshTasksIndirectCount = VKR_COMMAND(vkCmdDrawMeshTasksIndirectCountEXT);
+        if (d->more.drawMeshTasks && d->more.drawMeshTasksIndirect && (d->more.drawMeshTasksIndirectCount || !on->v12.drawIndirectCount))
+            d->mesh_stages = VK_PIPELINE_STAGE_TASK_SHADER_BIT_EXT | VK_PIPELINE_STAGE_MESH_SHADER_BIT_EXT;
+    }
     d->in.getPhysicalDeviceMemoryProperties(d->physical, &d->memory);
     d->unified = d->properties.deviceType != VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
     d->uniform_range = d->properties.limits.maxUniformBufferRange;
@@ -380,33 +535,77 @@ static fx_rhi_result make_device(vkr_device *d, const vkr_candidate *c, VkPhysic
     return FX_RHI_OK;
 }
 
-/* The ring's command buffers, fences and semaphores; set 0 a uniform buffer
- * a slot, set 1 a combined image sampler a slot, every stage seeing each. */
-static fx_rhi_result make_ring(vkr_device *d) {
-    VkCommandPoolCreateInfo pi = {VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, NULL, VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, d->family};
-    VkResult r = d->vk.createCommandPool(d->device, &pi, NULL, &d->command_pool);
+/* The stages and accesses that read what a queue reads, and the shaders
+ * that write: the compute queue's are compute and indirect arguments alone. */
+static void make_masks(vkr_device *d) {
+    VkPipelineStageFlags shaders = VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | d->mesh_stages;
+    VkAccessFlags reads = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_UNIFORM_READ_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT;
+    d->masks[VKR_GRAPHICS] = (vkr_masks){shaders | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_VERTEX_INPUT_BIT, shaders,
+                                         reads | VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_INDEX_READ_BIT};
+    d->masks[VKR_COMPUTE] = (vkr_masks){VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, reads};
+}
+
+/* A ring's command buffers, and fences and acquire semaphores where it is
+ * the graphics queue's. */
+static VkResult make_slots(vkr_device *d, uint32_t family, VkCommandPool *pool, vkr_slot *slots, bool graphics) {
+    VkCommandPoolCreateInfo pi = {VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, NULL, VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, family};
+    VkResult r = d->vk.createCommandPool(d->device, &pi, NULL, pool);
     VkCommandBuffer cmds[VKR_SLOTS];
-    VkCommandBufferAllocateInfo ai = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, NULL, d->command_pool, VK_COMMAND_BUFFER_LEVEL_PRIMARY, VKR_SLOTS};
+    VkCommandBufferAllocateInfo ai = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, NULL, *pool, VK_COMMAND_BUFFER_LEVEL_PRIMARY, VKR_SLOTS};
     if (!r) r = d->vk.allocateCommandBuffers(d->device, &ai, cmds);
     VkFenceCreateInfo fi = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
     VkSemaphoreCreateInfo si = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
     for (uint32_t i = 0; i < VKR_SLOTS && !r; i++) {
-        d->slots[i].cmd = cmds[i];
-        r = d->vk.createFence(d->device, &fi, NULL, &d->slots[i].fence);
-        for (uint32_t a = 0; a < VKR_SURFACES && !r; a++) r = d->vk.createSemaphore(d->device, &si, NULL, &d->slots[i].acquires[a]);
+        slots[i].cmd = cmds[i];
+        if (!graphics) continue;
+        r = d->vk.createFence(d->device, &fi, NULL, &slots[i].fence);
+        for (uint32_t a = 0; a < VKR_SURFACES && !r; a++) r = d->vk.createSemaphore(d->device, &si, NULL, &slots[i].acquires[a]);
     }
-    VkDescriptorSetLayoutBinding bindings[VKR_TEXTURE_SLOTS];
-    for (uint32_t kind = 0; kind < 2 && !r; kind++) {
-        uint32_t count = kind ? VKR_TEXTURE_SLOTS : VKR_UNIFORM_SLOTS;
-        for (uint32_t i = 0; i < count; i++)
-            bindings[i] = (VkDescriptorSetLayoutBinding){
-                i, kind ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER : VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
-                NULL};
-        VkDescriptorSetLayoutCreateInfo li = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, NULL, 0, count, bindings};
-        r = d->vk.createDescriptorSetLayout(d->device, &li, NULL, kind ? &d->texture_layout : &d->uniform_layout);
+    return r;
+}
+
+/* The rings; where there is a compute queue, its ring and both queues'
+ * timelines. One pipeline layout, every stage seeing every set: 0 a uniform
+ * buffer a slot, 1 a combined image sampler a slot, 2 the storage buffers
+ * and after them the storage textures, 3 a bindless table (samplers, then as
+ * many textures as a table has), written after it is bound and while the GPU
+ * reads other indices of it; empty where there is no bindless. */
+static fx_rhi_result make_ring(vkr_device *d, uint32_t bindless) {
+    VkResult r = make_slots(d, d->family, &d->command_pool, d->slots, true);
+    if (!r && d->compute.queue) {
+        VkSemaphoreTypeCreateInfo type = {VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO, NULL, VK_SEMAPHORE_TYPE_TIMELINE, 0};
+        VkSemaphoreCreateInfo si = {VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, &type, 0};
+        r = make_slots(d, d->compute.family, &d->compute.pool, d->compute.slots, false);
+        if (!r) r = d->vk.createSemaphore(d->device, &si, NULL, &d->timeline);
+        if (!r) r = d->vk.createSemaphore(d->device, &si, NULL, &d->compute.timeline);
     }
-    VkDescriptorSetLayout sets[2] = {d->uniform_layout, d->texture_layout};
-    VkPipelineLayoutCreateInfo li = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, NULL, 0, 2, sets, 0, NULL};
+    enum { MOST_BINDINGS = VKR_STORAGE_BUFFERS + VKR_STORAGE_TEXTURES > VKR_TEXTURE_SLOTS ? VKR_STORAGE_BUFFERS + VKR_STORAGE_TEXTURES : VKR_TEXTURE_SLOTS };
+    VkDescriptorSetLayoutBinding bindings[MOST_BINDINGS];
+    for (uint32_t set = 0; set < VKR_SETS && !r; set++) {
+        uint32_t count = 0;
+        VkDescriptorSetLayoutCreateFlags flags = 0;
+        VkDescriptorBindingFlags binding_flags[2] = {0};
+        VkDescriptorSetLayoutBindingFlagsCreateInfo flagged = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO, NULL, 0, binding_flags};
+        if (set == VKR_SET_UNIFORMS || set == VKR_SET_TEXTURES) {
+            VkDescriptorType type = set == VKR_SET_UNIFORMS ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER : VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+            count = set == VKR_SET_UNIFORMS ? VKR_UNIFORM_SLOTS : VKR_TEXTURE_SLOTS;
+            for (uint32_t i = 0; i < count; i++) bindings[i] = (VkDescriptorSetLayoutBinding){i, type, 1, VK_SHADER_STAGE_ALL, NULL};
+        } else if (set == VKR_SET_STORAGE) {
+            for (; count < VKR_STORAGE_BUFFERS + VKR_STORAGE_TEXTURES; count++)
+                bindings[count] = (VkDescriptorSetLayoutBinding){
+                    count, count < VKR_STORAGE_BUFFERS ? VK_DESCRIPTOR_TYPE_STORAGE_BUFFER : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_ALL, NULL};
+        } else if (bindless) {
+            VkDescriptorBindingFlags written = VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT | VK_DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING_BIT |
+                                               VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT;
+            bindings[0] = (VkDescriptorSetLayoutBinding){0, VK_DESCRIPTOR_TYPE_SAMPLER, VKR_BINDLESS_SAMPLERS, VK_SHADER_STAGE_ALL, NULL};
+            bindings[1] = (VkDescriptorSetLayoutBinding){1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, bindless, VK_SHADER_STAGE_ALL, NULL};
+            binding_flags[0] = written, binding_flags[1] = written | VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT;
+            flagged.bindingCount = count = 2, flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT;
+        }
+        VkDescriptorSetLayoutCreateInfo li = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, flagged.bindingCount ? &flagged : NULL, flags, count, bindings};
+        r = d->vk.createDescriptorSetLayout(d->device, &li, NULL, &d->layouts[set]);
+    }
+    VkPipelineLayoutCreateInfo li = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, NULL, 0, VKR_SETS, d->layouts, 0, NULL};
     if (!r) r = d->vk.createPipelineLayout(d->device, &li, NULL, &d->layout);
     return fx_rhi__vk_result(r);
 }
@@ -435,12 +634,15 @@ fx_rhi_result fx_rhi__vulkan_open(const fx_rhi_device_desc *desc, void **impl, c
     if (!d) return FX_RHI_OUT_OF_MEMORY;
     fx_rhi_result r = FX_RHI_NO_DEVICE;
     vkr_candidate chosen;
-    VkPhysicalDeviceFeatures on;
+    vkr_enabled on;
+    uint32_t bindless = 0;
     if (fx_vk_open(&d->loader) == VK_SUCCESS && !fx_vk_load_global(&d->g, d->loader.get_instance_proc_addr, NULL) && !(r = make_instance(d, desc->debug)) &&
-        !(r = pick_device(d, desc->software, &chosen)) && !(r = make_device(d, &chosen, &on)) && !(r = make_ring(d))) {
+        !(r = pick_device(d, desc, &chosen)) && !(r = make_device(d, &chosen, &on)) && !(r = make_ring(d, bindless = bindless_textures(&on)))) {
+        d->storage_range = d->properties.limits.maxStorageBufferRange;
+        make_masks(d);
         open_pipeline_cache(d, desc->shader_cache);
         make_clock(d);
-        compute_caps(d, &on);
+        compute_caps(d, &on, bindless);
         r = fx_rhi__vk_make_dummies(d);
     }
     if (r) {

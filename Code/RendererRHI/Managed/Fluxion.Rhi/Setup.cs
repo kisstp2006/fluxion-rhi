@@ -12,8 +12,18 @@ public sealed class ShaderSources
     public string? GlslEsFragment { get; init; }
     public string? HlslVertex { get; init; }
     public string? HlslFragment { get; init; }
+    public string? HlslCompute { get; init; }
     public uint[]? SpirvVertex { get; init; }
     public uint[]? SpirvFragment { get; init; }
+    public uint[]? SpirvCompute { get; init; }
+    public uint[]? SpirvTask { get; init; }
+    public uint[]? SpirvMesh { get; init; }
+    /// <summary>Compiled already, for Direct3D 12: task and mesh stages need it.</summary>
+    public byte[]? DxilVertex { get; init; }
+    public byte[]? DxilFragment { get; init; }
+    public byte[]? DxilCompute { get; init; }
+    public byte[]? DxilTask { get; init; }
+    public byte[]? DxilMesh { get; init; }
     public string? Label { get; init; }
 }
 

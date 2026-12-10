@@ -66,3 +66,22 @@ fx_rhi_result fx_rhi__d3d11_present(void *impl, void *native, fx_rhi_present_mod
     const d3d11_surface *s = native;
     return fx_rhi_dxgi_present(s->chain, s->flags, mode);
 }
+
+uint32_t fx_rhi__d3d11_color_spaces(void *impl, void *native) {
+    (void)impl;
+    return fx_rhi_dxgi_color_spaces(((d3d11_surface *)native)->chain);
+}
+
+fx_rhi_result fx_rhi__d3d11_set_color_space(void *impl, void *native, fx_rhi_color_space space) {
+    d3d11_surface *s = native;
+    let_go(impl, s);
+    fx_rhi_result r = fx_rhi_dxgi_set_color_space(s->chain, s->flags, space);
+    if (r != FX_RHI_FAILED) s->space = r ? FX_RHI_COLOR_SPACE_SRGB : space;
+    fx_rhi_result attached = attach_back_buffer(impl, s);
+    return r ? r : attached;
+}
+
+fx_rhi_format fx_rhi__d3d11_surface_format(void *impl, void *native) {
+    (void)impl;
+    return fx_rhi_dxgi_surface_format(((d3d11_surface *)native)->space);
+}

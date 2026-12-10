@@ -110,10 +110,12 @@ static void caps_are_only_what_the_runtime_said(void) {
     d3d11_probe unresolved = {ALL, ALL & ~(UINT)D3D11_FORMAT_SUPPORT_MULTISAMPLE_RESOLVE, 1 << 2};
     s = fx_rhi__d3d11_support(FX_RHI_RGBA8_UNORM, &unresolved);
     FX_CHECK(s.sample_counts == 1 && (s.flags & FX_RHI_FORMAT_GENERATE_MIPS));
-    /* Load-only is not sampled. */
+    /* Load-only is not sampled, though shaders may still write it. */
     d3d11_probe load_only = {ALL & ~(UINT)D3D11_FORMAT_SUPPORT_SHADER_SAMPLE, 0, 0};
     s = fx_rhi__d3d11_support(FX_RHI_R32_FLOAT, &load_only);
-    FX_CHECK(s.flags == 0 && s.sample_counts == 0);
+    FX_CHECK(s.flags == FX_RHI_FORMAT_STORAGE && s.sample_counts == 0);
+    d3d11_probe unwritten = {ALL & ~(UINT)D3D11_FORMAT_SUPPORT_TYPED_UNORDERED_ACCESS_VIEW, 0, 0};
+    FX_CHECK(!(fx_rhi__d3d11_support(FX_RHI_R32_FLOAT, &unwritten).flags & FX_RHI_FORMAT_STORAGE));
     s = fx_rhi__d3d11_support(FX_RHI_ASTC_4X4_UNORM, &unresolved);
     FX_CHECK(s.flags == 0 && s.dimensions == 0);
 }

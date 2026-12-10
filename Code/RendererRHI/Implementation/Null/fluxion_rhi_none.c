@@ -1,8 +1,9 @@
 /* SPDX-License-Identifier: BSL-1.0 */
 /* The backend that draws nothing: everything the device checks, with no GPU
  * behind it, so render code and its tests run anywhere. It says it can do all
- * that a real device could be asked, so a test that passes here means the
- * same on every backend that says yes. Readback is zeros. */
+ * the drawing a real device could be asked, so a test that passes here means
+ * the same on every backend that says yes; compute, indirect draws and the
+ * rest beyond drawing it says it has not. Readback is zeros. */
 #include "../fluxion_rhi_internal.h"
 
 /* Every object is one of these, so that native points at something. */
@@ -30,7 +31,7 @@ static const char *renderer(void *impl) { return (void)impl, "nothing at all"; }
 static void caps(void *impl, fx_rhi_caps *out) {
     (void)impl;
     memset(out, 0, sizeof *out);
-    fx_rhi_limits limits = {16384, 2048, 16384, 2048, 16, 8, 256};
+    fx_rhi_limits limits = {16384, 2048, 16384, 2048, 16, 8, 256, 0, 0, 0, 0, 0, 0};
     out->limits = limits;
     out->features = FX_RHI_FEATURE_SAMPLER_BORDER | FX_RHI_FEATURE_SAMPLER_LOD_BIAS | FX_RHI_FEATURE_COMPRESSED_PARTIAL_BLOCKS;
     for (int f = 1; f < FX_RHI_FORMAT_COUNT; f++) {
@@ -123,6 +124,7 @@ static const fx_rhi_backend_vtable vtable = {
     create_sampler, destroy, create_shader, destroy, create_pipeline, destroy,
     create_surface, destroy, resize_surface, surface_size, present,
     submit, NULL, NULL, NULL,
+    NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
 };
 
 fx_rhi_result fx_rhi__none_open(const fx_rhi_device_desc *desc, void **impl, const fx_rhi_backend_vtable **vt) {

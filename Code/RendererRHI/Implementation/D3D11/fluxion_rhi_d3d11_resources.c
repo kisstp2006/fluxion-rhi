@@ -4,16 +4,40 @@
 
 /* ---- Buffers ------------------------------------------------------------ */
 
-static const UINT bind_of_kind[] = {D3D11_BIND_VERTEX_BUFFER, D3D11_BIND_INDEX_BUFFER, D3D11_BIND_CONSTANT_BUFFER};
+static const UINT bind_of_kind[] = {D3D11_BIND_VERTEX_BUFFER, D3D11_BIND_INDEX_BUFFER, D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_UNORDERED_ACCESS};
+
+/* A raw view counts in words: part of a buffer from offset, size bytes. */
+static HRESULT make_raw_view(d3d11_device *d, ID3D11Buffer *buffer, uint32_t offset, uint32_t size, ID3D11UnorderedAccessView **out) {
+    D3D11_UNORDERED_ACCESS_VIEW_DESC v = {
+        .Format = DXGI_FORMAT_R32_TYPELESS,
+        .ViewDimension = D3D11_UAV_DIMENSION_BUFFER,
+        .Buffer = {offset / 4, size / 4, D3D11_BUFFER_UAV_FLAG_RAW},
+    };
+    return ID3D11Device_CreateUnorderedAccessView(d->device, (ID3D11Resource *)buffer, &v, out);
+}
+
+static void destroy_buffer(d3d11_buffer *b) {
+    for (uint32_t i = 0; i < b->range_count; i++) D3D11_RELEASE(b->ranges[i].view);
+    free(b->ranges);
+    D3D11_RELEASE(b->uav);
+    D3D11_RELEASE(b->buffer);
+    free(b->shadow);
+    free(b);
+}
 
 fx_rhi_result fx_rhi__d3d11_create_buffer(void *impl, const fx_rhi_buffer_desc *desc, void **native) {
     d3d11_device *d = impl;
     d3d11_buffer *b = calloc(1, sizeof *b);
     if (!b) return FX_RHI_OUT_OF_MEMORY;
     bool dynamic = desc->dynamic || desc->kind == FX_RHI_UNIFORM_BUFFER;
+    bool storage = desc->kind == FX_RHI_STORAGE_BUFFER || (desc->usage & FX_RHI_BUFFER_STORAGE);
     /* Whole 256-byte blocks: a part bound from an offset counts its registers
-     * in sixteens, and the last one needs room to be counted. */
-    size_t size = desc->kind == FX_RHI_UNIFORM_BUFFER ? (desc->size + 255) & ~(size_t)255 : desc->size;
+     * in sixteens, and the last one needs room to be counted. A raw view is
+     * whole words; the runtime takes no indirect buffer shorter than a draw's
+     * arguments, though a count is one word. */
+    enum { SHORTEST_INDIRECT = 16 };
+    size_t size = desc->kind == FX_RHI_UNIFORM_BUFFER ? (desc->size + 255) & ~(size_t)255 : storage ? (desc->size + 3) & ~(size_t)3 : desc->size;
+    if ((desc->usage & FX_RHI_BUFFER_INDIRECT) && size < SHORTEST_INDIRECT) size = SHORTEST_INDIRECT;
     const void *initial = desc->data && desc->data_size ? desc->data : NULL;
     uint8_t *padded = NULL;
     /* The shadow is all of a dynamic buffer, so its first upload is whole; a
@@ -31,28 +55,73 @@ fx_rhi_result fx_rhi__d3d11_create_buffer(void *impl, const fx_rhi_buffer_desc *
     D3D11_BUFFER_DESC bd = {
         .ByteWidth = (UINT)size,
         .Usage = dynamic ? D3D11_USAGE_DYNAMIC : D3D11_USAGE_DEFAULT,
-        .BindFlags = bind_of_kind[desc->kind],
+        .BindFlags = bind_of_kind[desc->kind] | (storage ? D3D11_BIND_UNORDERED_ACCESS : 0),
         .CPUAccessFlags = dynamic ? D3D11_CPU_ACCESS_WRITE : 0,
+        .MiscFlags = (storage ? D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS : 0) |
+                     (desc->usage & FX_RHI_BUFFER_INDIRECT ? D3D11_RESOURCE_MISC_DRAWINDIRECT_ARGS : 0),
     };
     D3D11_SUBRESOURCE_DATA data = {initial, 0, 0};
     HRESULT hr = ID3D11Device_CreateBuffer(d->device, &bd, initial ? &data : NULL, &b->buffer);
     free(padded);
+    b->size = size;
+    if (SUCCEEDED(hr) && storage) hr = make_raw_view(d, b->buffer, 0, (uint32_t)size, &b->uav);
     if (FAILED(hr)) {
-        free(b->shadow);
-        free(b);
+        destroy_buffer(b);
         return hr == E_OUTOFMEMORY ? FX_RHI_OUT_OF_MEMORY : FX_RHI_FAILED;
     }
-    b->size = size;
     *native = b;
     return FX_RHI_OK;
 }
 
 void fx_rhi__d3d11_destroy_buffer(void *impl, void *native) {
     (void)impl;
+    destroy_buffer(native);
+}
+
+/* Part of a storage buffer, its view made the first time and kept; size zero
+ * is the rest of it. */
+fx_rhi_result fx_rhi__d3d11_range_view(d3d11_device *d, d3d11_buffer *b, uint32_t offset, uint32_t size, ID3D11UnorderedAccessView **out) {
+    if (!size) size = (uint32_t)b->size - offset;
+    if (!offset && size == b->size) return *out = b->uav, FX_RHI_OK;
+    for (uint32_t i = 0; i < b->range_count; i++)
+        if (b->ranges[i].offset == offset && b->ranges[i].size == size) return *out = b->ranges[i].view, FX_RHI_OK;
+    if (b->range_count == b->range_capacity) {
+        uint32_t capacity = b->range_capacity ? b->range_capacity * 2 : 2;
+        d3d11_range *grown = realloc(b->ranges, capacity * sizeof *grown);
+        if (!grown) return FX_RHI_OUT_OF_MEMORY;
+        b->ranges = grown, b->range_capacity = capacity;
+    }
+    ID3D11UnorderedAccessView *view;
+    if (FAILED(make_raw_view(d, b->buffer, offset, size, &view))) return FX_RHI_FAILED;
+    b->ranges[b->range_count++] = (d3d11_range){offset, size, view};
+    *out = view;
+    return FX_RHI_OK;
+}
+
+/* A dynamic buffer's own copy is what it holds; any other is copied into one
+ * the CPU can map, which waits for the GPU to be done with it. */
+fx_rhi_result fx_rhi__d3d11_read_buffer(void *impl, void *native, size_t offset, void *out, size_t size) {
+    d3d11_device *d = impl;
     d3d11_buffer *b = native;
-    D3D11_RELEASE(b->buffer);
-    free(b->shadow);
-    free(b);
+    if (b->shadow) {
+        memcpy(out, b->shadow + offset, size);
+        return FX_RHI_OK;
+    }
+    D3D11_BUFFER_DESC bd = {.ByteWidth = (UINT)size, .Usage = D3D11_USAGE_STAGING, .CPUAccessFlags = D3D11_CPU_ACCESS_READ};
+    ID3D11Buffer *staging;
+    if (FAILED(ID3D11Device_CreateBuffer(d->device, &bd, NULL, &staging))) return FX_RHI_OUT_OF_MEMORY;
+    ID3D11DeviceContext *ctx = d->context;
+    D3D11_BOX box = {(UINT)offset, 0, 0, (UINT)(offset + size), 1, 1};
+    ID3D11DeviceContext_CopySubresourceRegion(ctx, (ID3D11Resource *)staging, 0, 0, 0, 0, (ID3D11Resource *)b->buffer, 0, &box);
+    D3D11_MAPPED_SUBRESOURCE mapped;
+    fx_rhi_result result = FX_RHI_FAILED;
+    if (SUCCEEDED(ID3D11DeviceContext_Map(ctx, (ID3D11Resource *)staging, 0, D3D11_MAP_READ, 0, &mapped))) {
+        memcpy(out, mapped.pData, size);
+        ID3D11DeviceContext_Unmap(ctx, (ID3D11Resource *)staging, 0);
+        result = FX_RHI_OK;
+    }
+    D3D11_RELEASE(staging);
+    return result;
 }
 
 fx_rhi_result fx_rhi__d3d11_update_buffer(void *impl, void *native, size_t offset, const void *bytes, size_t size) {
@@ -113,6 +182,8 @@ static void destroy(d3d11_texture *t) {
     D3D11_RELEASE(t->srv);
     for (uint32_t i = 0; i < t->target_count; i++) D3D11_RELEASE(t->targets[i].view);
     free(t->targets);
+    for (uint32_t i = 0; i < t->storage_count; i++) D3D11_RELEASE(t->storage[i].view);
+    free(t->storage);
     D3D11_RELEASE(t->resource);
     free(t);
 }
@@ -152,7 +223,8 @@ fx_rhi_result fx_rhi__d3d11_create_texture(void *impl, const fx_rhi_texture_desc
     bool autogen = desc->mip_levels > 1 && (d->caps.formats[desc->format].flags & FX_RHI_FORMAT_GENERATE_MIPS);
     UINT bind = (!multisampled && ((desc->usage & FX_RHI_USAGE_SAMPLED) || autogen) ? D3D11_BIND_SHADER_RESOURCE : 0) |
                 (!depth && ((desc->usage & FX_RHI_USAGE_RENDER_TARGET) || autogen) ? D3D11_BIND_RENDER_TARGET : 0) |
-                (depth && (desc->usage & FX_RHI_USAGE_RENDER_TARGET) ? D3D11_BIND_DEPTH_STENCIL : 0);
+                (depth && (desc->usage & FX_RHI_USAGE_RENDER_TARGET) ? D3D11_BIND_DEPTH_STENCIL : 0) |
+                (desc->usage & FX_RHI_USAGE_STORAGE ? D3D11_BIND_UNORDERED_ACCESS : 0);
     UINT misc = (autogen ? D3D11_RESOURCE_MISC_GENERATE_MIPS : 0) | (desc->dimension == FX_RHI_CUBE ? D3D11_RESOURCE_MISC_TEXTURECUBE : 0);
 
     d3d11_texture *t = calloc(1, sizeof *t);
@@ -215,6 +287,28 @@ fx_rhi_result fx_rhi__d3d11_target_view(d3d11_device *d, d3d11_texture *t, uint3
     }
     if (FAILED(hr)) return FX_RHI_FAILED;
     t->targets[t->target_count++] = (d3d11_target){mip, layer, view};
+    *out = view;
+    return FX_RHI_OK;
+}
+
+/* A level for a dispatch to write, all its layers, faces or slices, made the
+ * first time it is bound and kept. */
+fx_rhi_result fx_rhi__d3d11_storage_view(d3d11_device *d, d3d11_texture *t, uint32_t mip, ID3D11UnorderedAccessView **out) {
+    for (uint32_t i = 0; i < t->storage_count; i++)
+        if (t->storage[i].mip == mip) return *out = (ID3D11UnorderedAccessView *)t->storage[i].view, FX_RHI_OK;
+    if (t->storage_count == t->storage_capacity) {
+        uint32_t capacity = t->storage_capacity ? t->storage_capacity * 2 : 2;
+        d3d11_target *grown = realloc(t->storage, capacity * sizeof *grown);
+        if (!grown) return FX_RHI_OUT_OF_MEMORY;
+        t->storage = grown, t->storage_capacity = capacity;
+    }
+    D3D11_UNORDERED_ACCESS_VIEW_DESC v = {.Format = t->native->srv};
+    if (t->dimension == FX_RHI_D2) v.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2D, v.Texture2D.MipSlice = mip;
+    else if (t->dimension == FX_RHI_D3) v.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE3D, v.Texture3D = (D3D11_TEX3D_UAV){mip, 0, fx_rhi_mip_extent(t->depth_or_layers, mip)};
+    else v.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2DARRAY, v.Texture2DArray = (D3D11_TEX2D_ARRAY_UAV){mip, 0, t->depth_or_layers};
+    ID3D11UnorderedAccessView *view;
+    if (FAILED(ID3D11Device_CreateUnorderedAccessView(d->device, t->resource, &v, &view))) return FX_RHI_FAILED;
+    t->storage[t->storage_count++] = (d3d11_target){mip, 0, (ID3D11View *)view};
     *out = view;
     return FX_RHI_OK;
 }

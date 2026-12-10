@@ -5,7 +5,8 @@
  *
  * A backend is handed only what the device has already checked: a live
  * handle's entry, a description within the device's caps, a command list in
- * which every draw has a pass, a pipeline and its buffers. */
+ * which every draw has a pass, a pipeline and its buffers, every dispatch a
+ * compute pipeline, and every barrier the access its resource was in. */
 #ifndef FLUXION_RHI_BACKEND_H
 #define FLUXION_RHI_BACKEND_H
 
@@ -29,11 +30,16 @@ FX_RHI_API void fx_rhi_log_print(fx_rhi_log *log, const char *format, ...)
     ;
 FX_RHI_API void fx_rhi_log_write(fx_rhi_log *log, const char *text, size_t length);
 
-/* What the device keeps per handle; native is the backend's. */
+/* What the device keeps per handle; native is the backend's. access is what
+ * the last list the device took left a storage resource open to; pending and
+ * listed are the core's while it checks a list. */
 typedef struct fx_rhi_buffer_entry {
     void *native;
     fx_rhi_buffer_kind kind;
+    uint32_t usage;        /* FX_RHI_BUFFER_*; a storage buffer's has STORAGE */
     bool dynamic;
+    uint8_t access, pending;
+    uint32_t listed;
     size_t size;
 } fx_rhi_buffer_entry;
 
@@ -43,10 +49,13 @@ typedef struct fx_rhi_texture_entry {
     uint32_t width, height, depth_or_layers, mip_levels, samples;
     fx_rhi_format format;
     uint32_t usage;
+    uint8_t access, pending;
+    uint32_t listed;
 } fx_rhi_texture_entry;
 
 typedef struct fx_rhi_pipeline_entry {
     void *native;
+    uint32_t stages;       /* its shader's FX_RHI_STAGE_*: COMPUTE, MESH or neither */
     fx_rhi_topology topology;
     uint32_t buffer_slots; /* how many vertex buffer slots it reads */
     uint32_t color_count;
@@ -58,7 +67,13 @@ typedef struct fx_rhi_pipeline_entry {
 typedef struct fx_rhi_surface_entry {
     void *native;
     fx_rhi_present_mode present_mode;
+    fx_rhi_color_space color_space;
 } fx_rhi_surface_entry;
+
+typedef struct fx_rhi_bindless_entry {
+    void *native;
+    uint32_t textures, samplers;
+} fx_rhi_bindless_entry;
 
 /* A live handle's entry, or NULL. */
 FX_RHI_API fx_rhi_buffer_entry *fx_rhi_buffer_of(fx_rhi_device *device, uint64_t handle);
@@ -66,6 +81,7 @@ FX_RHI_API fx_rhi_texture_entry *fx_rhi_texture_of(fx_rhi_device *device, uint64
 FX_RHI_API void *fx_rhi_sampler_of(fx_rhi_device *device, uint64_t handle);
 FX_RHI_API fx_rhi_pipeline_entry *fx_rhi_pipeline_of(fx_rhi_device *device, uint64_t handle);
 FX_RHI_API fx_rhi_surface_entry *fx_rhi_surface_of(fx_rhi_device *device, uint64_t handle);
+FX_RHI_API fx_rhi_bindless_entry *fx_rhi_bindless_of(fx_rhi_device *device, uint64_t handle);
 
 /* A volume's slices at a level, or an array's layers (a cube's six faces). */
 static inline uint32_t fx_rhi_texture_slices(const fx_rhi_texture_entry *t, uint32_t mip) {
@@ -113,6 +129,24 @@ typedef struct fx_rhi_backend_vtable {
     bool (*memory)(void *impl, fx_rhi_memory *out);
     bool (*timings)(void *impl, fx_rhi_timings *out);
     bool (*vulkan_instance)(void *impl, uintptr_t *instance, const void **get_instance_proc_addr);
+
+    /* May be NULL where the caps say the device has none of it. */
+    fx_rhi_result (*read_buffer)(void *impl, void *native, size_t offset, void *out, size_t size);
+    fx_rhi_result (*create_compute_pipeline)(void *impl, const fx_rhi_compute_pipeline_desc *desc, void *shader, fx_rhi_log *log, void **native);
+    fx_rhi_result (*create_bindless)(void *impl, const fx_rhi_bindless_desc *desc, void **native);
+    void (*destroy_bindless)(void *impl, void *native);
+    /* texture NULL: the index reads nothing. */
+    fx_rhi_result (*bindless_texture)(void *impl, void *table, uint32_t index, void *texture);
+    fx_rhi_result (*bindless_sampler)(void *impl, void *table, uint32_t index, void *sampler);
+    /* submit to a queue after another queue's value (wait_value 0: none);
+     * *done is this one's value at the list's end. */
+    fx_rhi_result (*submit_to)(void *impl, fx_rhi_device *device, const fx_rhi_command *commands, size_t count, const fx_rhi_pass_desc *passes,
+                               fx_rhi_queue queue, fx_rhi_queue wait_queue, uint64_t wait_value, uint64_t *done);
+    bool (*fence_reached)(void *impl, fx_rhi_queue queue, uint64_t value);
+    fx_rhi_result (*wait_fence)(void *impl, fx_rhi_queue queue, uint64_t value);
+    uint32_t (*color_spaces)(void *impl, void *surface);
+    fx_rhi_result (*set_color_space)(void *impl, void *surface, fx_rhi_color_space space);
+    fx_rhi_format (*surface_format)(void *impl, void *surface);
 } fx_rhi_backend_vtable;
 
 struct fx_rhi_opener {

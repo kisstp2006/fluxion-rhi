@@ -6,8 +6,8 @@
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
     <PackageId>Fluxion.Rhi</PackageId>
-    <Version>0.3.0</Version>
-    <Description>C# layer over the Fluxion RHI C core: one way to draw over OpenGL, OpenGL ES, Direct3D 11 and 12 and Vulkan, with frames recorded in batches and handed over in one call.</Description>
+    <Version>0.4.0</Version>
+    <Description>C# layer over the Fluxion RHI C core: one way to draw over OpenGL, OpenGL ES, Direct3D 11 and 12 and Vulkan, with frames recorded in batches and handed over in one call, and compute, indirect and mesh draws, bindless tables, a compute queue and HDR where the card has them.</Description>
     <!-- Where the shared library is: `zig build native` puts it in zig-out/bin (Windows) or zig-out/lib. -->
     <FluxionRhiNativeDir Condition="'$(FluxionRhiNativeDir)' == '' and '$(OS)' == 'Windows_NT'">$(MSBuildThisFileDirectory)../../../../zig-out/bin</FluxionRhiNativeDir>
     <FluxionRhiNativeDir Condition="'$(FluxionRhiNativeDir)' == ''">$(MSBuildThisFileDirectory)../../../../zig-out/lib</FluxionRhiNativeDir>

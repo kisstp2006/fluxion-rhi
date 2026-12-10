@@ -6,6 +6,21 @@
 
 enum { ARENA_MOST = 16 << 20 }; /* larger uploads have a staging buffer of their own */
 
+/* The root signature on each side a list has, the visible heaps, and the
+ * table of null storage textures a binding tier of 2 wants set whether a
+ * shader reads it or not. */
+void fx_rhi__d3d12_open_list(d3d12_device *d, ID3D12GraphicsCommandList *list, bool graphics) {
+    ID3D12DescriptorHeap *heaps[2] = {d->ring_srv_heap, d->ring_sampler_heap};
+    ID3D12GraphicsCommandList_SetDescriptorHeaps(list, 2, heaps);
+    D3D12_GPU_DESCRIPTOR_HANDLE nulls = d3d12_gpu_at(d->ring_srv_gpu, D3D12_NULL_IMAGES, d->srv_step);
+    bool images = d->tier >= D3D12_RESOURCE_BINDING_TIER_2;
+    ID3D12GraphicsCommandList_SetComputeRootSignature(list, d->root);
+    if (images) ID3D12GraphicsCommandList_SetComputeRootDescriptorTable(list, D3D12_ROOT_IMAGES, nulls);
+    if (!graphics) return;
+    ID3D12GraphicsCommandList_SetGraphicsRootSignature(list, d->root);
+    if (images) ID3D12GraphicsCommandList_SetGraphicsRootDescriptorTable(list, D3D12_ROOT_IMAGES, nulls);
+}
+
 /* The next slot, once the GPU is done with what was recorded there last. */
 fx_rhi_result fx_rhi__d3d12_begin_recording(d3d12_device *d) {
     d->at = (d->at + 1) % D3D12_SLOTS;
@@ -13,23 +28,22 @@ fx_rhi_result fx_rhi__d3d12_begin_recording(d3d12_device *d) {
     fx_rhi_result r = fx_rhi__d3d12_wait_for(d, slot->value);
     if (r) return r;
     fx_rhi__d3d12_collect(d);
-    if (FAILED(ID3D12CommandAllocator_Reset(slot->allocator)) || FAILED(ID3D12GraphicsCommandList_Reset(d->list, slot->allocator, NULL)))
+    if (FAILED(ID3D12CommandAllocator_Reset(slot->allocator)) || FAILED(ID3D12GraphicsCommandList_Reset(d->graphics_list, slot->allocator, NULL)))
         return FX_RHI_FAILED;
     d->recording = true;
     d->ring_srv_used = d->ring_sampler_used = 0;
     d->lists = 0;
+    d->said_pso = NULL;
     slot->arena_used = 0;
-    ID3D12GraphicsCommandList_SetGraphicsRootSignature(d->list, d->root);
-    ID3D12DescriptorHeap *heaps[2] = {d->ring_srv_heap, d->ring_sampler_heap};
-    ID3D12GraphicsCommandList_SetDescriptorHeaps(d->list, 2, heaps);
+    fx_rhi__d3d12_open_list(d, d->graphics_list, true);
     return FX_RHI_OK;
 }
 
 /* Close, execute and signal the next value, without waiting for it. */
 fx_rhi_result fx_rhi__d3d12_execute(d3d12_device *d) {
     d->recording = false;
-    if (FAILED(ID3D12GraphicsCommandList_Close(d->list))) return FX_RHI_FAILED;
-    ID3D12CommandList *lists[1] = {(ID3D12CommandList *)d->list};
+    if (FAILED(ID3D12GraphicsCommandList_Close(d->graphics_list))) return FX_RHI_FAILED;
+    ID3D12CommandList *lists[1] = {(ID3D12CommandList *)d->graphics_list};
     ID3D12CommandQueue_ExecuteCommandLists(d->queue, 1, lists);
     if (FAILED(ID3D12CommandQueue_Signal(d->queue, d->fence, ++d->fence_value))) return FX_RHI_FAILED;
     d->slots[d->at].value = d->fence_value;
@@ -49,20 +63,33 @@ fx_rhi_result fx_rhi__d3d12_wait_for(d3d12_device *d, uint64_t value) {
     return FX_RHI_OK;
 }
 
-/* Everything so far done, a present's own work too: what a swap chain's
- * buffers need before they are let go. */
+/* Whether the compute queue is past value, without waiting. */
+bool fx_rhi__d3d12_compute_done(d3d12_device *d, uint64_t value) {
+    if (value <= d->compute.completed) return true;
+    if (!d->compute.fence) return false;
+    uint64_t now = ID3D12Fence_GetCompletedValue(d->compute.fence);
+    if (now > d->compute.completed) d->compute.completed = now;
+    return value <= d->compute.completed;
+}
+
+/* Everything so far done on both queues, a present's own work too: what a
+ * swap chain's buffers need before they are let go. */
 void fx_rhi__d3d12_wait_idle(d3d12_device *d) {
     fx_rhi__d3d12_flush(d);
     if (FAILED(ID3D12CommandQueue_Signal(d->queue, d->fence, ++d->fence_value))) return;
     fx_rhi__d3d12_wait_for(d, d->fence_value);
+    if (!fx_rhi__d3d12_compute_done(d, d->compute.fence_value) &&
+        SUCCEEDED(ID3D12Fence_SetEventOnCompletion(d->compute.fence, d->compute.fence_value, NULL)))
+        d->compute.completed = d->compute.fence_value;
     fx_rhi__d3d12_collect(d);
 }
 
 void fx_rhi__d3d12_collect(d3d12_device *d) {
     uint64_t now = ID3D12Fence_GetCompletedValue(d->fence);
     if (now > d->completed) d->completed = now;
+    fx_rhi__d3d12_compute_done(d, UINT64_MAX);
     for (uint32_t i = 0; i < d->grave_count;) {
-        if (d->graves[i].value > d->completed) {
+        if (d->graves[i].value[D3D12_GRAPHICS] > d->completed || d->graves[i].value[D3D12_COMPUTE] > d->compute.completed) {
             i++;
             continue;
         }
@@ -71,11 +98,11 @@ void fx_rhi__d3d12_collect(d3d12_device *d) {
     }
 }
 
-/* Released once the GPU is past everything executed so far and the open
- * list, which may use it too; at once where it already is. */
+/* Released once both queues are past everything executed so far and the
+ * open list, which may use it too; at once where they already are. */
 void fx_rhi__d3d12_bury(d3d12_device *d, void *what) {
     if (!what) return;
-    if (!d->recording && d->completed >= d->fence_value) {
+    if (!d->recording && d->completed >= d->fence_value && fx_rhi__d3d12_compute_done(d, d->compute.fence_value)) {
         IUnknown_Release((IUnknown *)what);
         return;
     }
@@ -90,7 +117,7 @@ void fx_rhi__d3d12_bury(d3d12_device *d, void *what) {
         }
         d->graves = grown, d->grave_capacity = capacity;
     }
-    d->graves[d->grave_count++] = (d3d12_grave){d->recording ? d->fence_value + 1 : d->fence_value, what};
+    d->graves[d->grave_count++] = (d3d12_grave){{d->recording ? d->fence_value + 1 : d->fence_value, d->compute.fence_value}, what};
 }
 
 void fx_rhi__d3d12_barrier(d3d12_device *d, ID3D12Resource *resource, UINT subresource, D3D12_RESOURCE_STATES from, D3D12_RESOURCE_STATES to) {
@@ -113,15 +140,16 @@ void fx_rhi__d3d12_abandon(d3d12_device *d) {
     fx_rhi__d3d12_execute(d);
 }
 
-fx_rhi_result fx_rhi__d3d12_committed_buffer(d3d12_device *d, D3D12_HEAP_TYPE heap, uint64_t size, D3D12_RESOURCE_STATES state, ID3D12Resource **out) {
+fx_rhi_result fx_rhi__d3d12_committed_buffer(d3d12_device *d, D3D12_HEAP_TYPE heap, uint64_t size, D3D12_RESOURCE_FLAGS flags, D3D12_RESOURCE_STATES state,
+                                             ID3D12Resource **out) {
     D3D12_HEAP_PROPERTIES hp = {heap, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1, 1};
-    D3D12_RESOURCE_DESC rd = {D3D12_RESOURCE_DIMENSION_BUFFER, 0, size ? size : 1, 1, 1, 1, DXGI_FORMAT_UNKNOWN, {1, 0}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_RESOURCE_FLAG_NONE};
+    D3D12_RESOURCE_DESC rd = {D3D12_RESOURCE_DIMENSION_BUFFER, 0, size ? size : 1, 1, 1, 1, DXGI_FORMAT_UNKNOWN, {1, 0}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, flags};
     HRESULT hr = ID3D12Device_CreateCommittedResource(d->device, &hp, D3D12_HEAP_FLAG_NONE, &rd, state, NULL, &fx_rhi_iid_d3d12_resource, (void **)out);
     return SUCCEEDED(hr) ? FX_RHI_OK : hr == E_OUTOFMEMORY ? FX_RHI_OUT_OF_MEMORY : FX_RHI_FAILED;
 }
 
 fx_rhi_result fx_rhi__d3d12_mapped_upload(d3d12_device *d, uint64_t size, ID3D12Resource **out, uint8_t **mapped) {
-    fx_rhi_result r = fx_rhi__d3d12_committed_buffer(d, D3D12_HEAP_TYPE_UPLOAD, size, D3D12_RESOURCE_STATE_GENERIC_READ, out);
+    fx_rhi_result r = fx_rhi__d3d12_committed_buffer(d, D3D12_HEAP_TYPE_UPLOAD, size, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ, out);
     if (r) return r;
     D3D12_RANGE none = {0, 0};
     if (FAILED(ID3D12Resource_Map(*out, 0, &none, (void **)mapped))) {
@@ -162,6 +190,17 @@ fx_rhi_result fx_rhi__d3d12_staging(d3d12_device *d, uint64_t size, uint64_t ali
     }
     slot->arena_used = offset + size;
     *out = (d3d12_staging){slot->arena, offset, slot->arena_mapped + offset};
+    return FX_RHI_OK;
+}
+
+/* The kept buffer a readback lands in, grown to size. */
+fx_rhi_result fx_rhi__d3d12_land(d3d12_device *d, uint64_t size) {
+    if (size <= d->landing_size) return FX_RHI_OK;
+    ID3D12Resource *landing;
+    fx_rhi_result r = fx_rhi__d3d12_committed_buffer(d, D3D12_HEAP_TYPE_READBACK, size, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST, &landing);
+    if (r) return r;
+    fx_rhi__d3d12_bury(d, d->landing);
+    d->landing = landing, d->landing_size = size;
     return FX_RHI_OK;
 }
 

@@ -22,6 +22,10 @@ public readonly record struct Sampler(ulong Bits) { public bool IsNone => Bits =
 public readonly record struct Shader(ulong Bits) { public bool IsNone => Bits == 0; }
 public readonly record struct Pipeline(ulong Bits) { public bool IsNone => Bits == 0; }
 public readonly record struct Surface(ulong Bits) { public bool IsNone => Bits == 0; }
+public readonly record struct Bindless(ulong Bits) { public bool IsNone => Bits == 0; }
+
+/// <summary>A point in a queue's work: its queue in the top byte, the queue's value below. None waits for nothing.</summary>
+public readonly record struct Fence(ulong Bits) { public bool IsNone => Bits == 0; }
 
 public record struct Color4(float R, float G, float B, float A)
 {
@@ -53,11 +57,15 @@ public struct FormatInfo
 
 // --- Resources ---------------------------------------------------------------
 
-public enum BufferKind { Vertex, Index, Uniform }
+public enum BufferKind { Vertex, Index, Uniform, Storage }
+
+/// <summary>What else a buffer is, besides its kind: written by shaders, read as indirect arguments.</summary>
+[Flags] public enum BufferUsage : uint { None = 0, Storage = 1, Indirect = 2 }
 
 internal unsafe struct BufferDesc
 {
     public BufferKind Kind;
+    public BufferUsage Usage;
     public bool Dynamic;
     public nuint Size;
     public void* Data;
@@ -67,8 +75,8 @@ internal unsafe struct BufferDesc
 
 public enum Dimension { D2, Cube, D3, D2Array }
 
-/// <summary>None is Sampled.</summary>
-[Flags] public enum Usage : uint { None = 0, Sampled = 1, RenderTarget = 2 }
+/// <summary>None is Sampled. Storage: shaders write it, a level at a time, where the format's support says so.</summary>
+[Flags] public enum Usage : uint { None = 0, Sampled = 1, RenderTarget = 2, Storage = 4 }
 
 /// <summary>A texture's shape; its first data and label are CreateTexture's arguments.</summary>
 public unsafe struct TextureDesc
@@ -126,13 +134,44 @@ public struct SamplerDesc
 
 // --- Shaders and pipelines ---------------------------------------------------
 
-internal unsafe struct ShaderSourceNative { public byte* Vertex, Fragment; }
-internal unsafe struct ShaderWordsNative { public uint* Vertex; public nuint VertexCount; public uint* Fragment; public nuint FragmentCount; }
+internal unsafe struct ShaderSourceNative { public byte* Vertex, Fragment, Compute, Task, Mesh; }
+
+internal unsafe struct ShaderWordsNative
+{
+    public uint* Vertex; public nuint VertexCount;
+    public uint* Fragment; public nuint FragmentCount;
+    public uint* Compute; public nuint ComputeCount;
+    public uint* Task; public nuint TaskCount;
+    public uint* Mesh; public nuint MeshCount;
+}
+
+internal unsafe struct ShaderBytesNative
+{
+    public byte* Vertex; public nuint VertexSize;
+    public byte* Fragment; public nuint FragmentSize;
+    public byte* Compute; public nuint ComputeSize;
+    public byte* Task; public nuint TaskSize;
+    public byte* Mesh; public nuint MeshSize;
+}
+
 internal struct ShaderDescNative
 {
     public ShaderSourceNative Glsl, GlslEs, Hlsl;
     public ShaderWordsNative Spirv;
+    public ShaderBytesNative Dxil;
     public unsafe byte* Label;
+}
+
+internal unsafe struct ComputePipelineDescNative
+{
+    public Shader Shader;
+    public byte* Label;
+}
+
+internal unsafe struct BindlessDescNative
+{
+    public uint Textures, Samplers;
+    public byte* Label;
 }
 
 public enum VertexFormat { Float, Float2, Float3, Float4, UByte4Norm, UByte4, UInt, Int }
@@ -244,6 +283,9 @@ public struct PassDesc
 /// <summary>Enabled waits for the display, Disabled never, Adaptive unless late, Mailbox replaces a frame not shown.</summary>
 public enum PresentMode { Enabled, Disabled, Adaptive, Mailbox }
 
+/// <summary>sRGB in eight bits; scRGB linear in half floats; HDR10 PQ-encoded in ten bits.</summary>
+public enum ColorSpace { Srgb, ScRgb, Hdr10 }
+
 public struct SurfaceDesc
 {
     /// <summary>HWND, ANativeWindow*, X11 Window...</summary>
@@ -256,9 +298,14 @@ public struct SurfaceDesc
     public nint WindowHooks;
     public uint Width, Height;
     public PresentMode PresentMode;
+    /// <summary>One <see cref="Device.ColorSpacesOf"/> has, with <see cref="Features.Hdr"/>.</summary>
+    public ColorSpace ColorSpace;
 }
 
 public enum HlslOptimization { Full, FastCompile }
+
+/// <summary>Which card where there are two: the fastest, or the one that uses least power.</summary>
+public enum Adapter { HighPerformance, LowPower }
 
 public struct DeviceDesc
 {
@@ -272,11 +319,12 @@ public struct DeviceDesc
     /// <summary>A fx_rhi_shader_cache*, kept alive by the caller while the device is open.</summary>
     public nint ShaderCache;
     public HlslOptimization HlslOptimization;
+    public Adapter Adapter;
 }
 
 // --- What a device can do ----------------------------------------------------
 
-[Flags] public enum FormatFlags : byte { None = 0, Sampled = 1, Filterable = 2, RenderTarget = 4, Blendable = 8, GenerateMips = 16 }
+[Flags] public enum FormatFlags : byte { None = 0, Sampled = 1, Filterable = 2, RenderTarget = 4, Blendable = 8, GenerateMips = 16, Storage = 32 }
 
 public struct FormatSupport
 {
@@ -292,6 +340,12 @@ public struct Limits
 {
     public uint MaxTexture2D, MaxTexture3D, MaxTextureCube, MaxTextureLayers;
     public uint MaxAnisotropy, MaxColorAttachments, UniformOffsetAlignment;
+    public uint StorageOffsetAlignment;
+    /// <summary>Slots, in compute and, with <see cref="Features.GraphicsStorage"/>, drawing.</summary>
+    public uint MaxStorageBuffers, MaxStorageTextures;
+    /// <summary>Workgroups along each axis of a dispatch or mesh draw.</summary>
+    public uint MaxDispatch;
+    public uint MaxBindlessTextures, MaxBindlessSamplers;
 }
 
 [Flags]
@@ -303,6 +357,22 @@ public enum Features : uint
     CompressedPartialBlocks = 4,
     RenderTargetOriginBottomLeft = 8,
     Timestamps = 16,
+    /// <summary>Compute pipelines, dispatches, storage buffers and textures with atomics, barriers, ReadBuffer.</summary>
+    Compute = 32,
+    /// <summary>Storage in vertex and pixel shaders too.</summary>
+    GraphicsStorage = 64,
+    /// <summary>Draws and dispatches whose arguments a buffer holds.</summary>
+    Indirect = 128,
+    /// <summary>Indirect draws as many as a buffer counts.</summary>
+    IndirectCount = 256,
+    MeshShaders = 512,
+    Bindless = 1024,
+    /// <summary>The compute queue, which dispatches beside drawing, and fences.</summary>
+    AsyncCompute = 2048,
+    /// <summary>Pipelines kept through the shader cache, as the driver builds them.</summary>
+    PipelineCache = 4096,
+    /// <summary>Surfaces in scRGB or HDR10 where the display takes them.</summary>
+    Hdr = 8192,
 }
 
 [InlineArray((int)Format.Count)] public struct FormatSupports { private FormatSupport first; }
@@ -340,12 +410,33 @@ public enum CommandKind : uint
 {
     BeginPass, EndPass, SetPipeline, SetViewport, SetScissor, SetVertexBuffer, SetIndexBuffer,
     SetUniformBuffer, SetTexture, Draw, DrawIndexed, GenerateMips, Timestamp,
+    SetStorageBuffer, SetStorageTexture, SetBindless, Dispatch, DispatchIndirect, DrawIndirect, DrawIndexedIndirect,
+    DrawMesh, DrawMeshIndirect, Barrier,
 }
 
 /// <summary>
+/// What a resource shaders write is open to: Read by draws, dispatches, copies
+/// and indirect arguments, or Storage, bound for shaders to write. Every such
+/// resource starts in Read.
+/// </summary>
+public enum Access : uint { Read, Storage }
+
+/// <summary>What a barrier's handle is: a buffer, a texture, or nothing (every storage write so far).</summary>
+public enum BarrierOf : uint { Buffer, Texture, All }
+
+/// <summary>Where a list goes: the queue that draws, or one that dispatches beside it.</summary>
+public enum Queue { Graphics, Compute }
+
+// The arguments an indirect command reads from its buffer, each four bytes.
+public record struct DrawArguments(uint VertexCount, uint InstanceCount, uint FirstVertex, uint FirstInstance);
+public record struct DrawIndexedArguments(uint IndexCount, uint InstanceCount, uint FirstIndex, int BaseVertex, uint FirstInstance);
+public record struct DispatchArguments(uint X, uint Y, uint Z);
+
+/// <summary>
 /// One command, 48 bytes, as fx_rhi_record takes them. Slot: the vertex,
-/// uniform or texture slot, an index buffer's format, a timestamp's mark, a
-/// scissor's 1 (rect) or 0 (none). <see cref="CommandList"/> fills these.
+/// uniform, texture or storage slot, an index buffer's format, a timestamp's
+/// mark, a scissor's 1 (rect) or 0 (none), a barrier's <see cref="BarrierOf"/>.
+/// <see cref="CommandList"/> fills these.
 /// </summary>
 [StructLayout(LayoutKind.Explicit, Size = 48)]
 public unsafe struct Command
@@ -360,6 +451,20 @@ public unsafe struct Command
     [FieldOffset(28)] public uint Instances;
     [FieldOffset(32)] public uint First;
     [FieldOffset(36)] public int BaseVertex;
+    /// <summary>A dispatch's or mesh draw's workgroups.</summary>
+    [FieldOffset(24)] public uint X;
+    [FieldOffset(28)] public uint Y;
+    [FieldOffset(32)] public uint Z;
+    /// <summary>An indirect command's: Offset is where its first arguments are.</summary>
+    [FieldOffset(28)] public uint DrawCount;
+    [FieldOffset(32)] public uint Stride;
+    [FieldOffset(36)] public uint CountOffset;
+    [FieldOffset(40)] public ulong CountBuffer;
+    /// <summary>A storage texture's level.</summary>
+    [FieldOffset(24)] public uint Mip;
+    /// <summary>A barrier's access after it; Before is the core's.</summary>
+    [FieldOffset(24)] public Access After;
+    [FieldOffset(28)] public Access Before;
     [FieldOffset(24)] public Viewport Viewport;
     [FieldOffset(24)] public Rect Scissor;
     /// <summary>Copied by the core when recorded.</summary>

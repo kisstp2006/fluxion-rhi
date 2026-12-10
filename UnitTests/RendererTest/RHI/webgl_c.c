@@ -26,7 +26,7 @@ static fx_rhi_texture texture(fx_rhi_device *device, fx_rhi_format format, uint3
 }
 #define TARGET (FX_RHI_USAGE_SAMPLED | FX_RHI_USAGE_RENDER_TARGET)
 
-static const fx_rhi_shader_desc glsl_es = {.glsl_es = {"#version 300 es\nvoid main(){}", "#version 300 es\nvoid main(){}"}};
+static const fx_rhi_shader_desc glsl_es = {.glsl_es = {.vertex = "#version 300 es\nvoid main(){}", .fragment = "#version 300 es\nvoid main(){}"}};
 
 static fx_rhi_shader shader(fx_rhi_device *device) {
     fx_rhi_shader s;

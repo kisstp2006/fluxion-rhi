@@ -125,14 +125,14 @@ static bool scene_make(scene *s, fx_rhi_device *device) {
     TRY(fx_rhi_create_texture(device, &td, &s->target));
     fx_rhi_vertex_attribute attributes[] = {{0, FX_RHI_FLOAT3, 0, 0}, {1, FX_RHI_FLOAT4, 12, 0}};
     fx_rhi_vertex_buffer_layout layout = {sizeof(vertex), FX_RHI_PER_VERTEX};
-    fx_rhi_shader_desc plain_sd = {.glsl = {glsl_vertex, glsl_shaded},
-                                   .glsl_es = {glsl_es_vertex, glsl_es_shaded},
-                                   .hlsl = {hlsl_vertex, hlsl_shaded},
-                                   .spirv = {WORDS(spirv_vertex), WORDS(spirv_shaded)}};
-    fx_rhi_shader_desc look_sd = {.glsl = {glsl_vertex, glsl_look},
-                                  .glsl_es = {glsl_es_vertex, glsl_es_look},
-                                  .hlsl = {hlsl_vertex, hlsl_look},
-                                  .spirv = {WORDS(spirv_vertex), WORDS(spirv_look)}};
+    fx_rhi_shader_desc plain_sd = {.glsl = {.vertex = glsl_vertex, .fragment = glsl_shaded},
+                                   .glsl_es = {.vertex = glsl_es_vertex, .fragment = glsl_es_shaded},
+                                   .hlsl = {.vertex = hlsl_vertex, .fragment = hlsl_shaded},
+                                   .spirv = {.vertex = WORDS(spirv_vertex), .fragment = WORDS(spirv_shaded)}};
+    fx_rhi_shader_desc look_sd = {.glsl = {.vertex = glsl_vertex, .fragment = glsl_look},
+                                  .glsl_es = {.vertex = glsl_es_vertex, .fragment = glsl_es_look},
+                                  .hlsl = {.vertex = hlsl_vertex, .fragment = hlsl_look},
+                                  .spirv = {.vertex = WORDS(spirv_vertex), .fragment = WORDS(spirv_look)}};
     fx_rhi_shader plain_shader, look_shader;
     TRY(fx_rhi_create_shader(device, &plain_sd, &plain_shader));
     TRY(fx_rhi_create_shader(device, &look_sd, &look_shader));
@@ -334,7 +334,7 @@ static bool window_make(window_scene *s, fx_rhi_device *device) {
                               .width = WINDOW_WIDTH, .height = WINDOW_HEIGHT, .present_mode = FX_RHI_PRESENT_DISABLED};
     TRY(fx_rhi_create_surface(device, &sd, &s->surface));
 
-    fx_rhi_shader_desc shader_desc = {.hlsl = {hlsl_sprite_vertex, hlsl_sprite_pixel}};
+    fx_rhi_shader_desc shader_desc = {.hlsl = {.vertex = hlsl_sprite_vertex, .fragment = hlsl_sprite_pixel}};
     fx_rhi_shader shader;
     TRY(fx_rhi_create_shader(device, &shader_desc, &shader));
     fx_rhi_vertex_attribute attributes[] = {{0, FX_RHI_FLOAT2, 0, 0}, {1, FX_RHI_FLOAT4, 0, 1}, {2, FX_RHI_FLOAT4, 16, 1}};

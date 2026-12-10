@@ -84,13 +84,75 @@ void (fx_rhi_cmd_draw_indexed)(fx_rhi_device *device, uint32_t index_count, uint
 }
 void (fx_rhi_cmd_generate_mips)(fx_rhi_device *device, fx_rhi_texture texture) { fx_rhi__cmd_generate_mips(device, texture); }
 void (fx_rhi_cmd_timestamp)(fx_rhi_device *device, uint32_t mark) { fx_rhi__cmd_timestamp(device, mark); }
+void (fx_rhi_cmd_set_storage_buffer)(fx_rhi_device *device, uint32_t slot, fx_rhi_buffer buffer, uint32_t offset, uint32_t size) {
+    fx_rhi__cmd_set_storage_buffer(device, slot, buffer, offset, size);
+}
+void (fx_rhi_cmd_set_storage_texture)(fx_rhi_device *device, uint32_t slot, fx_rhi_texture texture, uint32_t mip) {
+    fx_rhi__cmd_set_storage_texture(device, slot, texture, mip);
+}
+void (fx_rhi_cmd_set_bindless)(fx_rhi_device *device, fx_rhi_bindless table) { fx_rhi__cmd_set_bindless(device, table); }
+void (fx_rhi_cmd_dispatch)(fx_rhi_device *device, uint32_t x, uint32_t y, uint32_t z) { fx_rhi__cmd_dispatch(device, x, y, z); }
+void (fx_rhi_cmd_dispatch_indirect)(fx_rhi_device *device, fx_rhi_buffer buffer, uint32_t offset) { fx_rhi__cmd_dispatch_indirect(device, buffer, offset); }
+void (fx_rhi_cmd_draw_indirect)(fx_rhi_device *device, fx_rhi_buffer buffer, uint32_t offset, uint32_t draw_count, uint32_t stride,
+                                fx_rhi_buffer count_buffer, uint32_t count_offset) {
+    fx_rhi__cmd_draw_indirect(device, buffer, offset, draw_count, stride, count_buffer, count_offset);
+}
+void (fx_rhi_cmd_draw_indexed_indirect)(fx_rhi_device *device, fx_rhi_buffer buffer, uint32_t offset, uint32_t draw_count, uint32_t stride,
+                                        fx_rhi_buffer count_buffer, uint32_t count_offset) {
+    fx_rhi__cmd_draw_indexed_indirect(device, buffer, offset, draw_count, stride, count_buffer, count_offset);
+}
+void (fx_rhi_cmd_draw_mesh)(fx_rhi_device *device, uint32_t x, uint32_t y, uint32_t z) { fx_rhi__cmd_draw_mesh(device, x, y, z); }
+void (fx_rhi_cmd_draw_mesh_indirect)(fx_rhi_device *device, fx_rhi_buffer buffer, uint32_t offset, uint32_t draw_count, uint32_t stride,
+                                     fx_rhi_buffer count_buffer, uint32_t count_offset) {
+    fx_rhi__cmd_draw_mesh_indirect(device, buffer, offset, draw_count, stride, count_buffer, count_offset);
+}
+void (fx_rhi_cmd_barrier_buffer)(fx_rhi_device *device, fx_rhi_buffer buffer, fx_rhi_access after) { fx_rhi__cmd_barrier_buffer(device, buffer, after); }
+void (fx_rhi_cmd_barrier_texture)(fx_rhi_device *device, fx_rhi_texture texture, fx_rhi_access after) { fx_rhi__cmd_barrier_texture(device, texture, after); }
+void (fx_rhi_cmd_barrier_all)(fx_rhi_device *device) { fx_rhi__cmd_barrier_all(device); }
 
-fx_rhi_result fx_rhi_submit(fx_rhi_device *device) {
+/* A fence is its queue in the top byte and the queue's value below. */
+enum { FENCE_QUEUE_SHIFT = 56 };
+#define FENCE_VALUE_MASK ((1ull << FENCE_QUEUE_SHIFT) - 1)
+
+static bool async(const fx_rhi_device *device) { return device->caps.features & FX_RHI_FEATURE_ASYNC_COMPUTE; }
+
+fx_rhi_result fx_rhi_submit_to(fx_rhi_device *device, fx_rhi_queue queue, fx_rhi_fence wait, fx_rhi_fence *done) {
     fx_rhi_result r;
+    uint64_t value = 0;
+    fx_rhi_queue wait_queue = (fx_rhi_queue)(wait.bits >> FENCE_QUEUE_SHIFT);
+    if (done) done->bits = 0;
     if (device->out_of_memory) r = fx_rhi__refuse(device, FX_RHI_OUT_OF_MEMORY, SIZE_MAX, "submit: the list ran out of memory while it was recorded");
-    else if ((r = fx_rhi__validate(device)) == FX_RHI_OK)
-        r = device->vt->submit(device->impl, device, device->list.commands, device->list.count, device->passes);
+    else if ((unsigned)queue > FX_RHI_QUEUE_COMPUTE || (unsigned)wait_queue > FX_RHI_QUEUE_COMPUTE) r = FX_RHI_REFUSE(device, "submit_to: no such queue");
+    else if ((queue != FX_RHI_QUEUE_GRAPHICS || wait.bits || done) && !async(device))
+        r = FX_RHI_LACKS(device, "submit_to: this device has one queue and no fences");
+    else if ((r = fx_rhi__validate(device, queue)) == FX_RHI_OK) {
+        if (queue == FX_RHI_QUEUE_GRAPHICS && !wait.bits && !done)
+            r = device->vt->submit(device->impl, device, device->list.commands, device->list.count, device->passes);
+        else
+            r = device->vt->submit_to(device->impl, device, device->list.commands, device->list.count, device->passes, queue, wait_queue,
+                                      wait.bits & FENCE_VALUE_MASK, &value);
+        if (r == FX_RHI_OK) fx_rhi__settle(device);
+        if (done && r == FX_RHI_OK) done->bits = (uint64_t)queue << FENCE_QUEUE_SHIFT | value;
+    }
     /* Emptied whether or not it was taken, so a refused frame does not poison the next. */
     fx_rhi_begin(device);
     return r;
+}
+
+fx_rhi_result fx_rhi_submit(fx_rhi_device *device) {
+    static const fx_rhi_fence none;
+    return fx_rhi_submit_to(device, FX_RHI_QUEUE_GRAPHICS, none, NULL);
+}
+
+bool fx_rhi_fence_reached(fx_rhi_device *device, fx_rhi_fence fence) {
+    if (!fence.bits) return true;
+    if (!async(device)) return false;
+    return device->vt->fence_reached(device->impl, (fx_rhi_queue)(fence.bits >> FENCE_QUEUE_SHIFT), fence.bits & FENCE_VALUE_MASK);
+}
+
+fx_rhi_result fx_rhi_wait_fence(fx_rhi_device *device, fx_rhi_fence fence) {
+    if (!fence.bits) return FX_RHI_OK;
+    if (!async(device)) return FX_RHI_LACKS(device, "wait_fence: this device has no fences");
+    if ((fence.bits >> FENCE_QUEUE_SHIFT) > FX_RHI_QUEUE_COMPUTE) return FX_RHI_REFUSE(device, "wait_fence: no such queue");
+    return device->vt->wait_fence(device->impl, (fx_rhi_queue)(fence.bits >> FENCE_QUEUE_SHIFT), fence.bits & FENCE_VALUE_MASK);
 }

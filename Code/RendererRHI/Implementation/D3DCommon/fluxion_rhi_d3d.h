@@ -25,8 +25,12 @@
 static const GUID fx_rhi_iid_texture2d = {0x6f15aaf2, 0xd208, 0x4e89, {0x9a, 0xb4, 0x48, 0x95, 0x35, 0xd3, 0x4f, 0x9c}};
 static const GUID fx_rhi_iid_context1 = {0xbb2c6faa, 0xb5fb, 0x4082, {0x8e, 0x6b, 0x38, 0x8b, 0x8c, 0xfa, 0x90, 0xe1}};
 static const GUID fx_rhi_iid_factory2 = {0x50c83a1c, 0xe072, 0x4c48, {0x87, 0xb0, 0x36, 0x30, 0xfa, 0x36, 0xa6, 0xd0}};
+static const GUID fx_rhi_iid_swap_chain3 = {0x94d99bdb, 0xf1f8, 0x4ab0, {0xb2, 0x36, 0x7d, 0xa0, 0x17, 0x0e, 0xda, 0xb1}};
+static const GUID fx_rhi_iid_output6 = {0x068346e8, 0xaaec, 0x4b84, {0xad, 0xd7, 0x13, 0x7f, 0x51, 0x3f, 0x77, 0xa1}};
 
 #define FX_RHI_D3D_UNIFORM_ALIGNMENT 256
+/* D3D12_RAW_UAV_SRV_BYTE_ALIGNMENT, which a raw view in 11 keeps too. */
+#define FX_RHI_D3D_STORAGE_ALIGNMENT 16
 
 /* ---- DXGI --------------------------------------------------------------- */
 
@@ -38,9 +42,9 @@ typedef struct fx_rhi_dxgi {
 
 fx_rhi_result fx_rhi_dxgi_open(fx_rhi_dxgi *dxgi, bool debug);
 void fx_rhi_dxgi_close(fx_rhi_dxgi *dxgi);
-/* The fastest card where a machine has two (by preference, Windows 10 1803
- * on), or NULL for the default. */
-IDXGIAdapter1 *fx_rhi_dxgi_preferred(fx_rhi_dxgi *dxgi);
+/* The card asked for where a machine has two (by preference, Windows 10
+ * 1803 on): the fastest or the one that saves power; NULL for the default. */
+IDXGIAdapter1 *fx_rhi_dxgi_preferred(fx_rhi_dxgi *dxgi, fx_rhi_adapter adapter);
 /* The card's name for the log line: adapter's, the first one's where NULL. */
 void fx_rhi_dxgi_name(fx_rhi_dxgi *dxgi, IDXGIAdapter1 *adapter, bool software, char out[128]);
 /* A flip-model swap chain of two RGBA8 buffers on hwnd, for device (11) or
@@ -48,6 +52,14 @@ void fx_rhi_dxgi_name(fx_rhi_dxgi *dxgi, IDXGIAdapter1 *adapter, bool software, 
 fx_rhi_result fx_rhi_dxgi_swap_chain(fx_rhi_dxgi *dxgi, IUnknown *device, uintptr_t hwnd, uint32_t width, uint32_t height,
                                      IDXGISwapChain1 **out, uint32_t *flags);
 fx_rhi_result fx_rhi_dxgi_present(IDXGISwapChain1 *chain, uint32_t flags, fx_rhi_present_mode mode);
+/* The colour spaces besides sRGB the chain presents in where it is now, a bit
+ * each; what a surface in a space is drawn in. */
+uint32_t fx_rhi_dxgi_color_spaces(IDXGISwapChain1 *chain);
+fx_rhi_format fx_rhi_dxgi_surface_format(fx_rhi_color_space space);
+/* The chain's buffers remade in the space's format, and the space said: the
+ * caller has let go of every buffer first. UNSUPPORTED, back in sRGB, where
+ * the chain does not present in it after all. */
+fx_rhi_result fx_rhi_dxgi_set_color_space(IDXGISwapChain1 *chain, uint32_t flags, fx_rhi_color_space space);
 
 /* ---- Formats and state -------------------------------------------------- */
 

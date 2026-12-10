@@ -401,7 +401,8 @@ static void a_texture_that_does_not_add_up_is_named(void) {
         {TEX(.dimension = FX_RHI_D3, .width = 8, .height = 8, .depth_or_layers = 8, .samples = 4, .usage = RT), "only a D2"},
         {TEX(.width = 8, .height = 8, .samples = 4, .mip_levels = 2, .usage = RT), "one mip level"},
         {TEX(.width = 99999, .height = 8), "max_texture_2d"},
-        {TEX(.width = 8, .height = 8, .usage = 4), "neither sampled"},
+        {TEX(.width = 8, .height = 8, .usage = 8), "no such usage"},
+        {TEX(.width = 8, .height = 8, .format = FX_RHI_DEPTH32_FLOAT, .usage = FX_RHI_USAGE_STORAGE), "storage texture"},
     };
     for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
         FX_CHECK(try_texture(device, cases[i].desc) == FX_RHI_INVALID_ARGUMENT);
@@ -715,6 +716,37 @@ static void a_long_list_grows_once(void) {
     fx_rhi_device_close(device);
 }
 
+/* The device that draws nothing has none of what lies beyond drawing, and
+ * says so: storage, dispatches, indirect and mesh draws, bindless tables, the
+ * compute queue and HDR. */
+static void beyond_drawing_is_unsupported(void) {
+    fx_rhi_device *device = nothing();
+    const fx_rhi_caps *caps = fx_rhi_device_caps(device);
+    FX_CHECK(caps->features < FX_RHI_FEATURE_COMPUTE && !caps->limits.max_storage_buffers && !caps->limits.max_bindless_textures);
+    fx_rhi_buffer buffer;
+    FX_CHECK(fx_rhi_create_buffer(device, &(fx_rhi_buffer_desc){.kind = FX_RHI_STORAGE_BUFFER, .size = 16}, &buffer) == FX_RHI_UNSUPPORTED);
+    FX_CHECK(fx_rhi_create_buffer(device, &(fx_rhi_buffer_desc){.kind = FX_RHI_VERTEX_BUFFER, .usage = FX_RHI_BUFFER_INDIRECT, .size = 16}, &buffer) == FX_RHI_UNSUPPORTED);
+    FX_CHECK(try_texture(device, TEX(.width = 8, .height = 8, .usage = FX_RHI_USAGE_STORAGE)) == FX_RHI_UNSUPPORTED);
+    fx_rhi_shader shader;
+    FX_CHECK(fx_rhi_create_shader(device, &(fx_rhi_shader_desc){.hlsl = {.compute = "[numthreads(1, 1, 1)] void main() {}"}}, &shader) == FX_RHI_UNSUPPORTED);
+    fx_rhi_bindless table;
+    FX_CHECK(fx_rhi_create_bindless(device, &(fx_rhi_bindless_desc){.textures = 1}, &table) == FX_RHI_UNSUPPORTED);
+    fx_rhi_begin(device);
+    fx_rhi_cmd_dispatch(device, 1, 1, 1);
+    FX_CHECK(fx_rhi_submit(device) == FX_RHI_UNSUPPORTED);
+    fx_rhi_fence done;
+    fx_rhi_begin(device);
+    FX_CHECK(fx_rhi_submit_to(device, FX_RHI_QUEUE_COMPUTE, (fx_rhi_fence){0}, &done) == FX_RHI_UNSUPPORTED && done.bits == 0);
+    fx_rhi_begin(device); /* one queue, no fences: the graphics queue without either is a plain submit */
+    FX_CHECK(fx_rhi_submit_to(device, FX_RHI_QUEUE_GRAPHICS, (fx_rhi_fence){0}, NULL) == FX_RHI_OK);
+    fx_rhi_surface surface;
+    FX_CHECK(fx_rhi_create_surface(device, &(fx_rhi_surface_desc){.width = 8, .height = 8, .color_space = FX_RHI_COLOR_SPACE_HDR10}, &surface) == FX_RHI_UNSUPPORTED);
+    FX_CHECK(fx_rhi_create_surface(device, &(fx_rhi_surface_desc){.width = 8, .height = 8}, &surface) == FX_RHI_OK);
+    FX_CHECK(fx_rhi_surface_color_spaces(device, surface) == 1u << FX_RHI_COLOR_SPACE_SRGB);
+    FX_CHECK(fx_rhi_set_color_space(device, surface, FX_RHI_COLOR_SPACE_SCRGB) == FX_RHI_UNSUPPORTED);
+    fx_rhi_device_close(device);
+}
+
 int main(void) {
     keeps_its_books();
     creation_refuses_what_no_backend_could_do();
@@ -738,5 +770,6 @@ int main(void) {
     formats_know_their_sizes();
     the_log_prints_without_a_c_library();
     a_long_list_grows_once();
+    beyond_drawing_is_unsupported();
     return fx_test_result("fluxion_rhi.h");
 }

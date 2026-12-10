@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: BSL-1.0 */
-/* Buffers (on the card or renamed in upload heap), textures (their views,
- * uploads and readback) and samplers. */
+/* Buffers (on the card or renamed in upload heap; storage ones read back),
+ * textures (their views, uploads and readback), samplers and bindless
+ * tables. */
 #include "fluxion_rhi_d3d12.h"
 
 /* ---- Buffers ------------------------------------------------------------ */
@@ -8,10 +9,30 @@
 static const D3D12_RESOURCE_STATES reading_of_kind[] = {
     D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER, D3D12_RESOURCE_STATE_INDEX_BUFFER, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER};
 
-/* Bound by the list being recorded: busy until its execute is done. */
+/* What a tracked buffer is in for its access, on the queue being recorded. */
+D3D12_RESOURCE_STATES fx_rhi__d3d12_wanted(const d3d12_device *d, const d3d12_buffer *b) {
+    if (b->access == FX_RHI_ACCESS_STORAGE) return D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+    return d->list_queue == D3D12_COMPUTE ? D3D12_READS_COMPUTE : D3D12_READS_GRAPHICS;
+}
+
+/* From the state the list being recorded left a tracked buffer in, or COMMON
+ * where it has not touched it yet: what it decayed to when its last list
+ * ended. */
+void fx_rhi__d3d12_move_buffer(d3d12_device *d, d3d12_buffer *b, D3D12_RESOURCE_STATES to) {
+    d3d12_held *held = &b->held[d->list_queue];
+    uint64_t list = d3d12_next(d, d->list_queue);
+    D3D12_RESOURCE_STATES from = held->list == list ? held->state : D3D12_RESOURCE_STATE_COMMON;
+    if (from != to) fx_rhi__d3d12_barrier(d, b->local, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, from, to);
+    *held = (d3d12_held){list, to};
+}
+
+/* Bound by the list being recorded: busy until its execute is done, and a
+ * tracked buffer in the state its access wants. */
 void fx_rhi__d3d12_use(d3d12_device *d, d3d12_buffer *b) {
-    if (b->current.busy == d->fence_value + 1) return;
-    b->current.busy = d->fence_value + 1;
+    if (b->tracked) fx_rhi__d3d12_move_buffer(d, b, fx_rhi__d3d12_wanted(d, b));
+    uint64_t next = d3d12_next(d, d->list_queue);
+    if (b->current.busy[d->list_queue] == next) return;
+    b->current.busy[d->list_queue] = next;
     if (d->used_count == d->used_capacity) {
         uint32_t capacity = d->used_capacity ? d->used_capacity * 2 : 64;
         d3d12_buffer **grown = realloc(d->used, capacity * sizeof *grown);
@@ -26,23 +47,32 @@ static fx_rhi_result new_version(d3d12_device *d, uint32_t size, d3d12_version *
     uint8_t *mapped;
     fx_rhi_result r = fx_rhi__d3d12_mapped_upload(d, size, &resource, &mapped);
     if (r) return r;
-    *out = (d3d12_version){resource, mapped, ID3D12Resource_GetGPUVirtualAddress(resource), 0};
+    *out = (d3d12_version){resource, mapped, ID3D12Resource_GetGPUVirtualAddress(resource), {0, 0}};
     return FX_RHI_OK;
 }
 
 /* Through the open list: a buffer a draw in it reads was promoted to what
- * the draw reads it as, one it does not has decayed to COMMON. */
+ * the draw reads it as, one it does not has decayed to COMMON; a tracked
+ * one is where its state says. */
 static fx_rhi_result copy_local(d3d12_device *d, d3d12_buffer *b, size_t offset, size_t size) {
     fx_rhi_result r = d->recording ? FX_RHI_OK : fx_rhi__d3d12_begin_recording(d);
     d3d12_staging s;
     if (!r) r = fx_rhi__d3d12_staging(d, size, 4, &s);
     if (r) return r;
     memcpy(s.mapped, b->shadow + offset, size);
-    D3D12_RESOURCE_STATES from = b->current.busy == d->fence_value + 1 ? b->reading : D3D12_RESOURCE_STATE_COMMON;
-    fx_rhi__d3d12_barrier(d, b->local, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, from, D3D12_RESOURCE_STATE_COPY_DEST);
-    ID3D12GraphicsCommandList_CopyBufferRegion(d->list, b->local, offset, s.resource, s.offset, size);
-    fx_rhi__d3d12_barrier(d, b->local, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COPY_DEST, b->reading);
-    b->current.busy = d->fence_value + 1;
+    uint64_t next = d3d12_next(d, D3D12_GRAPHICS);
+    if (b->tracked) {
+        fx_rhi__d3d12_move_buffer(d, b, D3D12_RESOURCE_STATE_COPY_DEST);
+        ID3D12GraphicsCommandList_CopyBufferRegion(d->list, b->local, offset, s.resource, s.offset, size);
+        fx_rhi__d3d12_move_buffer(d, b, fx_rhi__d3d12_wanted(d, b));
+    } else {
+        D3D12_RESOURCE_STATES from = b->current.busy[D3D12_GRAPHICS] == next ? b->reading : D3D12_RESOURCE_STATE_COMMON;
+        fx_rhi__d3d12_barrier(d, b->local, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, from, D3D12_RESOURCE_STATE_COPY_DEST);
+        ID3D12GraphicsCommandList_CopyBufferRegion(d->list, b->local, offset, s.resource, s.offset, size);
+        fx_rhi__d3d12_barrier(d, b->local, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COPY_DEST, b->reading);
+    }
+    b->current.busy[D3D12_GRAPHICS] = next;
+    d->uploaded = next;
     return FX_RHI_OK;
 }
 
@@ -58,19 +88,24 @@ static fx_rhi_result unsettle(d3d12_device *d, d3d12_buffer *b) {
     return FX_RHI_OK;
 }
 
+/* Whether both queues are done with a version, by what was last asked. */
+static bool idle(d3d12_device *d, const d3d12_version *v) {
+    return v->busy[D3D12_GRAPHICS] <= d->completed && fx_rhi__d3d12_compute_done(d, v->busy[D3D12_COMPUTE]);
+}
+
 /* In place where the GPU is done with it; else into a version it is done
  * with, or a new one, which starts as the CPU copy. */
 static fx_rhi_result write_version(d3d12_device *d, d3d12_buffer *b, size_t offset, size_t size) {
-    if (b->current.busy > d->completed) {
+    if (b->current.busy[D3D12_GRAPHICS] > d->completed) {
         uint64_t now = ID3D12Fence_GetCompletedValue(d->fence);
         if (now > d->completed) d->completed = now;
     }
-    if (b->current.busy <= d->completed) {
+    if (idle(d, &b->current)) {
         memcpy(b->current.mapped + offset, b->shadow + offset, size);
         return FX_RHI_OK;
     }
     uint32_t i = 0;
-    while (i < b->spare_count && b->spare[i].busy > d->completed) i++;
+    while (i < b->spare_count && !idle(d, &b->spare[i])) i++;
     d3d12_version next;
     if (i < b->spare_count) {
         next = b->spare[i];
@@ -100,14 +135,20 @@ static void release_buffer(d3d12_device *d, d3d12_buffer *b) {
 }
 
 fx_rhi_result fx_rhi__d3d12_create_buffer(void *impl, const fx_rhi_buffer_desc *desc, void **native) {
+    enum { CBV_BLOCK = 256, WORD = 4 };
     d3d12_device *d = impl;
-    bool upload = desc->dynamic || desc->kind == FX_RHI_UNIFORM_BUFFER;
-    /* Whole 256-byte blocks: what a root CBV's address is aligned to. */
-    size_t size = desc->kind == FX_RHI_UNIFORM_BUFFER ? (desc->size + 255) & ~(size_t)255 : desc->size;
+    /* Shaders write only the card's memory. */
+    bool storage = desc->usage & FX_RHI_BUFFER_STORAGE;
+    bool upload = (desc->dynamic || desc->kind == FX_RHI_UNIFORM_BUFFER) && !storage;
+    /* Whole 256-byte blocks: what a root CBV's address is aligned to; whole
+     * words: what a raw view reads. */
+    size_t block = desc->kind == FX_RHI_UNIFORM_BUFFER ? CBV_BLOCK : storage ? WORD : 1;
+    size_t size = (desc->size + block - 1) / block * block;
     d3d12_buffer *b = calloc(1, sizeof *b);
     if (!b) return FX_RHI_OUT_OF_MEMORY;
     if (!(b->shadow = calloc(1, size ? size : 1))) return free(b), FX_RHI_OUT_OF_MEMORY;
     b->size = (uint32_t)size, b->reading = reading_of_kind[desc->kind];
+    b->storage = storage, b->tracked = !upload && (desc->usage & (FX_RHI_BUFFER_STORAGE | FX_RHI_BUFFER_INDIRECT));
     size_t initial = desc->data ? (desc->data_size < size ? desc->data_size : size) : 0;
     if (initial) memcpy(b->shadow, desc->data, initial);
     b->written = initial;
@@ -116,9 +157,10 @@ fx_rhi_result fx_rhi__d3d12_create_buffer(void *impl, const fx_rhi_buffer_desc *
         r = new_version(d, b->size, &b->current);
         if (!r) memcpy(b->current.mapped, b->shadow, initial);
     } else {
-        r = fx_rhi__d3d12_committed_buffer(d, D3D12_HEAP_TYPE_DEFAULT, size, D3D12_RESOURCE_STATE_COMMON, &b->local);
+        D3D12_RESOURCE_FLAGS flags = storage ? D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS : D3D12_RESOURCE_FLAG_NONE;
+        r = fx_rhi__d3d12_committed_buffer(d, D3D12_HEAP_TYPE_DEFAULT, size, flags, D3D12_RESOURCE_STATE_COMMON, &b->local);
         if (!r) {
-            b->current = (d3d12_version){b->local, NULL, ID3D12Resource_GetGPUVirtualAddress(b->local), 0};
+            b->current = (d3d12_version){b->local, NULL, ID3D12Resource_GetGPUVirtualAddress(b->local), {0, 0}};
             if (initial) r = copy_local(d, b, 0, initial);
         }
     }
@@ -138,7 +180,31 @@ fx_rhi_result fx_rhi__d3d12_update_buffer(void *impl, void *native, size_t offse
     memcpy(b->shadow + offset, bytes, size);
     if (offset + size > b->written) b->written = offset + size;
     if (!b->local) return write_version(d, b, offset, size);
-    return ++b->rewrites < D3D12_RESTLESS ? copy_local(d, b, offset, size) : unsettle(d, b);
+    /* A tracked buffer stays on the card: its states are said there. */
+    return ++b->rewrites < D3D12_RESTLESS || b->tracked ? copy_local(d, b, offset, size) : unsettle(d, b);
+}
+
+/* Only shaders write a storage buffer: any other is as the CPU wrote it. One
+ * is copied into the kept landing buffer by the open list, executed and
+ * waited for. */
+fx_rhi_result fx_rhi__d3d12_read_buffer(void *impl, void *native, size_t offset, void *out, size_t size) {
+    d3d12_device *d = impl;
+    d3d12_buffer *b = native;
+    if (!b->storage) return memcpy(out, b->shadow + offset, size), FX_RHI_OK;
+    fx_rhi_result r = fx_rhi__d3d12_land(d, size);
+    if (!r && !d->recording) r = fx_rhi__d3d12_begin_recording(d);
+    if (r) return r;
+    D3D12_RESOURCE_STATES rest = fx_rhi__d3d12_wanted(d, b);
+    fx_rhi__d3d12_move_buffer(d, b, rest & D3D12_RESOURCE_STATE_COPY_SOURCE ? rest : D3D12_RESOURCE_STATE_COPY_SOURCE);
+    ID3D12GraphicsCommandList_CopyBufferRegion(d->list, d->landing, 0, b->local, offset, size);
+    fx_rhi__d3d12_move_buffer(d, b, rest);
+    if ((r = fx_rhi__d3d12_execute(d)) || (r = fx_rhi__d3d12_wait_for(d, d->fence_value))) return r;
+    D3D12_RANGE range = {0, size}, none = {0, 0};
+    uint8_t *mapped;
+    if (FAILED(ID3D12Resource_Map(d->landing, 0, &range, (void **)&mapped))) return FX_RHI_FAILED;
+    memcpy(out, mapped, size);
+    ID3D12Resource_Unmap(d->landing, 0, &none);
+    return FX_RHI_OK;
 }
 
 /* ---- Textures ----------------------------------------------------------- */
@@ -277,6 +343,7 @@ fx_rhi_result fx_rhi__d3d12_create_texture(void *impl, const fx_rhi_texture_desc
         t->rest = t->readable ? D3D12_SAMPLED : D3D12_RESOURCE_STATE_DEPTH_WRITE;
     } else {
         if (drawn) flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+        if (desc->usage & FX_RHI_USAGE_STORAGE) flags |= D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
         memcpy(clear.Color, desc->clear_color, sizeof clear.Color);
         t->rest = multisampled ? D3D12_RESOURCE_STATE_RENDER_TARGET : D3D12_SAMPLED;
     }
@@ -284,7 +351,8 @@ fx_rhi_result fx_rhi__d3d12_create_texture(void *impl, const fx_rhi_texture_desc
     D3D12_HEAP_PROPERTIES hp = {D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1, 1};
     D3D12_RESOURCE_DESC rd = {t->volume ? D3D12_RESOURCE_DIMENSION_TEXTURE3D : D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0, desc->width, desc->height,
                               (UINT16)desc->depth_or_layers, (UINT16)desc->mip_levels, format, {desc->samples, 0}, D3D12_TEXTURE_LAYOUT_UNKNOWN, flags};
-    HRESULT hr = ID3D12Device_CreateCommittedResource(d->device, &hp, D3D12_HEAP_FLAG_NONE, &rd, t->state, flags ? &clear : NULL,
+    bool cleared = flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL);
+    HRESULT hr = ID3D12Device_CreateCommittedResource(d->device, &hp, D3D12_HEAP_FLAG_NONE, &rd, t->state, cleared ? &clear : NULL,
                                                       &fx_rhi_iid_d3d12_resource, (void **)&t->resource);
     if (FAILED(hr)) {
         free(t);
@@ -315,14 +383,8 @@ fx_rhi_result fx_rhi__d3d12_read_texture(void *impl, void *native, const fx_rhi_
     uint32_t w = fx_rhi_mip_extent(t->width, sub.mip), h = fx_rhi_mip_extent(t->height, sub.mip);
     UINT pitch = fx_rhi_d3d_round_up((uint32_t)fx_rhi_format_row_bytes(t->format, w), D3D12_TEXTURE_DATA_PITCH_ALIGNMENT);
     uint64_t size = (uint64_t)pitch * h;
-    fx_rhi_result r;
-    if (size > d->landing_size) {
-        ID3D12Resource *landing;
-        if ((r = fx_rhi__d3d12_committed_buffer(d, D3D12_HEAP_TYPE_READBACK, size, D3D12_RESOURCE_STATE_COPY_DEST, &landing))) return r;
-        fx_rhi__d3d12_bury(d, d->landing);
-        d->landing = landing, d->landing_size = size;
-    }
-    if (!d->recording && (r = fx_rhi__d3d12_begin_recording(d))) return r;
+    fx_rhi_result r = fx_rhi__d3d12_land(d, size);
+    if (r || (!d->recording && (r = fx_rhi__d3d12_begin_recording(d)))) return r;
     fx_rhi__d3d12_transition(d, t, D3D12_RESOURCE_STATE_COPY_SOURCE);
     D3D12_TEXTURE_COPY_LOCATION dst = {d->landing, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, .PlacedFootprint = {0, {t->view, w, h, 1, pitch}}};
     D3D12_TEXTURE_COPY_LOCATION src = {t->resource, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, .SubresourceIndex = d3d12_subresource(t, sub.mip, sub.layer)};
@@ -370,4 +432,79 @@ void fx_rhi__d3d12_destroy_sampler(void *impl, void *native) {
     d3d12_sampler *s = native;
     fx_rhi__d3d12_give(&d->sampler_slots, s->index);
     free(s);
+}
+
+/* ---- Bindless tables ---------------------------------------------------- */
+
+/* The first run of count free in a region, its tables kept in order. */
+static bool take_span(d3d12_spans *spans, uint32_t count, uint32_t *first) {
+    if (spans->count == D3D12_TABLES) return false;
+    uint32_t at = 0, i = 0;
+    for (; i < spans->count && spans->used[i].first - at < count; i++) at = spans->used[i].first + spans->used[i].count;
+    if (at + count > spans->limit) return false;
+    memmove(&spans->used[i + 1], &spans->used[i], (spans->count - i) * sizeof spans->used[0]);
+    spans->used[i] = (d3d12_span){at, count};
+    spans->count++;
+    return *first = at, true;
+}
+
+static void give_span(d3d12_spans *spans, uint32_t first) {
+    for (uint32_t i = 0; i < spans->count; i++) {
+        if (spans->used[i].first != first) continue;
+        memmove(&spans->used[i], &spans->used[i + 1], (spans->count - i - 1) * sizeof spans->used[0]);
+        spans->count--;
+        return;
+    }
+}
+
+/* Where a table's index is in the visible heaps, past the rings. */
+static D3D12_CPU_DESCRIPTOR_HANDLE bindless_texture_at(d3d12_device *d, uint32_t index) {
+    return d3d12_at(d->ring_srv_cpu, D3D12_VISIBLE_BINDLESS + index, d->srv_step);
+}
+static D3D12_CPU_DESCRIPTOR_HANDLE bindless_sampler_at(d3d12_device *d, uint32_t index) {
+    return d3d12_at(d->ring_sampler_cpu, D3D12_RING_SAMPLERS * D3D12_SLOTS + index, d->sampler_step);
+}
+
+/* Every index reads nothing, with a plain sampler, until it is written. */
+fx_rhi_result fx_rhi__d3d12_create_bindless(void *impl, const fx_rhi_bindless_desc *desc, void **native) {
+    d3d12_device *d = impl;
+    d3d12_bindless *t = calloc(1, sizeof *t);
+    if (!t) return FX_RHI_OUT_OF_MEMORY;
+    t->textures = desc->textures, t->samplers = desc->samplers;
+    if ((t->textures && !take_span(&d->bindless_textures, t->textures, &t->texture_first)) ||
+        (t->samplers && !take_span(&d->bindless_samplers, t->samplers, &t->sampler_first))) {
+        fx_rhi__d3d12_destroy_bindless(d, t);
+        return FX_RHI_OUT_OF_MEMORY;
+    }
+    D3D12_CPU_DESCRIPTOR_HANDLE plain = d3d12_at(d->sampler_start, D3D12_PLAIN_SAMPLER, d->sampler_step);
+    for (uint32_t i = 0; i < t->textures; i++)
+        ID3D12Device_CopyDescriptorsSimple(d->device, 1, bindless_texture_at(d, t->texture_first + i), d->srv_start, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    for (uint32_t i = 0; i < t->samplers; i++)
+        ID3D12Device_CopyDescriptorsSimple(d->device, 1, bindless_sampler_at(d, t->sampler_first + i), plain, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
+    *native = t;
+    return FX_RHI_OK;
+}
+
+void fx_rhi__d3d12_destroy_bindless(void *impl, void *native) {
+    d3d12_device *d = impl;
+    d3d12_bindless *t = native;
+    if (t->textures) give_span(&d->bindless_textures, t->texture_first);
+    if (t->samplers) give_span(&d->bindless_samplers, t->sampler_first);
+    free(t);
+}
+
+fx_rhi_result fx_rhi__d3d12_bindless_texture(void *impl, void *table, uint32_t index, void *texture) {
+    d3d12_device *d = impl;
+    const d3d12_bindless *t = table;
+    D3D12_CPU_DESCRIPTOR_HANDLE view = texture ? ((d3d12_texture *)texture)->srv : d->srv_start;
+    ID3D12Device_CopyDescriptorsSimple(d->device, 1, bindless_texture_at(d, t->texture_first + index), view, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    return FX_RHI_OK;
+}
+
+fx_rhi_result fx_rhi__d3d12_bindless_sampler(void *impl, void *table, uint32_t index, void *sampler) {
+    d3d12_device *d = impl;
+    const d3d12_bindless *t = table;
+    ID3D12Device_CopyDescriptorsSimple(d->device, 1, bindless_sampler_at(d, t->sampler_first + index), ((d3d12_sampler *)sampler)->cpu,
+                                       D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
+    return FX_RHI_OK;
 }

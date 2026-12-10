@@ -8,6 +8,11 @@
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
   </PropertyGroup>
   <ItemGroup>
+    <!-- The test shaders, by file name. -->
+    <EmbeddedResource Include="../../../../Data/Base/Shaders/Tests/*.hlsl;../../../../Data/Base/Shaders/Tests/*.spv;../../../../Data/Base/Shaders/Tests/*.dxil"
+                      LogicalName="%(Filename)%(Extension)" />
+  </ItemGroup>
+  <ItemGroup>
     <ProjectReference Include="../../../../Code/RendererRHI/Managed/Fluxion.Rhi/Fluxion.Rhi.csproj" />
   </ItemGroup>
 </Project>

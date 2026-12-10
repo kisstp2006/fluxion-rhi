@@ -1,0 +1,603 @@
+// SPDX-License-Identifier: BSL-1.0
+// The C# layer beyond drawing, on each Direct3D and Vulkan card this machine
+// has: dispatches and storage, indirect and mesh draws, bindless tables, the
+// compute queue, the pipeline cache and HDR surfaces, each read back where the
+// caps say the device has it and refused where they say it has not. The
+// shaders are the files in Data/Base/Shaders/Tests, embedded.
+using System.Reflection;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using System.Text;
+using Fluxion.Rhi;
+
+static unsafe partial class Program
+{
+    const uint Side = 64;              // the targets drawn into
+    const uint Columns = 4;            // columns-mesh's, and the vertex columns', across Side
+    const uint ColumnWidth = Side / Columns;
+    const uint Group = 64;             // the threads of fill's and scale's workgroups
+    const uint RampSide = 16;          // ramp's level, 8x8 groups of it
+    const uint RampGroups = RampSide / 8;
+    const uint Bias = 7;               // fill's uniform
+    const byte White = 0xFF;
+    const uint PopupWindow = 0x8000_0000;
+
+    static readonly byte[] pixels = new byte[Side * Side * 4];
+
+    static byte[] Bytes(string file)
+    {
+        using Stream stream = Assembly.GetExecutingAssembly().GetManifestResourceStream(file) ?? throw new FileNotFoundException(file);
+        var bytes = new byte[stream.Length];
+        stream.ReadExactly(bytes);
+        return bytes;
+    }
+
+    static string Hlsl(string name) => Encoding.UTF8.GetString(Bytes(name + ".hlsl"));
+    static uint[] Spirv(string name) => MemoryMarshal.Cast<byte, uint>(Bytes(name + ".spv")).ToArray();
+    static byte[] Dxil(string name) => Bytes(name + ".dxil");
+
+    static bool Has(Device device, Features feature) => (device.Caps.Features & feature) != 0;
+
+    static Pipeline ComputePipeline(Device device, string name)
+    {
+        Shader shader = device.CreateShader(new ShaderSources { HlslCompute = Hlsl(name), SpirvCompute = Spirv(name), Label = name });
+        Pipeline pipeline = device.CreateComputePipeline(shader, name);
+        device.Destroy(shader); // the pipeline keeps what it needs
+        return pipeline;
+    }
+
+    /// <summary>One RGBA8 target; no vertex buffers, or with positions a float2 from slot 0.</summary>
+    static Pipeline DrawPipeline(Device device, ShaderSources sources, bool positions = false)
+    {
+        Shader shader = device.CreateShader(sources);
+        Pipeline pipeline = device.CreatePipeline(new PipelineSetup
+        {
+            Shader = shader,
+            Attributes = positions ? [new VertexAttribute(0, VertexFormat.Float2)] : [],
+            Buffers = positions ? [new VertexBufferLayout(8)] : [],
+            ColorFormats = [Format.Rgba8Unorm],
+        });
+        device.Destroy(shader);
+        return pipeline;
+    }
+
+    static GpuBuffer Storage(Device device, uint size, BufferUsage usage = BufferUsage.None) =>
+        device.CreateBuffer(BufferKind.Storage, size, usage: usage);
+
+    static GpuBuffer Storage<T>(Device device, ReadOnlySpan<T> data, BufferUsage usage = BufferUsage.None) where T : unmanaged =>
+        device.CreateBuffer(BufferKind.Storage, data, usage: usage);
+
+    static Texture Target(Device device) =>
+        device.CreateTexture(new TextureDesc { Width = Side, Height = Side, Format = Format.Rgba8Unorm, Usage = Usage.RenderTarget | Usage.Sampled });
+
+    static uint ReadWord(Device device, GpuBuffer buffer, uint offset = 0)
+    {
+        Span<uint> word = [0xDEAD_BEEF];
+        device.ReadBuffer(buffer, offset, word);
+        return word[0];
+    }
+
+    static ReadOnlySpan<byte> Pixel(uint x, uint y, uint width = Side) => pixels.AsSpan((int)((y * width + x) * 4), 4);
+
+    /// <summary>A bit per column of the target drawn white, halfway down.</summary>
+    static uint WhiteColumns(Device device, Texture texture)
+    {
+        device.ReadTexture(texture, pixels);
+        uint bits = 0;
+        for (uint column = 0; column < Columns; column++)
+        {
+            ReadOnlySpan<byte> at = Pixel(column * ColumnWidth + ColumnWidth / 2, Side / 2);
+            if (at[0] == White && at[1] == White && at[2] == White) bits |= 1u << (int)column;
+        }
+        return bits;
+    }
+
+    // ---- Compute -------------------------------------------------------------
+
+    /// <summary>Two groups store index * 3 + bias and count themselves with an atomic.</summary>
+    static void ADispatchFillsABuffer(Device device, CommandList list)
+    {
+        const uint Groups = 2, Filled = Groups * Group;
+        Pipeline fill = ComputePipeline(device, "fill");
+        GpuBuffer values = Storage(device, Filled * 4), counter = Storage<uint>(device, [0, 0, 0, 0]);
+        GpuBuffer look = device.CreateBuffer<uint>(BufferKind.Uniform, [Bias, 0, 0, 0]);
+        list.Clear();
+        list.Barrier(values, Access.Storage);
+        list.Barrier(counter, Access.Storage);
+        list.SetPipeline(fill);
+        list.SetUniformBuffer(0, look);
+        list.SetStorageBuffer(0, values);
+        list.SetStorageBuffer(1, counter);
+        list.Dispatch(Groups);
+        list.Barrier(values, Access.Read);
+        list.Barrier(counter, Access.Read);
+        device.Submit(list);
+        Span<uint> got = stackalloc uint[(int)Filled];
+        device.ReadBuffer(values, 0, got);
+        bool right = true;
+        for (int i = 0; i < got.Length; i++) right &= got[i] == i * 3 + Bias;
+        Check(right && ReadWord(device, counter) == Filled, "a dispatch fills a buffer and counts with an atomic");
+
+        // A write to a buffer still in Read is refused, and so is a dispatch inside a pass.
+        list.Clear();
+        list.SetPipeline(fill);
+        list.SetStorageBuffer(0, values);
+        list.SetStorageBuffer(1, counter);
+        list.Dispatch(1);
+        Check(Fails(() => device.Submit(list)) == Result.InvalidArgument, "a write to a buffer in Read");
+
+        device.Destroy(values);
+        device.Destroy(counter);
+        device.Destroy(look);
+        device.Destroy(fill);
+    }
+
+    /// <summary>ramp writes a level as a storage texture, read back as pixels.</summary>
+    static void ADispatchWritesATexture(Device device, CommandList list)
+    {
+        ref readonly Caps caps = ref device.Caps;
+        if (caps.Limits.MaxStorageTextures == 0 || (caps.Formats[(int)Format.Rgba8Unorm].Flags & FormatFlags.Storage) == 0) return;
+        Pipeline ramp = ComputePipeline(device, "ramp");
+        Texture image = device.CreateTexture(new TextureDesc { Width = RampSide, Height = RampSide, Format = Format.Rgba8Unorm, Usage = Usage.Storage | Usage.Sampled });
+        list.Clear();
+        list.Barrier(image, Access.Storage);
+        list.SetPipeline(ramp);
+        list.SetStorageTexture(0, image);
+        list.Dispatch(RampGroups, RampGroups);
+        list.Barrier(image, Access.Read);
+        device.Submit(list);
+        device.ReadTexture(image, pixels.AsSpan(0, (int)(RampSide * RampSide * 4)));
+        ReadOnlySpan<byte> right = Pixel(RampSide - 1, 0, RampSide), low = Pixel(0, RampSide - 1, RampSide);
+        Check(right[0] == White && right[1] == 0 && right[3] == White && low[0] == 0 && low[1] == White, "a dispatch writes a texture");
+        device.Destroy(image);
+        device.Destroy(ramp);
+    }
+
+    /// <summary>count-pixel counts the pixels of a full-screen triangle into storage bound inside the pass.</summary>
+    static void ADrawWritesStorage(Device device, CommandList list)
+    {
+        Texture texture = Target(device);
+        GpuBuffer counter = Storage<uint>(device, [0, 0, 0, 0]);
+        list.Clear();
+        if (Has(device, Features.GraphicsStorage))
+        {
+            Pipeline count = DrawPipeline(device, new ShaderSources
+            {
+                HlslVertex = Hlsl("fullscreen-vertex"), HlslFragment = Hlsl("count-pixel"),
+                SpirvVertex = Spirv("fullscreen-vertex"), SpirvFragment = Spirv("count-pixel"),
+            });
+            list.Barrier(counter, Access.Storage);
+            list.BeginPass(PassDesc.To(texture));
+            list.SetPipeline(count);
+            list.SetStorageBuffer(0, counter);
+            list.Draw(3);
+            list.EndPass();
+            list.Barrier(counter, Access.Read);
+            device.Submit(list);
+            Check(ReadWord(device, counter) == Side * Side, "a draw counts its pixels into storage");
+            device.Destroy(count);
+        }
+        else
+        {
+            list.BeginPass(PassDesc.To(texture));
+            list.SetStorageBuffer(0, counter);
+            list.EndPass();
+            Check(Fails(() => device.Submit(list)) == Result.Unsupported, "storage in a draw, refused");
+        }
+        device.Destroy(counter);
+        device.Destroy(texture);
+    }
+
+    // ---- Indirect ------------------------------------------------------------
+
+    /// <summary>Six vertices a column, the columns one after another: a draw's first vertex picks its column.</summary>
+    static GpuBuffer ColumnsOf(Device device)
+    {
+        const int Corners = 6;
+        ReadOnlySpan<float> corners = [0, 0, 1, 0, 0, 1, 1, 0, 1, 1, 0, 1];
+        Span<float> positions = stackalloc float[(int)Columns * Corners * 2];
+        for (int column = 0; column < Columns; column++)
+            for (int corner = 0; corner < Corners; corner++)
+            {
+                positions[(column * Corners + corner) * 2] = (column + corners[corner * 2]) / Columns * 2.0f - 1.0f;
+                positions[(column * Corners + corner) * 2 + 1] = corners[corner * 2 + 1] * 2.0f - 1.0f;
+            }
+        return device.CreateBuffer<float>(BufferKind.Vertex, positions);
+    }
+
+    /// <summary>
+    /// arguments writes four draws (a column each), a count of two and a
+    /// dispatch of three groups: drawn all, as many as the count says, from
+    /// arguments the CPU wrote by index, and dispatched.
+    /// </summary>
+    static void IndirectCommandsReadTheirArguments(Device device, CommandList list)
+    {
+        uint drawBytes = (uint)Unsafe.SizeOf<DrawArguments>();
+        const uint IndexedGroups = 3;
+        GpuBuffer typed = device.CreateBuffer<DrawIndexedArguments>(BufferKind.Vertex, [new(6, 1, 12, 0, 0)], usage: BufferUsage.Indirect); // column 2
+        list.Clear();
+        if (!Has(device, Features.Indirect))
+        {
+            list.DrawIndirect(typed);
+            Check(Fails(() => device.Submit(list)) != Result.Ok, "an indirect draw, refused");
+            device.Destroy(typed);
+            return;
+        }
+        Pipeline arguments = ComputePipeline(device, "arguments"), fill = ComputePipeline(device, "fill");
+        Pipeline columns = DrawPipeline(device, new ShaderSources
+        {
+            HlslVertex = Hlsl("position-vertex"), HlslFragment = Hlsl("white-pixel"),
+            SpirvVertex = Spirv("position-vertex"), SpirvFragment = Spirv("white-pixel"),
+        }, positions: true);
+        Texture texture = Target(device);
+        GpuBuffer corners = ColumnsOf(device);
+        GpuBuffer draws = Storage(device, Columns * drawBytes, BufferUsage.Indirect), count = Storage(device, 4, BufferUsage.Indirect);
+        GpuBuffer dispatch = Storage<DispatchArguments>(device, [default], BufferUsage.Indirect);
+        GpuBuffer values = Storage(device, IndexedGroups * Group * 4), counter = Storage<uint>(device, [0, 0, 0, 0]);
+        GpuBuffer look = device.CreateBuffer<uint>(BufferKind.Uniform, [0, 0, 0, 0]);
+        Span<ushort> indices = stackalloc ushort[(int)Columns * 6];
+        for (int i = 0; i < indices.Length; i++) indices[i] = (ushort)i;
+        GpuBuffer index = device.CreateBuffer<ushort>(BufferKind.Index, indices);
+
+        list.Barrier(draws, Access.Storage);
+        list.Barrier(count, Access.Storage);
+        list.Barrier(dispatch, Access.Storage);
+        list.SetPipeline(arguments);
+        list.SetStorageBuffer(0, draws);
+        list.SetStorageBuffer(1, count);
+        list.SetStorageBuffer(2, dispatch);
+        list.Dispatch(1);
+        list.Barrier(draws, Access.Read);
+        list.Barrier(count, Access.Read);
+        list.Barrier(dispatch, Access.Read);
+        list.BeginPass(PassDesc.To(texture));
+        list.SetPipeline(columns);
+        list.SetVertexBuffer(0, corners);
+        list.DrawIndirect(draws, 0, Columns, drawBytes);
+        list.EndPass();
+        device.Submit(list);
+        Check(WhiteColumns(device, texture) == 0xF, "draws a dispatch wrote");
+
+        list.Clear();
+        list.BeginPass(PassDesc.To(texture));
+        list.SetPipeline(columns);
+        list.SetVertexBuffer(0, corners);
+        list.DrawIndirect(draws, 0, Columns, drawBytes, count);
+        list.EndPass();
+        if (Has(device, Features.IndirectCount))
+        {
+            device.Submit(list);
+            Check(WhiteColumns(device, texture) == 0x3, "as many draws as the count buffer says");
+        }
+        else
+        {
+            Check(Fails(() => device.Submit(list)) == Result.Unsupported, "a count buffer, refused");
+        }
+
+        list.Clear();
+        list.BeginPass(PassDesc.To(texture));
+        list.SetPipeline(columns);
+        list.SetVertexBuffer(0, corners);
+        list.SetIndexBuffer(index);
+        list.DrawIndexedIndirect(typed);
+        list.EndPass();
+        device.Submit(list);
+        Check(WhiteColumns(device, texture) == 0x4, "an indexed draw the CPU wrote");
+
+        list.Clear();
+        list.Barrier(values, Access.Storage);
+        list.Barrier(counter, Access.Storage);
+        list.SetPipeline(fill);
+        list.SetUniformBuffer(0, look);
+        list.SetStorageBuffer(0, values);
+        list.SetStorageBuffer(1, counter);
+        list.DispatchIndirect(dispatch);
+        list.Barrier(counter, Access.Read);
+        device.Submit(list);
+        Check(ReadWord(device, counter) == IndexedGroups * Group, "a dispatch of the groups a buffer says");
+
+        foreach (GpuBuffer buffer in (ReadOnlySpan<GpuBuffer>)[typed, corners, draws, count, dispatch, values, counter, look, index]) device.Destroy(buffer);
+        device.Destroy(arguments);
+        device.Destroy(fill);
+        device.Destroy(columns);
+        device.Destroy(texture);
+    }
+
+    // ---- Mesh shaders --------------------------------------------------------
+
+    /// <summary>columns-mesh draws a column a workgroup; behind columns-task, two from the third on; and indirectly.</summary>
+    static void MeshletsDraw(Device device, CommandList list)
+    {
+        var mesh = new ShaderSources
+        {
+            SpirvFragment = Spirv("white-pixel"), SpirvMesh = Spirv("columns-mesh"),
+            DxilFragment = Dxil("white-pixel"), DxilMesh = Dxil("columns-mesh"),
+        };
+        if (!Has(device, Features.MeshShaders))
+        {
+            Check(Fails(() => device.CreateShader(mesh)) == Result.Unsupported, "mesh shaders, refused");
+            return;
+        }
+        Pipeline plain = DrawPipeline(device, mesh);
+        Pipeline behind = DrawPipeline(device, new ShaderSources
+        {
+            SpirvFragment = Spirv("white-pixel"), SpirvTask = Spirv("columns-task"), SpirvMesh = Spirv("columns-mesh-task"),
+            DxilFragment = Dxil("white-pixel"), DxilTask = Dxil("columns-task"), DxilMesh = Dxil("columns-mesh-task"),
+        });
+        Texture texture = Target(device);
+        GpuBuffer groups = device.CreateBuffer<DispatchArguments>(BufferKind.Vertex, [new(2, 1, 1)], usage: BufferUsage.Indirect);
+        (Pipeline Pipeline, Action<CommandList> Draw, uint Columns, string What)[] draws =
+        [
+            (plain, l => l.DrawMesh(Columns), 0xF, "a column a workgroup"),
+            (behind, l => l.DrawMesh(1), 0xC, "behind a task shader"),
+            (plain, l => l.DrawMeshIndirect(groups), 0x3, "as many groups as a buffer says"),
+        ];
+        foreach (var (pipeline, draw, columns, what) in draws)
+        {
+            list.Clear();
+            list.BeginPass(PassDesc.To(texture));
+            list.SetPipeline(pipeline);
+            draw(list);
+            list.EndPass();
+            device.Submit(list);
+            Check(WhiteColumns(device, texture) == columns, "meshlets: " + what);
+        }
+        device.Destroy(groups);
+        device.Destroy(texture);
+        device.Destroy(plain);
+        device.Destroy(behind);
+    }
+
+    // ---- Bindless ------------------------------------------------------------
+
+    /// <summary>Four one-texel textures in a table; the uniform picks which is drawn.</summary>
+    static void ATablePicksByIndex(Device device, CommandList list)
+    {
+        const int Textures = 4, Samplers = 2;
+        if (!Has(device, Features.Bindless))
+        {
+            Check(Fails(() => device.CreateBindless(Textures, Samplers)) == Result.Unsupported, "a bindless table, refused");
+            return;
+        }
+        Bindless table = device.CreateBindless(Textures, Samplers, "colours");
+        byte[][] colors = [[White, 0, 0, White], [0, White, 0, White], [0, 0, White, White], [White, White, White, White]];
+        var textures = new Texture[Textures];
+        for (uint i = 0; i < Textures; i++)
+        {
+            textures[i] = device.CreateTexture(new TextureDesc { Width = 1, Height = 1, Format = Format.Rgba8Unorm }, colors[i]);
+            device.Put(table, i, textures[i]);
+        }
+        var samplers = new Sampler[Samplers];
+        for (uint i = 0; i < Samplers; i++)
+        {
+            samplers[i] = device.CreateSampler(default);
+            device.Put(table, i, samplers[i]);
+        }
+        Check(Fails(() => device.Put(table, Textures, textures[0])) == Result.InvalidArgument, "an index past the table");
+
+        Pipeline picked = DrawPipeline(device, new ShaderSources
+        {
+            HlslVertex = Hlsl("fullscreen-vertex"), HlslFragment = Hlsl("bindless-pixel"),
+            SpirvVertex = Spirv("fullscreen-vertex"), SpirvFragment = Spirv("bindless-pixel"),
+        });
+        GpuBuffer look = device.CreateBuffer<uint>(BufferKind.Uniform, [2, 1, 0, 0]);
+        Texture texture = Target(device);
+        list.Clear();
+        list.BeginPass(PassDesc.To(texture));
+        list.SetPipeline(picked);
+        list.SetBindless(table);
+        list.SetUniformBuffer(0, look);
+        list.Draw(3);
+        list.EndPass();
+        device.Submit(list);
+        device.ReadTexture(texture, pixels);
+        Check(Pixel(Side / 2, Side / 2).SequenceEqual(colors[2]), "a table picks by index");
+
+        device.Destroy(texture);
+        device.Destroy(look);
+        device.Destroy(picked);
+        device.Destroy(table);
+        foreach (Sampler sampler in samplers) device.Destroy(sampler);
+        foreach (Texture each in textures) device.Destroy(each);
+    }
+
+    // ---- The compute queue ---------------------------------------------------
+
+    /// <summary>fill on the compute queue; scale on the graphics queue after its fence; the CPU waits for the second.</summary>
+    static void TheComputeQueueRunsBeside(Device device, CommandList list)
+    {
+        list.Clear();
+        if (!Has(device, Features.AsyncCompute))
+        {
+            Check(Fails(() => device.SubmitTo(Queue.Compute, list)) == Result.Unsupported, "the compute queue, refused");
+            return;
+        }
+        Pipeline fill = ComputePipeline(device, "fill"), scale = ComputePipeline(device, "scale");
+        GpuBuffer values = Storage(device, Group * 4), counter = Storage<uint>(device, [0, 0, 0, 0]), doubled = Storage(device, Group * 4);
+        GpuBuffer look = device.CreateBuffer<uint>(BufferKind.Uniform, [Bias, 0, 0, 0]);
+
+        list.Barrier(values, Access.Storage);
+        list.Barrier(counter, Access.Storage);
+        list.SetPipeline(fill);
+        list.SetUniformBuffer(0, look);
+        list.SetStorageBuffer(0, values);
+        list.SetStorageBuffer(1, counter);
+        list.Dispatch(1);
+        list.Barrier(values, Access.Read);
+        list.Barrier(counter, Access.Read);
+        Fence filled = device.SubmitTo(Queue.Compute, list);
+        Check(!filled.IsNone, "a fence from the compute queue");
+
+        list.Clear();
+        list.Barrier(values, Access.Storage);
+        list.Barrier(doubled, Access.Storage);
+        list.SetPipeline(scale);
+        list.SetStorageBuffer(0, values);
+        list.SetStorageBuffer(1, doubled);
+        list.Dispatch(1);
+        list.Barrier(values, Access.Read);
+        list.Barrier(doubled, Access.Read);
+        Fence scaled = device.SubmitTo(Queue.Graphics, list, filled);
+        device.Wait(scaled);
+        Check(device.Reached(scaled) && device.Reached(filled), "both fences reached");
+        Check(ReadWord(device, doubled) == 2 * Bias && ReadWord(device, doubled, (Group - 1) * 4) == 2 * ((Group - 1) * 3 + Bias)
+              && ReadWord(device, counter) == Group, "the graphics queue saw what the compute queue wrote");
+
+        foreach (GpuBuffer buffer in (ReadOnlySpan<GpuBuffer>)[values, counter, doubled, look]) device.Destroy(buffer);
+        device.Destroy(fill);
+        device.Destroy(scale);
+    }
+
+    // ---- The pipeline cache --------------------------------------------------
+
+    const int CacheKeyBytes = 32;
+
+    /// <summary>fx_rhi_shader_cache, with the callbacks this test gives it.</summary>
+    struct NativeCache
+    {
+        public nint Context;
+        public delegate* unmanaged<nint, byte*, byte**, nuint*, byte> Load;
+        public nint Release;
+        public delegate* unmanaged<nint, byte*, byte*, nuint, void> Store;
+        public nint KeepSource;
+    }
+
+    /// <summary>
+    /// A cache in memory, which tells what the backend keeps there of its own
+    /// (a pipeline cache, under a magic of "FX") from compiled shaders.
+    /// </summary>
+    sealed class MemoryCache
+    {
+        public readonly Dictionary<string, nint> Kept = new();
+        public readonly Dictionary<string, nuint> Sizes = new();
+        public int PipelineHits, PipelineStores;
+    }
+
+    static MemoryCache? cacheInUse;
+
+    static bool IsPipelines(byte* bytes, nuint size) => size > 2 && bytes[0] == (byte)'F' && bytes[1] == (byte)'X';
+    static string KeyOf(byte* key) => Convert.ToHexString(new ReadOnlySpan<byte>(key, CacheKeyBytes));
+
+    [UnmanagedCallersOnly]
+    static byte CacheLoad(nint context, byte* key, byte** bytes, nuint* size)
+    {
+        MemoryCache cache = cacheInUse!;
+        string name = KeyOf(key);
+        if (!cache.Kept.TryGetValue(name, out nint kept)) return 0;
+        *bytes = (byte*)kept;
+        *size = cache.Sizes[name];
+        if (IsPipelines(*bytes, *size)) cache.PipelineHits++;
+        return 1;
+    }
+
+    [UnmanagedCallersOnly]
+    static void CacheStore(nint context, byte* key, byte* bytes, nuint size)
+    {
+        MemoryCache cache = cacheInUse!;
+        string name = KeyOf(key);
+        if (cache.Kept.TryGetValue(name, out nint old)) NativeMemory.Free((void*)old);
+        void* copy = NativeMemory.Alloc(size);
+        Buffer.MemoryCopy(bytes, copy, (long)size, (long)size);
+        cache.Kept[name] = (nint)copy;
+        cache.Sizes[name] = size;
+        if (IsPipelines(bytes, size)) cache.PipelineStores++;
+    }
+
+    /// <summary>A pipeline made, kept at close and found by the next device, from SPIR-V and DXIL.</summary>
+    static void PipelinesAreKept(DeviceDesc desc)
+    {
+        var kept = cacheInUse = new MemoryCache();
+        var cache = new NativeCache { Load = &CacheLoad, Store = &CacheStore };
+        desc.ShaderCache = (nint)(&cache);
+        for (int round = 0; round < 2; round++)
+        {
+            using (Device device = Device.Open(desc))
+            {
+                Shader shader = device.CreateShader(new ShaderSources { SpirvCompute = Spirv("fill"), DxilCompute = Dxil("fill") });
+                device.CreateComputePipeline(shader);
+            }
+            Check(round == 0 ? kept.PipelineHits == 0 && kept.PipelineStores >= 1 : kept.PipelineHits >= 1, "a pipeline kept and found");
+        }
+        foreach (nint bytes in kept.Kept.Values) NativeMemory.Free((void*)bytes);
+        cacheInUse = null;
+    }
+
+    // ---- HDR surfaces --------------------------------------------------------
+
+    [DllImport("user32", ExactSpelling = true)]
+    static extern nint CreateWindowExA(uint exStyle, byte* className, byte* title, uint style, int x, int y, int width, int height,
+                                       nint parent, nint menu, nint instance, nint parameter);
+
+    [DllImport("user32", ExactSpelling = true)]
+    static extern int DestroyWindow(nint window);
+
+    /// <summary>sRGB always; each colour space the display takes now, set, cleared into and presented, in the format it says.</summary>
+    static void ASurfaceChangesColourSpace(Device device, CommandList list)
+    {
+        nint window;
+        fixed (byte* className = "STATIC\0"u8, title = "fluxion-rhi\0"u8)
+            window = CreateWindowExA(0, className, title, PopupWindow, 0, 0, (int)Side, (int)Side, 0, 0, 0, 0);
+        Check(window != 0, "a window");
+        Surface surface = device.CreateSurface(new SurfaceDesc { NativeWindow = window, Width = Side, Height = Side });
+        uint spaces = device.ColorSpacesOf(surface);
+        Check((spaces & 1u << (int)ColorSpace.Srgb) != 0, "sRGB always");
+        if (!Has(device, Features.Hdr)) Check(spaces == 1u << (int)ColorSpace.Srgb, "sRGB alone without HDR");
+        Console.Write("    colour spaces: sRGB");
+        foreach ((ColorSpace space, Format format) in (ReadOnlySpan<(ColorSpace, Format)>)[(ColorSpace.ScRgb, Format.Rgba16Float), (ColorSpace.Hdr10, Format.Rgb10A2Unorm)])
+        {
+            if ((spaces & 1u << (int)space) == 0)
+            {
+                Check(Fails(() => device.SetColorSpace(surface, space)) == Result.Unsupported, "a colour space the display does not take");
+                continue;
+            }
+            Console.Write(space == ColorSpace.ScRgb ? " scRGB" : " HDR10");
+            device.SetColorSpace(surface, space);
+            Check(device.FormatOf(surface) == format, "the surface's format in " + space);
+            list.Clear();
+            list.BeginPass(PassDesc.To(surface));
+            list.EndPass();
+            device.Submit(list);
+            device.Present(surface);
+        }
+        Console.WriteLine();
+        device.SetColorSpace(surface, ColorSpace.Srgb);
+        device.Destroy(surface);
+        DestroyWindow(window);
+    }
+
+    // ---- Each card -----------------------------------------------------------
+
+    static void BeyondDrawingOnEachCard()
+    {
+        string[] names = ["compute", "graphics-storage", "indirect", "indirect-count", "mesh", "bindless", "async-compute", "pipeline-cache", "hdr"];
+        var list = new CommandList(32);
+        foreach (Backend backend in (ReadOnlySpan<Backend>)[Backend.D3D11, Backend.D3D12, Backend.Vulkan])
+            foreach (Adapter adapter in (ReadOnlySpan<Adapter>)[Adapter.HighPerformance, Adapter.LowPower])
+            {
+                var desc = new DeviceDesc { Backend = backend, Debug = true, Adapter = adapter };
+                Device device;
+                try { device = Device.Open(desc); }
+                catch (RhiException) { continue; }
+                Console.Write($"c#: {device.Info.Name} on {device.Info.Renderer}\n    has:");
+                for (int bit = 0; bit < names.Length; bit++)
+                    if (Has(device, (Features)((uint)Features.Compute << bit))) Console.Write(" " + names[bit]);
+                Console.WriteLine();
+                if (!Has(device, Features.Compute))
+                {
+                    device.Dispose();
+                    continue;
+                }
+                ADispatchFillsABuffer(device, list);
+                ADispatchWritesATexture(device, list);
+                ADrawWritesStorage(device, list);
+                IndirectCommandsReadTheirArguments(device, list);
+                MeshletsDraw(device, list);
+                ATablePicksByIndex(device, list);
+                TheComputeQueueRunsBeside(device, list);
+                ASurfaceChangesColourSpace(device, list);
+                bool caches = Has(device, Features.PipelineCache);
+                device.Dispose();
+                if (caches) PipelinesAreKept(desc);
+            }
+    }
+}

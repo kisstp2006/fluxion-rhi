@@ -19,7 +19,8 @@ bool fx_rhi__d3d11_dimension_ok(const d3d11_probe *probe, fx_rhi_dimension dimen
 /* A claim is only made from a bit the runtime set. A format that can only be
  * Loaded, not Sampled, is not offered; a multisampled colour target only
  * where it can be resolved; GenerateMips where the texture can be both a
- * shader resource and a render target. */
+ * shader resource and a render target; storage where a typed view of it can
+ * be written. */
 fx_rhi_format_support fx_rhi__d3d11_support(fx_rhi_format format, const d3d11_probe *probe) {
     fx_rhi_format_support s = {0};
     if (!fx_rhi_d3d_format_of(format)) return s;
@@ -33,6 +34,7 @@ fx_rhi_format_support fx_rhi__d3d11_support(fx_rhi_format format, const d3d11_pr
     if (renders && !info->depth && (target & D3D11_FORMAT_SUPPORT_BLENDABLE)) s.flags |= FX_RHI_FORMAT_BLENDABLE;
     if (sampled && renders && !info->depth && !fx_rhi_format_is_compressed(format) && (target & D3D11_FORMAT_SUPPORT_MIP_AUTOGEN))
         s.flags |= FX_RHI_FORMAT_GENERATE_MIPS;
+    if (!info->depth && !fx_rhi_format_is_compressed(format) && (srv & D3D11_FORMAT_SUPPORT_TYPED_UNORDERED_ACCESS_VIEW)) s.flags |= FX_RHI_FORMAT_STORAGE;
     if (!sampled && !renders) return s;
     s.sample_counts = 1;
     UINT resolvable = D3D11_FORMAT_SUPPORT_MULTISAMPLE_RENDERTARGET | D3D11_FORMAT_SUPPORT_MULTISAMPLE_RESOLVE;
@@ -59,9 +61,14 @@ static d3d11_probe probe_format(ID3D11Device *device, fx_rhi_format format) {
     return p;
 }
 
-/* Feature level 11.0's promises, which 11.1 does not change. */
+/* Feature level 11.0's promises, and 11.1's room for more unordered access
+ * views: storage textures sit after the storage buffers, at u8 on. Compute
+ * shaders, indirect draws and dispatches are 11.0's; a draw count, mesh
+ * shaders, bindless tables and a second queue are not 11's at all. */
 static void compute_caps(d3d11_device *d) {
     fx_rhi_caps *c = &d->caps;
+    bool wide = d->level >= D3D_FEATURE_LEVEL_11_1;
+    d->uav_slots = wide ? D3D11_STORAGE_SLOTS : FX_RHI_MAX_STORAGE_BUFFERS;
     c->limits = (fx_rhi_limits){
         .max_texture_2d = D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION,
         .max_texture_3d = D3D11_REQ_TEXTURE3D_U_V_OR_W_DIMENSION,
@@ -70,8 +77,13 @@ static void compute_caps(d3d11_device *d) {
         .max_anisotropy = D3D11_MAX_MAXANISOTROPY,
         .max_color_attachments = D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT,
         .uniform_offset_alignment = FX_RHI_D3D_UNIFORM_ALIGNMENT,
+        .storage_offset_alignment = FX_RHI_D3D_STORAGE_ALIGNMENT,
+        .max_storage_buffers = FX_RHI_MAX_STORAGE_BUFFERS,
+        .max_storage_textures = wide ? FX_RHI_MAX_STORAGE_TEXTURES : 0,
+        .max_dispatch = D3D11_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION,
     };
-    c->features = FX_RHI_FEATURE_SAMPLER_BORDER | FX_RHI_FEATURE_SAMPLER_LOD_BIAS | (d->timed ? FX_RHI_FEATURE_TIMESTAMPS : 0);
+    c->features = FX_RHI_FEATURE_SAMPLER_BORDER | FX_RHI_FEATURE_SAMPLER_LOD_BIAS | (d->timed ? FX_RHI_FEATURE_TIMESTAMPS : 0) |
+                  FX_RHI_FEATURE_COMPUTE | FX_RHI_FEATURE_INDIRECT | FX_RHI_FEATURE_HDR;
     for (uint32_t f = 0; f < FX_RHI_FORMAT_COUNT; f++) {
         d->probes[f] = probe_format(d->device, (fx_rhi_format)f);
         c->formats[f] = fx_rhi__d3d11_support((fx_rhi_format)f, &d->probes[f]);
@@ -85,9 +97,9 @@ static bool device_on(d3d11_device *d, IDXGIAdapter1 *adapter, uint32_t driver, 
     uint32_t flags = FX_D3D11_CREATE_BGRA_SUPPORT, level;
     void *device, *context;
     if (debug && FX_D3D_SUCCEEDED(fx_d3d_d3d11_create_device(&d->lib, adapter, driver, flags | FX_D3D11_CREATE_DEBUG, levels, 2, &device, &context, &level)))
-        return d->device = device, d->context = context, true;
+        return d->device = device, d->context = context, d->level = level, true;
     if (FX_D3D_FAILED(fx_d3d_d3d11_create_device(&d->lib, adapter, driver, flags, levels, 2, &device, &context, &level))) return false;
-    d->device = device, d->context = context;
+    d->device = device, d->context = context, d->level = level;
     return true;
 }
 
@@ -112,7 +124,8 @@ static void close_device(void *impl) {
         ID3D11DeviceContext_Flush(d->context);
     }
     release_stamps(d);
-    for (uint32_t i = 0; i < D3D11_UNIFORM_SLOTS; i++) D3D11_RELEASE(d->range_buffers[i]);
+    for (uint32_t stage = 0; stage < 2; stage++)
+        for (uint32_t i = 0; i < D3D11_UNIFORM_SLOTS; i++) D3D11_RELEASE(d->range_buffers[stage][i]);
     D3D11_RELEASE(d->context1);
     D3D11_RELEASE(d->context);
     D3D11_RELEASE(d->device);
@@ -178,6 +191,11 @@ static const fx_rhi_backend_vtable vtable = {
     .present = fx_rhi__d3d11_present,
     .submit = fx_rhi__d3d11_submit,
     .timings = timings,
+    .read_buffer = fx_rhi__d3d11_read_buffer,
+    .create_compute_pipeline = fx_rhi__d3d11_create_compute_pipeline,
+    .color_spaces = fx_rhi__d3d11_color_spaces,
+    .set_color_space = fx_rhi__d3d11_set_color_space,
+    .surface_format = fx_rhi__d3d11_surface_format,
 };
 
 fx_rhi_result fx_rhi__d3d11_open(const fx_rhi_device_desc *desc, void **impl, const fx_rhi_backend_vtable **out) {
@@ -192,7 +210,7 @@ fx_rhi_result fx_rhi__d3d11_open(const fx_rhi_device_desc *desc, void **impl, co
         free(d);
         return FX_RHI_NO_DEVICE;
     }
-    IDXGIAdapter1 *preferred = desc->software ? NULL : fx_rhi_dxgi_preferred(&d->dxgi);
+    IDXGIAdapter1 *preferred = desc->software ? NULL : fx_rhi_dxgi_preferred(&d->dxgi, desc->adapter);
     uint32_t driver = desc->software ? FX_D3D_DRIVER_WARP : preferred ? FX_D3D_DRIVER_UNKNOWN : FX_D3D_DRIVER_HARDWARE;
     bool made = device_on(d, preferred, driver, desc->debug) || (preferred && device_on(d, NULL, FX_D3D_DRIVER_HARDWARE, desc->debug));
     if (made) fx_rhi_dxgi_name(&d->dxgi, preferred, desc->software, d->renderer);

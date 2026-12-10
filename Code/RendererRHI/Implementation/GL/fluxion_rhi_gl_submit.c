@@ -406,6 +406,7 @@ static fx_rhi_result run(gl_device *gl, fx_rhi_device *device, const fx_rhi_comm
             gl->extra.queryCounter(gl->stamps[fx_rhi_timing_write(&gl->timing, c->slot, &first)], TOKEN_TIMESTAMP);
         }
         return FX_RHI_OK;
+    default: break; /* compute, storage, indirect: the caps say none, so the core refused them */
     }
     return FX_RHI_INVALID_ARGUMENT;
 }

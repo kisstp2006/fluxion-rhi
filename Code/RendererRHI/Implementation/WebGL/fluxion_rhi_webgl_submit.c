@@ -269,6 +269,7 @@ static fx_rhi_result run(webgl_device *wgl, fx_rhi_device *device, const fx_rhi_
         return FX_RHI_OK;
     }
     case FX_RHI_CMD_TIMESTAMP: return FX_RHI_OK; /* no clock: the caps say so */
+    default: break; /* compute, storage, indirect: the caps say none, so the core refused them */
     }
     return FX_RHI_INVALID_ARGUMENT;
 }

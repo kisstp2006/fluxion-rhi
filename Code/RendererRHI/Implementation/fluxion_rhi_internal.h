@@ -35,6 +35,7 @@ void *fx_rhi__pool_remove(fx_rhi__pool *pool, uint64_t handle);
 void *fx_rhi__pool_next(const fx_rhi__pool *pool, uint32_t *cursor);
 
 typedef struct fx_rhi__native { void *native; } fx_rhi__native;
+typedef struct fx_rhi__shader_entry { void *native; uint32_t stages; } fx_rhi__shader_entry;
 
 struct fx_rhi_device {
     fx_rhi_list list; /* first: fluxion_rhi.h's inline recording writes it */
@@ -46,11 +47,17 @@ struct fx_rhi_device {
     fx_rhi_clip clip;
     fx_rhi_caps caps;
 
-    fx_rhi__pool buffers, textures, samplers, shaders, pipelines, surfaces;
+    fx_rhi__pool buffers, textures, samplers, shaders, pipelines, surfaces, bindless;
 
     fx_rhi_pass_desc *passes;
     uint32_t pass_count, pass_capacity;
     bool out_of_memory;
+
+    /* The storage resources a list being checked moves, and its number:
+     * their access is theirs once the backend has taken the list. */
+    uint32_t list_number;
+    void **moved;
+    uint32_t moved_count, moved_capacity;
 
     fx_rhi_log log;
     char log_text[8192];
@@ -66,8 +73,10 @@ static inline void fx_rhi__clear_log(fx_rhi_device *device) {
     device->log_text[0] = 0;
 }
 
-/* The list's checks, before the backend sees it. */
-fx_rhi_result fx_rhi__validate(fx_rhi_device *device);
+/* The list's checks, before the backend sees it, for a queue; then, once it
+ * has taken the list, the access its barriers left resources in. */
+fx_rhi_result fx_rhi__validate(fx_rhi_device *device, fx_rhi_queue queue);
+void fx_rhi__settle(fx_rhi_device *device);
 
 /* The built-in backends' openers. */
 fx_rhi_result fx_rhi__none_open(const fx_rhi_device_desc *desc, void **impl, const fx_rhi_backend_vtable **vtable);

@@ -25,10 +25,12 @@
 *>
 module fluxion::rhi;
 
-const uint ABI_VERSION = 1;
+const uint ABI_VERSION = 2;
 const usz MAX_COLOR_ATTACHMENTS = 8;
 const usz MAX_VERTEX_BUFFERS = 32;
 const usz MAX_TEXTURE_SLOTS = 16;
+const usz MAX_STORAGE_BUFFERS = 8;
+const usz MAX_STORAGE_TEXTURES = 4;
 const usz MAX_TIMESTAMPS = 32;
 const uint MAX_UNIFORM_RANGE = 65536;
 const uint FULL_MIPS = 0xFFFF_FFFF;
@@ -83,6 +85,9 @@ typedef Sampler = ulong;
 typedef Shader = ulong;
 typedef Pipeline = ulong;
 typedef Surface = ulong;
+typedef Bindless = ulong;
+<* A point in a queue's work: its queue in the top byte, the queue's value below; zero waits for nothing. *>
+typedef Fence = ulong;
 typedef Device = void*;
 
 // --- Formats ------------------------------------------------------------------
@@ -118,11 +123,14 @@ extern fn uint full_mip_count(uint width, uint height, uint depth) @cname("fx_rh
 
 // --- Resources ----------------------------------------------------------------
 
-constset BufferKind : inline CInt { VERTEX = 0, INDEX = 1, UNIFORM = 2 }
+constset BufferKind : inline CInt { VERTEX = 0, INDEX = 1, UNIFORM = 2, STORAGE = 3 }
+<* What else a buffer is, besides its kind: written by shaders, read as indirect arguments. *>
+constset BufferUsage : inline uint { STORAGE = 1, INDIRECT = 2 }
 
 struct BufferDesc
 {
 	BufferKind kind;
+	uint usage;
 	bool dynamic;
 	usz size;
 	void* data;
@@ -131,8 +139,8 @@ struct BufferDesc
 }
 
 constset Dimension : inline CInt { D2 = 0, CUBE = 1, D3 = 2, D2_ARRAY = 3 }
-<* Zero is SAMPLED. *>
-constset Usage : inline uint { SAMPLED = 1, RENDER_TARGET = 2 }
+<* Zero is SAMPLED. STORAGE: shaders write it, a level at a time, where the format's support says so. *>
+constset Usage : inline uint { SAMPLED = 1, RENDER_TARGET = 2, STORAGE = 4 }
 
 struct TextureDesc
 {
@@ -182,13 +190,33 @@ struct SamplerDesc
 
 // --- Shaders and pipelines ----------------------------------------------------
 
-struct ShaderSource { ZString vertex, fragment; }
+struct ShaderSource { ZString vertex, fragment, compute, task, mesh; }
 struct ShaderWords
 {
 	uint* vertex;
 	usz vertex_count;
 	uint* fragment;
 	usz fragment_count;
+	uint* compute;
+	usz compute_count;
+	uint* task;
+	usz task_count;
+	uint* mesh;
+	usz mesh_count;
+}
+<* Compiled already: DXIL, which Direct3D 12 needs for task and mesh stages. *>
+struct ShaderBytes
+{
+	void* vertex;
+	usz vertex_size;
+	void* fragment;
+	usz fragment_size;
+	void* compute;
+	usz compute_size;
+	void* task;
+	usz task_size;
+	void* mesh;
+	usz mesh_size;
 }
 
 <* Every language a program has its stages in; each backend takes its own. *>
@@ -196,8 +224,13 @@ struct ShaderDesc
 {
 	ShaderSource glsl, glsl_es, hlsl;
 	ShaderWords spirv;
+	ShaderBytes dxil;
 	ZString label;
 }
+
+constset Stage : inline uint { VERTEX = 1, FRAGMENT = 2, COMPUTE = 4, TASK = 8, MESH = 16 }
+<* Every stage a shader has, in any of its languages (Stage bits). *>
+extern fn uint shader_stages(ShaderDesc* desc) @cname("fx_rhi_shader_stages");
 
 constset VertexFormat : inline CInt { FLOAT = 0, FLOAT2, FLOAT3, FLOAT4, UBYTE4_NORM, UBYTE4, UINT, INT }
 extern fn uint vertex_format_size(VertexFormat format) @cname("fx_rhi_vertex_format_size");
@@ -263,6 +296,21 @@ struct PipelineDesc
 	ZString label;
 }
 
+struct ComputePipelineDesc
+{
+	Shader shader;
+	ZString label;
+}
+
+// --- Bindless tables ----------------------------------------------------------
+
+<* Textures and samplers a shader picks by index: space 1 in HLSL, set 3 in SPIR-V. *>
+struct BindlessDesc
+{
+	uint textures, samplers;
+	ZString label;
+}
+
 // --- Passes -------------------------------------------------------------------
 
 struct Viewport { float x, y, width, height, min_depth, max_depth; }
@@ -309,6 +357,8 @@ fn PassDesc pass_to_surface(Surface surface) => { .color_count = 1, .colors[0] =
 
 <* ENABLED waits for the display, DISABLED never, ADAPTIVE unless late, MAILBOX replaces a frame not shown. *>
 constset PresentMode : inline CInt { ENABLED = 0, DISABLED = 1, ADAPTIVE = 2, MAILBOX = 3 }
+<* SRGB in eight bits; SCRGB linear in half floats; HDR10 PQ-encoded in ten bits. *>
+constset ColorSpace : inline CInt { SRGB = 0, SCRGB = 1, HDR10 = 2 }
 
 alias GetProcAddressFn = fn void*(void* context, ZString name);
 alias ContextFn = fn void(void* context);
@@ -349,9 +399,12 @@ struct SurfaceDesc
 	WindowHooks* window;
 	uint width, height;
 	PresentMode present_mode;
+	ColorSpace color_space;
 }
 
 constset HlslOptimization : inline CInt { FULL = 0, FAST_COMPILE = 1 }
+<* Which card where there are two: the fastest, or the one that uses least power. *>
+constset Adapter : inline CInt { HIGH_PERFORMANCE = 0, LOW_POWER = 1 }
 
 alias CacheLoadFn = fn bool(void* context, char* key, void** bytes, usz* size);
 alias CacheReleaseFn = fn void(void* context, void* bytes);
@@ -376,11 +429,12 @@ struct DeviceDesc
 	bool software;
 	ShaderCache* shader_cache;
 	HlslOptimization hlsl_optimization;
+	Adapter adapter;
 }
 
 // --- What a device can do -----------------------------------------------------
 
-constset FormatFlag : inline char { SAMPLED = 1, FILTERABLE = 2, RENDER_TARGET = 4, BLENDABLE = 8, GENERATE_MIPS = 16 }
+constset FormatFlag : inline char { SAMPLED = 1, FILTERABLE = 2, RENDER_TARGET = 4, BLENDABLE = 8, GENERATE_MIPS = 16, STORAGE = 32 }
 
 struct FormatSupport
 {
@@ -394,6 +448,12 @@ struct Limits
 {
 	uint max_texture_2d, max_texture_3d, max_texture_cube, max_texture_layers;
 	uint max_anisotropy, max_color_attachments, uniform_offset_alignment;
+	uint storage_offset_alignment;
+	<* Slots, in compute and, with GRAPHICS_STORAGE, drawing. *>
+	uint max_storage_buffers, max_storage_textures;
+	<* Workgroups along each axis of a dispatch or mesh draw. *>
+	uint max_dispatch;
+	uint max_bindless_textures, max_bindless_samplers;
 }
 
 constset Feature : inline uint
@@ -403,6 +463,15 @@ constset Feature : inline uint
 	COMPRESSED_PARTIAL_BLOCKS = 4,
 	RENDER_TARGET_ORIGIN_BOTTOM_LEFT = 8,
 	TIMESTAMPS = 16,
+	COMPUTE = 32,
+	GRAPHICS_STORAGE = 64,
+	INDIRECT = 128,
+	INDIRECT_COUNT = 256,
+	MESH_SHADERS = 512,
+	BINDLESS = 1024,
+	ASYNC_COMPUTE = 2048,
+	PIPELINE_CACHE = 4096,
+	HDR = 8192,
 }
 
 struct Caps
@@ -468,6 +537,7 @@ extern fn bool Device.vulkan_instance(self, uptr* instance, void** get_instance_
 extern fn Result fx_rhi_create_buffer(Device device, BufferDesc* desc, Buffer* out);
 extern fn void Device.destroy_buffer(self, Buffer buffer) @cname("fx_rhi_destroy_buffer");
 extern fn Result fx_rhi_update_buffer(Device device, Buffer buffer, usz offset, void* bytes, usz size);
+extern fn Result fx_rhi_read_buffer(Device device, Buffer buffer, usz offset, void* out, usz size);
 extern fn Result fx_rhi_create_texture(Device device, TextureDesc* desc, Texture* out);
 extern fn void Device.destroy_texture(self, Texture texture) @cname("fx_rhi_destroy_texture");
 extern fn Result fx_rhi_write_texture(Device device, Texture texture, TextureRegion* region, void* bytes, usz size, usz row_pitch, usz slice_pitch);
@@ -478,13 +548,23 @@ extern fn void Device.destroy_sampler(self, Sampler sampler) @cname("fx_rhi_dest
 extern fn Result fx_rhi_create_shader(Device device, ShaderDesc* desc, Shader* out);
 extern fn void Device.destroy_shader(self, Shader shader) @cname("fx_rhi_destroy_shader");
 extern fn Result fx_rhi_create_pipeline(Device device, PipelineDesc* desc, Pipeline* out);
+extern fn Result fx_rhi_create_compute_pipeline(Device device, ComputePipelineDesc* desc, Pipeline* out);
 extern fn void Device.destroy_pipeline(self, Pipeline pipeline) @cname("fx_rhi_destroy_pipeline");
+extern fn Result fx_rhi_create_bindless(Device device, BindlessDesc* desc, Bindless* out);
+extern fn void Device.destroy_bindless(self, Bindless table) @cname("fx_rhi_destroy_bindless");
+extern fn Result fx_rhi_bindless_texture(Device device, Bindless table, uint index, Texture texture);
+extern fn Result fx_rhi_bindless_sampler(Device device, Bindless table, uint index, Sampler sampler);
 extern fn Result fx_rhi_create_surface(Device device, SurfaceDesc* desc, Surface* out);
 extern fn void Device.destroy_surface(self, Surface surface) @cname("fx_rhi_destroy_surface");
 extern fn Result fx_rhi_resize_surface(Device device, Surface surface, uint width, uint height);
 extern fn Result fx_rhi_surface_size(Device device, Surface surface, uint* width, uint* height);
 extern fn Result fx_rhi_set_present_mode(Device device, Surface surface, PresentMode mode);
 extern fn Result fx_rhi_present(Device device, Surface surface);
+<* A bit (1 << ColorSpace) per colour space the surface's display takes now; SRGB always. *>
+extern fn uint Device.surface_color_spaces(self, Surface surface) @cname("fx_rhi_surface_color_spaces");
+extern fn Result fx_rhi_set_color_space(Device device, Surface surface, ColorSpace space);
+<* The format a pass draws into the surface in, for its pipelines. *>
+extern fn Format Device.surface_format(self, Surface surface) @cname("fx_rhi_surface_format");
 
 fn Buffer? Device.create_buffer(self, BufferDesc* desc)
 {
@@ -493,6 +573,8 @@ fn Buffer? Device.create_buffer(self, BufferDesc* desc)
 	return out;
 }
 fn void? Device.update_buffer(self, Buffer buffer, usz offset, char[] bytes) => check(fx_rhi_update_buffer(self, buffer, offset, bytes.ptr, bytes.len));
+<* What the GPU left in a buffer, once everything submitted is done. *>
+fn void? Device.read_buffer(self, Buffer buffer, usz offset, char[] out) => check(fx_rhi_read_buffer(self, buffer, offset, out.ptr, out.len));
 
 fn Texture? Device.create_texture(self, TextureDesc* desc)
 {
@@ -532,6 +614,23 @@ fn Pipeline? Device.create_pipeline(self, PipelineDesc* desc)
 	check(fx_rhi_create_pipeline(self, desc, &out))!;
 	return out;
 }
+fn Pipeline? Device.create_compute_pipeline(self, ComputePipelineDesc* desc)
+{
+	Pipeline out;
+	check(fx_rhi_create_compute_pipeline(self, desc, &out))!;
+	return out;
+}
+
+<* Every index reads nothing until it is put. *>
+fn Bindless? Device.create_bindless(self, BindlessDesc* desc)
+{
+	Bindless out;
+	check(fx_rhi_create_bindless(self, desc, &out))!;
+	return out;
+}
+<* A sampled texture (or none) at an index, outside any frame in flight that reads it. *>
+fn void? Device.bindless_texture(self, Bindless table, uint index, Texture texture) => check(fx_rhi_bindless_texture(self, table, index, texture));
+fn void? Device.bindless_sampler(self, Bindless table, uint index, Sampler sampler) => check(fx_rhi_bindless_sampler(self, table, index, sampler));
 
 fn Surface? Device.create_surface(self, SurfaceDesc* desc)
 {
@@ -549,6 +648,8 @@ fn uint[2]? Device.surface_size(self, Surface surface)
 }
 fn void? Device.set_present_mode(self, Surface surface, PresentMode mode) => check(fx_rhi_set_present_mode(self, surface, mode));
 fn void? Device.present(self, Surface surface) => check(fx_rhi_present(self, surface));
+<* Remakes the surface's buffers in that colour space; nothing may be drawing. UNSUPPORTED leaves it in SRGB. *>
+fn void? Device.set_color_space(self, Surface surface, ColorSpace space) => check(fx_rhi_set_color_space(self, surface, space));
 
 // --- Recording ----------------------------------------------------------------
 
@@ -556,11 +657,28 @@ constset CommandKind : inline uint
 {
 	BEGIN_PASS = 0, END_PASS, SET_PIPELINE, SET_VIEWPORT, SET_SCISSOR, SET_VERTEX_BUFFER, SET_INDEX_BUFFER,
 	SET_UNIFORM_BUFFER, SET_TEXTURE, DRAW, DRAW_INDEXED, GENERATE_MIPS, TIMESTAMP,
+	SET_STORAGE_BUFFER, SET_STORAGE_TEXTURE, SET_BINDLESS, DISPATCH, DISPATCH_INDIRECT, DRAW_INDIRECT, DRAW_INDEXED_INDIRECT,
+	DRAW_MESH, DRAW_MESH_INDIRECT, BARRIER,
 }
 
-<* One command, 48 bytes. slot: the vertex, uniform or texture slot, an index
-   buffer's format, a timestamp's mark, a scissor's 1 (rect) or 0 (none).
-   A recorded begin_pass keeps a copy of *pass. *>
+<* What a resource shaders write is open to: READ by draws, dispatches, copies
+   and indirect arguments, or STORAGE, bound for shaders to write. Every such
+   resource starts in READ. *>
+constset Access : inline uint { READ = 0, STORAGE = 1 }
+<* What a barrier's handle is: a buffer, a texture, or nothing (every storage write so far). *>
+constset BarrierOf : inline uint { BUFFER = 0, TEXTURE = 1, ALL = 2 }
+<* Where a list goes: the queue that draws, or one that dispatches beside it. *>
+constset Queue : inline CInt { GRAPHICS = 0, COMPUTE = 1 }
+
+// The arguments an indirect command reads from its buffer, each four bytes.
+struct DrawArguments { uint vertex_count, instance_count, first_vertex, first_instance; }
+struct DrawIndexedArguments { uint index_count, instance_count, first_index; int base_vertex; uint first_instance; }
+struct DispatchArguments { uint x, y, z; }
+
+<* One command, 48 bytes. slot: the vertex, uniform, texture or storage slot,
+   an index buffer's format, a timestamp's mark, a scissor's 1 (rect) or 0
+   (none), a barrier's BarrierOf. A recorded begin_pass keeps a copy of *pass.
+   Outside a pass, pipelines and bindings are a dispatch's; inside, a draw's. *>
 struct Command
 {
 	CommandKind kind;
@@ -571,6 +689,11 @@ struct Command
 	{
 		struct range { uint offset, size; }
 		struct draw { uint count, instances, first; int base_vertex; }
+		struct groups { uint x, y, z; }
+		<* draw_count commands stride bytes apart from offset; with a count buffer, as many as its uint at count_offset says. *>
+		struct indirect { uint offset, draw_count, stride, count_offset; ulong count_buffer; }
+		struct level { uint mip; }
+		struct barrier { uint after, before; }
 		Viewport viewport;
 		Rect scissor;
 		PassDesc* pass;
@@ -599,6 +722,31 @@ fn Command draw_indexed(uint count, uint instances = 1, uint first = 0, int base
 	=> { .kind = CommandKind.DRAW_INDEXED, .draw = { count, instances, first, base_vertex } };
 fn Command generate_mips(Texture texture) => { .kind = CommandKind.GENERATE_MIPS, .handle = (ulong)texture };
 fn Command timestamp(uint mark) => { .kind = CommandKind.TIMESTAMP, .slot = mark };
+<* offset = size = 0: the whole buffer. *>
+fn Command set_storage_buffer(uint slot, Buffer buffer, uint offset = 0, uint size = 0)
+	=> { .kind = CommandKind.SET_STORAGE_BUFFER, .slot = slot, .handle = (ulong)buffer, .range = { offset, size } };
+fn Command set_storage_texture(uint slot, Texture texture, uint mip = 0)
+	=> { .kind = CommandKind.SET_STORAGE_TEXTURE, .slot = slot, .handle = (ulong)texture, .level = { mip } };
+fn Command set_bindless(Bindless table) => { .kind = CommandKind.SET_BINDLESS, .handle = (ulong)table };
+fn Command dispatch(uint x, uint y = 1, uint z = 1) => { .kind = CommandKind.DISPATCH, .groups = { x, y, z } };
+fn Command draw_mesh(uint x, uint y = 1, uint z = 1) => { .kind = CommandKind.DRAW_MESH, .groups = { x, y, z } };
+<* The DispatchArguments at offset. *>
+fn Command dispatch_indirect(Buffer buffer, uint offset = 0)
+	=> { .kind = CommandKind.DISPATCH_INDIRECT, .handle = (ulong)buffer, .indirect = { offset, 1, 0, 0, 0 } };
+<* draw_count DrawArguments stride bytes apart (zero: packed); with a count buffer, as many as it says, up to draw_count. *>
+fn Command draw_indirect(Buffer buffer, uint offset = 0, uint draw_count = 1, uint stride = 0, Buffer count_buffer = (Buffer)0, uint count_offset = 0)
+	=> { .kind = CommandKind.DRAW_INDIRECT, .handle = (ulong)buffer, .indirect = { offset, draw_count, stride, count_offset, (ulong)count_buffer } };
+fn Command draw_indexed_indirect(Buffer buffer, uint offset = 0, uint draw_count = 1, uint stride = 0, Buffer count_buffer = (Buffer)0, uint count_offset = 0)
+	=> { .kind = CommandKind.DRAW_INDEXED_INDIRECT, .handle = (ulong)buffer, .indirect = { offset, draw_count, stride, count_offset, (ulong)count_buffer } };
+fn Command draw_mesh_indirect(Buffer buffer, uint offset = 0, uint draw_count = 1, uint stride = 0, Buffer count_buffer = (Buffer)0, uint count_offset = 0)
+	=> { .kind = CommandKind.DRAW_MESH_INDIRECT, .handle = (ulong)buffer, .indirect = { offset, draw_count, stride, count_offset, (ulong)count_buffer } };
+<* Outside a pass: what wrote the buffer is seen by what reads (READ) or writes (STORAGE) it after. *>
+fn Command barrier_buffer(Buffer buffer, Access after)
+	=> { .kind = CommandKind.BARRIER, .slot = BarrierOf.BUFFER, .handle = (ulong)buffer, .barrier = { after, after } };
+fn Command barrier_texture(Texture texture, Access after)
+	=> { .kind = CommandKind.BARRIER, .slot = BarrierOf.TEXTURE, .handle = (ulong)texture, .barrier = { after, after } };
+<* Every storage write so far, before every read and write after. *>
+fn Command barrier_all() => { .kind = CommandKind.BARRIER, .slot = BarrierOf.ALL, .barrier = { Access.STORAGE, Access.STORAGE } };
 
 <* Start a frame's list, emptying the last. *>
 extern fn void Device.begin(self) @cname("fx_rhi_begin");
@@ -609,6 +757,19 @@ extern fn Result fx_rhi_submit(Device device);
 fn void Device.record(self, Command[] commands) => fx_rhi_record(self, commands.ptr, commands.len);
 <* Check the list, hand it to the backend and empty it, refused or not. *>
 fn void? Device.submit(self) => check(fx_rhi_submit(self));
+
+extern fn Result fx_rhi_submit_to(Device device, Queue queue, Fence wait, Fence* done);
+<* The list to a queue, after the GPU reaches wait (zero: at once); the fence of its end. *>
+fn Fence? Device.submit_to(self, Queue queue, Fence wait = (Fence)0)
+{
+	Fence done;
+	check(fx_rhi_submit_to(self, queue, wait, &done))!;
+	return done;
+}
+<* Whether the GPU is past a fence, never waiting. *>
+extern fn bool Device.fence_reached(self, Fence fence) @cname("fx_rhi_fence_reached");
+extern fn Result fx_rhi_wait_fence(Device device, Fence fence);
+fn void? Device.wait_fence(self, Fence fence) => check(fx_rhi_wait_fence(self, fence));
 
 extern fn void Device.cmd_begin_pass(self, PassDesc* pass) @cname("fx_rhi_cmd_begin_pass");
 extern fn void Device.cmd_end_pass(self) @cname("fx_rhi_cmd_end_pass");
@@ -624,3 +785,15 @@ extern fn void Device.cmd_draw(self, uint vertex_count, uint instance_count, uin
 extern fn void Device.cmd_draw_indexed(self, uint index_count, uint instance_count, uint first_index, int base_vertex) @cname("fx_rhi_cmd_draw_indexed");
 extern fn void Device.cmd_generate_mips(self, Texture texture) @cname("fx_rhi_cmd_generate_mips");
 extern fn void Device.cmd_timestamp(self, uint mark) @cname("fx_rhi_cmd_timestamp");
+extern fn void Device.cmd_set_storage_buffer(self, uint slot, Buffer buffer, uint offset, uint size) @cname("fx_rhi_cmd_set_storage_buffer");
+extern fn void Device.cmd_set_storage_texture(self, uint slot, Texture texture, uint mip) @cname("fx_rhi_cmd_set_storage_texture");
+extern fn void Device.cmd_set_bindless(self, Bindless table) @cname("fx_rhi_cmd_set_bindless");
+extern fn void Device.cmd_dispatch(self, uint x, uint y, uint z) @cname("fx_rhi_cmd_dispatch");
+extern fn void Device.cmd_dispatch_indirect(self, Buffer buffer, uint offset) @cname("fx_rhi_cmd_dispatch_indirect");
+extern fn void Device.cmd_draw_indirect(self, Buffer buffer, uint offset, uint draw_count, uint stride, Buffer count_buffer, uint count_offset) @cname("fx_rhi_cmd_draw_indirect");
+extern fn void Device.cmd_draw_indexed_indirect(self, Buffer buffer, uint offset, uint draw_count, uint stride, Buffer count_buffer, uint count_offset) @cname("fx_rhi_cmd_draw_indexed_indirect");
+extern fn void Device.cmd_draw_mesh(self, uint x, uint y, uint z) @cname("fx_rhi_cmd_draw_mesh");
+extern fn void Device.cmd_draw_mesh_indirect(self, Buffer buffer, uint offset, uint draw_count, uint stride, Buffer count_buffer, uint count_offset) @cname("fx_rhi_cmd_draw_mesh_indirect");
+extern fn void Device.cmd_barrier_buffer(self, Buffer buffer, Access after) @cname("fx_rhi_cmd_barrier_buffer");
+extern fn void Device.cmd_barrier_texture(self, Texture texture, Access after) @cname("fx_rhi_cmd_barrier_texture");
+extern fn void Device.cmd_barrier_all(self) @cname("fx_rhi_cmd_barrier_all");

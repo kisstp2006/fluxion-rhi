@@ -88,9 +88,10 @@ fx_rhi_result fx_rhi_device_open_with(const fx_rhi_device_desc *desc, const fx_r
     fx_rhi__pool_init(&device->buffers, sizeof(fx_rhi_buffer_entry));
     fx_rhi__pool_init(&device->textures, sizeof(fx_rhi_texture_entry));
     fx_rhi__pool_init(&device->samplers, sizeof(fx_rhi__native));
-    fx_rhi__pool_init(&device->shaders, sizeof(fx_rhi__native));
+    fx_rhi__pool_init(&device->shaders, sizeof(fx_rhi__shader_entry));
     fx_rhi__pool_init(&device->pipelines, sizeof(fx_rhi_pipeline_entry));
     fx_rhi__pool_init(&device->surfaces, sizeof(fx_rhi_surface_entry));
+    fx_rhi__pool_init(&device->bindless, sizeof(fx_rhi_bindless_entry));
     device->log.text = device->log_text;
     device->log.capacity = sizeof device->log_text;
     *out = device;
@@ -110,7 +111,7 @@ fx_rhi_result fx_rhi_device_open(const fx_rhi_device_desc *desc, fx_rhi_device *
     return fx_rhi_device_open_with(desc, &opener, out);
 }
 
-/* Pipelines before shaders, everything before surfaces. */
+/* Pipelines before shaders, tables before what they hold, everything before surfaces. */
 #define DESTROY_ALL(pool, type, destroy)                                              \
     for (uint32_t at = 0; (entry = fx_rhi__pool_next(&device->pool, &at)) != NULL;)   \
         device->vt->destroy(device->impl, ((type *)entry)->native);                   \
@@ -120,7 +121,8 @@ void fx_rhi_device_close(fx_rhi_device *device) {
     if (!device) return;
     void *entry;
     DESTROY_ALL(pipelines, fx_rhi_pipeline_entry, destroy_pipeline);
-    DESTROY_ALL(shaders, fx_rhi__native, destroy_shader);
+    DESTROY_ALL(shaders, fx_rhi__shader_entry, destroy_shader);
+    DESTROY_ALL(bindless, fx_rhi_bindless_entry, destroy_bindless);
     DESTROY_ALL(samplers, fx_rhi__native, destroy_sampler);
     DESTROY_ALL(textures, fx_rhi_texture_entry, destroy_texture);
     DESTROY_ALL(buffers, fx_rhi_buffer_entry, destroy_buffer);
@@ -128,6 +130,7 @@ void fx_rhi_device_close(fx_rhi_device *device) {
     device->vt->close(device->impl);
     free(device->list.commands);
     free(device->passes);
+    free(device->moved);
     free(device);
 }
 
@@ -159,6 +162,7 @@ fx_rhi_buffer_entry *fx_rhi_buffer_of(fx_rhi_device *device, uint64_t handle) { 
 fx_rhi_texture_entry *fx_rhi_texture_of(fx_rhi_device *device, uint64_t handle) { return fx_rhi__pool_get(&device->textures, handle); }
 fx_rhi_pipeline_entry *fx_rhi_pipeline_of(fx_rhi_device *device, uint64_t handle) { return fx_rhi__pool_get(&device->pipelines, handle); }
 fx_rhi_surface_entry *fx_rhi_surface_of(fx_rhi_device *device, uint64_t handle) { return fx_rhi__pool_get(&device->surfaces, handle); }
+fx_rhi_bindless_entry *fx_rhi_bindless_of(fx_rhi_device *device, uint64_t handle) { return fx_rhi__pool_get(&device->bindless, handle); }
 
 void *fx_rhi_sampler_of(fx_rhi_device *device, uint64_t handle) {
     fx_rhi__native *entry = fx_rhi__pool_get(&device->samplers, handle);

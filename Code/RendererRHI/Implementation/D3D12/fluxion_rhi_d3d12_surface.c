@@ -67,9 +67,34 @@ void fx_rhi__d3d12_surface_size(void *impl, void *native, uint32_t size[2]) {
     size[0] = s->width, size[1] = s->height;
 }
 
-/* What was recorded for the frame goes first: a present is queued behind it. */
+/* What was recorded for the frame goes first: a present is queued behind it.
+ * The pipeline library is kept once enough frames go by with no new
+ * pipeline: a program is often stopped without being closed. */
 fx_rhi_result fx_rhi__d3d12_present(void *impl, void *native, fx_rhi_present_mode mode) {
+    d3d12_device *d = impl;
     d3d12_surface *s = native;
-    fx_rhi_result r = fx_rhi__d3d12_flush(impl);
+    if (d->pipelines_unsaved && ++d->quiet_frames >= D3D12_QUIET_FRAMES) d->quiet_frames = 0, fx_rhi__d3d12_save_library(d);
+    fx_rhi_result r = fx_rhi__d3d12_flush(d);
     return r ? r : fx_rhi_dxgi_present((IDXGISwapChain1 *)s->chain, s->flags, mode);
+}
+
+uint32_t fx_rhi__d3d12_color_spaces(void *impl, void *native) {
+    (void)impl;
+    return fx_rhi_dxgi_color_spaces((IDXGISwapChain1 *)((d3d12_surface *)native)->chain);
+}
+
+/* The buffers let go, remade in the space's format, and their views again;
+ * back in sRGB where the display turns the space down after all. */
+fx_rhi_result fx_rhi__d3d12_set_color_space(void *impl, void *native, fx_rhi_color_space space) {
+    d3d12_surface *s = native;
+    let_go(impl, s);
+    fx_rhi_result r = fx_rhi_dxgi_set_color_space((IDXGISwapChain1 *)s->chain, s->flags, space);
+    if (r != FX_RHI_FAILED) s->space = r ? FX_RHI_COLOR_SPACE_SRGB : space;
+    fx_rhi_result attached = attach_back_buffers(impl, s);
+    return r ? r : attached;
+}
+
+fx_rhi_format fx_rhi__d3d12_surface_format(void *impl, void *native) {
+    (void)impl;
+    return fx_rhi_dxgi_surface_format(((d3d12_surface *)native)->space);
 }

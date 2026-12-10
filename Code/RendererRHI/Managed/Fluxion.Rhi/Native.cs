@@ -81,6 +81,7 @@ internal static unsafe class Native
     [DllImport(Lib, ExactSpelling = true)] internal static extern Result fx_rhi_create_buffer(void* device, BufferDesc* desc, GpuBuffer* out_);
     [DllImport(Lib, ExactSpelling = true)] internal static extern void fx_rhi_destroy_buffer(void* device, GpuBuffer buffer);
     [DllImport(Lib, ExactSpelling = true)] internal static extern Result fx_rhi_update_buffer(void* device, GpuBuffer buffer, nuint offset, void* bytes, nuint size);
+    [DllImport(Lib, ExactSpelling = true)] internal static extern Result fx_rhi_read_buffer(void* device, GpuBuffer buffer, nuint offset, void* out_, nuint size);
     [DllImport(Lib, ExactSpelling = true)] internal static extern Result fx_rhi_create_texture(void* device, TextureDesc* desc, Texture* out_);
     [DllImport(Lib, ExactSpelling = true)] internal static extern void fx_rhi_destroy_texture(void* device, Texture texture);
     [DllImport(Lib, ExactSpelling = true)]
@@ -92,17 +93,28 @@ internal static unsafe class Native
     [DllImport(Lib, ExactSpelling = true)] internal static extern Result fx_rhi_create_shader(void* device, ShaderDescNative* desc, Shader* out_);
     [DllImport(Lib, ExactSpelling = true)] internal static extern void fx_rhi_destroy_shader(void* device, Shader shader);
     [DllImport(Lib, ExactSpelling = true)] internal static extern Result fx_rhi_create_pipeline(void* device, PipelineDescNative* desc, Pipeline* out_);
+    [DllImport(Lib, ExactSpelling = true)] internal static extern Result fx_rhi_create_compute_pipeline(void* device, ComputePipelineDescNative* desc, Pipeline* out_);
     [DllImport(Lib, ExactSpelling = true)] internal static extern void fx_rhi_destroy_pipeline(void* device, Pipeline pipeline);
+    [DllImport(Lib, ExactSpelling = true)] internal static extern Result fx_rhi_create_bindless(void* device, BindlessDescNative* desc, Bindless* out_);
+    [DllImport(Lib, ExactSpelling = true)] internal static extern void fx_rhi_destroy_bindless(void* device, Bindless table);
+    [DllImport(Lib, ExactSpelling = true)] internal static extern Result fx_rhi_bindless_texture(void* device, Bindless table, uint index, Texture texture);
+    [DllImport(Lib, ExactSpelling = true)] internal static extern Result fx_rhi_bindless_sampler(void* device, Bindless table, uint index, Sampler sampler);
     [DllImport(Lib, ExactSpelling = true)] internal static extern Result fx_rhi_create_surface(void* device, SurfaceDesc* desc, Surface* out_);
     [DllImport(Lib, ExactSpelling = true)] internal static extern void fx_rhi_destroy_surface(void* device, Surface surface);
     [DllImport(Lib, ExactSpelling = true)] internal static extern Result fx_rhi_resize_surface(void* device, Surface surface, uint width, uint height);
     [DllImport(Lib, ExactSpelling = true)] internal static extern Result fx_rhi_surface_size(void* device, Surface surface, uint* width, uint* height);
     [DllImport(Lib, ExactSpelling = true)] internal static extern Result fx_rhi_set_present_mode(void* device, Surface surface, PresentMode mode);
     [DllImport(Lib, ExactSpelling = true)] internal static extern Result fx_rhi_present(void* device, Surface surface);
+    [DllImport(Lib, ExactSpelling = true)] internal static extern uint fx_rhi_surface_color_spaces(void* device, Surface surface);
+    [DllImport(Lib, ExactSpelling = true)] internal static extern Result fx_rhi_set_color_space(void* device, Surface surface, ColorSpace space);
+    [DllImport(Lib, ExactSpelling = true)] internal static extern Format fx_rhi_surface_format(void* device, Surface surface);
 
     [DllImport(Lib, ExactSpelling = true), SuppressGCTransition] internal static extern void fx_rhi_begin(void* device);
     [DllImport(Lib, ExactSpelling = true), SuppressGCTransition] internal static extern void fx_rhi_record(void* device, Command* commands, nuint count);
     [DllImport(Lib, ExactSpelling = true)] internal static extern Result fx_rhi_submit(void* device);
+    [DllImport(Lib, ExactSpelling = true)] internal static extern Result fx_rhi_submit_to(void* device, Queue queue, Fence wait, Fence* done);
+    [DllImport(Lib, ExactSpelling = true)] internal static extern bool fx_rhi_fence_reached(void* device, Fence fence);
+    [DllImport(Lib, ExactSpelling = true)] internal static extern Result fx_rhi_wait_fence(void* device, Fence fence);
 
     [DllImport(Lib, ExactSpelling = true), SuppressGCTransition] internal static extern void fx_rhi_cmd_begin_pass(void* device, PassDesc* pass);
     [DllImport(Lib, ExactSpelling = true), SuppressGCTransition] internal static extern void fx_rhi_cmd_end_pass(void* device);
@@ -119,4 +131,20 @@ internal static unsafe class Native
     internal static extern void fx_rhi_cmd_draw_indexed(void* device, uint index_count, uint instance_count, uint first_index, int base_vertex);
     [DllImport(Lib, ExactSpelling = true), SuppressGCTransition] internal static extern void fx_rhi_cmd_generate_mips(void* device, Texture texture);
     [DllImport(Lib, ExactSpelling = true), SuppressGCTransition] internal static extern void fx_rhi_cmd_timestamp(void* device, uint mark);
+    [DllImport(Lib, ExactSpelling = true), SuppressGCTransition]
+    internal static extern void fx_rhi_cmd_set_storage_buffer(void* device, uint slot, GpuBuffer buffer, uint offset, uint size);
+    [DllImport(Lib, ExactSpelling = true), SuppressGCTransition] internal static extern void fx_rhi_cmd_set_storage_texture(void* device, uint slot, Texture texture, uint mip);
+    [DllImport(Lib, ExactSpelling = true), SuppressGCTransition] internal static extern void fx_rhi_cmd_set_bindless(void* device, Bindless table);
+    [DllImport(Lib, ExactSpelling = true), SuppressGCTransition] internal static extern void fx_rhi_cmd_dispatch(void* device, uint x, uint y, uint z);
+    [DllImport(Lib, ExactSpelling = true), SuppressGCTransition] internal static extern void fx_rhi_cmd_dispatch_indirect(void* device, GpuBuffer buffer, uint offset);
+    [DllImport(Lib, ExactSpelling = true), SuppressGCTransition]
+    internal static extern void fx_rhi_cmd_draw_indirect(void* device, GpuBuffer buffer, uint offset, uint draw_count, uint stride, GpuBuffer count_buffer, uint count_offset);
+    [DllImport(Lib, ExactSpelling = true), SuppressGCTransition]
+    internal static extern void fx_rhi_cmd_draw_indexed_indirect(void* device, GpuBuffer buffer, uint offset, uint draw_count, uint stride, GpuBuffer count_buffer, uint count_offset);
+    [DllImport(Lib, ExactSpelling = true), SuppressGCTransition] internal static extern void fx_rhi_cmd_draw_mesh(void* device, uint x, uint y, uint z);
+    [DllImport(Lib, ExactSpelling = true), SuppressGCTransition]
+    internal static extern void fx_rhi_cmd_draw_mesh_indirect(void* device, GpuBuffer buffer, uint offset, uint draw_count, uint stride, GpuBuffer count_buffer, uint count_offset);
+    [DllImport(Lib, ExactSpelling = true), SuppressGCTransition] internal static extern void fx_rhi_cmd_barrier_buffer(void* device, GpuBuffer buffer, Access after);
+    [DllImport(Lib, ExactSpelling = true), SuppressGCTransition] internal static extern void fx_rhi_cmd_barrier_texture(void* device, Texture texture, Access after);
+    [DllImport(Lib, ExactSpelling = true), SuppressGCTransition] internal static extern void fx_rhi_cmd_barrier_all(void* device);
 }

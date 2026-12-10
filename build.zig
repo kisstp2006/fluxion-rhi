@@ -163,7 +163,22 @@ pub fn build(b: *std.Build) void {
     const gpu_test = b.addExecutable(.{ .name = "fluxion-rhi-gpu-tests", .root_module = gpu_mod });
     const run_gpu_test = b.addRunArtifact(gpu_test);
     run_gpu_test.expectExitCode(0);
-    b.step("test-gpu", "Run each backend this machine has on its GPU").dependOn(&run_gpu_test.step);
+    const gpu_step = b.step("test-gpu", "Run each backend this machine has on its GPU");
+    gpu_step.dependOn(&run_gpu_test.step);
+
+    // And beyond drawing, on each card: C11 still, with C23's #embed for its
+    // shaders in Data/Base/Shaders/Tests/.
+    const embed_flags = std.mem.concat(b.allocator, []const u8, &.{ c_flags, &.{"-Wno-c23-extensions"} }) catch @panic("OOM");
+    const compute_mod = b.createModule(.{ .target = target, .optimize = optimize, .link_libc = true });
+    includes(b, compute_mod, own);
+    compute_mod.addIncludePath(b.path("Tools/Common"));
+    compute_mod.addCSourceFile(.{ .file = b.path(test_dir ++ "compute_c.c"), .flags = embed_flags });
+    compute_mod.linkLibrary(static);
+    if (target.result.os.tag == .windows) for ([_][]const u8{ "user32", "gdi32", "opengl32" }) |lib| compute_mod.linkSystemLibrary(lib, .{});
+    const compute_test = b.addExecutable(.{ .name = "fluxion-rhi-compute-tests", .root_module = compute_mod });
+    const run_compute_test = b.addRunArtifact(compute_test);
+    run_compute_test.expectExitCode(0);
+    gpu_step.dependOn(&run_compute_test.step);
 
     // zig build bench [-- --out rhi.json]: draws, state changes, recording
     // and uploads on every backend this machine opens.
@@ -171,8 +186,7 @@ pub fn build(b: *std.Build) void {
     includes(b, bench_mod, own);
     bench_mod.addIncludePath(b.path("Tools/Common"));
     // C11 still, with C23's #embed for its shaders in Data/Base/Shaders/Bench/.
-    const bench_flags = std.mem.concat(b.allocator, []const u8, &.{ c_flags, &.{"-Wno-c23-extensions"} }) catch @panic("OOM");
-    bench_mod.addCSourceFile(.{ .file = b.path("Tools/Bench/bench.c"), .flags = bench_flags });
+    bench_mod.addCSourceFile(.{ .file = b.path("Tools/Bench/bench.c"), .flags = embed_flags });
     bench_mod.linkLibrary(static);
     if (target.result.os.tag == .windows) for ([_][]const u8{ "user32", "gdi32", "opengl32" }) |lib| bench_mod.linkSystemLibrary(lib, .{});
     const bench = b.addExecutable(.{ .name = "fluxion-rhi-bench", .root_module = bench_mod });
@@ -185,9 +199,11 @@ pub fn build(b: *std.Build) void {
     const c3 = b.addSystemCommand(&.{ c3c, "compile-test", "--test-quiet" });
     c3.addFileArg2(b.path(core_dir ++ "C3/fluxion_rhi.c3"), .{ .make_absolute = true });
     c3.addFileArg2(b.path(test_dir ++ "fluxion_rhi_test.c3"), .{ .make_absolute = true });
+    c3.addFileArg2(b.path(test_dir ++ "fluxion_rhi_compute_test.c3"), .{ .make_absolute = true });
     c3.addArg("-l");
     c3.addFileArg2(static.getEmittedBin(), .{ .make_absolute = true });
-    if (target.result.os.tag == .windows) c3.addArgs(&.{ "-l", "kernel32" });
+    // user32 for the window an HDR surface is made on.
+    if (target.result.os.tag == .windows) c3.addArgs(&.{ "-l", "kernel32", "-l", "user32" });
     c3.addArg("--obj-out");
     _ = c3.addOutputDirectoryArg2("c3-obj", .{ .make_absolute = true });
     c3.addArg("-o");

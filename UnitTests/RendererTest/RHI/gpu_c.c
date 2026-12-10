@@ -127,9 +127,10 @@ static void a_pass_clears(fx_rhi_device *device) {
 /* A green triangle over the top-left quarter of a blue target, by viewport,
  * drawn plainly and by index: the picture's top row is read back first. */
 static void a_draw_lands_where_the_viewport_says(fx_rhi_device *device) {
-    fx_rhi_shader_desc sd = {.glsl = {glsl_vertex, glsl_fragment},
-                             .hlsl = {hlsl_vertex, hlsl_fragment},
-                             .spirv = {spirv_vertex, sizeof spirv_vertex / 4, spirv_fragment, sizeof spirv_fragment / 4}};
+    fx_rhi_shader_desc sd = {.glsl = {.vertex = glsl_vertex, .fragment = glsl_fragment},
+                             .hlsl = {.vertex = hlsl_vertex, .fragment = hlsl_fragment},
+                             .spirv = {.vertex = spirv_vertex, .vertex_count = sizeof spirv_vertex / 4,
+                                       .fragment = spirv_fragment, .fragment_count = sizeof spirv_fragment / 4}};
     fx_rhi_shader shader;
     FX_REQUIRE(fx_rhi_create_shader(device, &sd, &shader) == FX_RHI_OK);
     static const fx_rhi_vertex_attribute attribute = {0, FX_RHI_FLOAT2, 0, 0};
@@ -275,7 +276,7 @@ static void cache_keep(void *context, const uint8_t key[32], const char *target,
 static void hlsl_is_kept_and_found(bool software) {
     memory_cache kept = {0};
     fx_rhi_shader_cache cache = {.context = &kept, .load = cache_load, .store = cache_store, .keep_source = cache_keep};
-    fx_rhi_shader_desc sd = {.hlsl = {hlsl_vertex, hlsl_fragment}};
+    fx_rhi_shader_desc sd = {.hlsl = {.vertex = hlsl_vertex, .fragment = hlsl_fragment}};
     static const fx_rhi_backend backends[] = {FX_RHI_D3D11, FX_RHI_D3D11, FX_RHI_D3D12};
     for (int round = 0; round < 3; round++) {
         fx_rhi_device_desc desc = {.backend = backends[round], .software = software, .shader_cache = &cache};

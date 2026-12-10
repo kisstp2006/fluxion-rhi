@@ -1,15 +1,17 @@
 /* SPDX-License-Identifier: BSL-1.0 */
-/* Buffers (on the card and copied into, or renamed in host memory),
- * textures (their views, uploads, readback and chains of levels), samplers,
- * and what an unbound slot reads. */
+/* Buffers (on the card and copied into, or renamed in host memory; read
+ * back where shaders write them), textures (their views, uploads, readback
+ * and chains of levels), samplers, bindless tables, and what an unbound slot
+ * reads. */
 #include "fluxion_rhi_vulkan.h"
 
 static const VkMemoryPropertyFlags host = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
 
 /* ---- Buffers ------------------------------------------------------------ */
 
-/* Through the open recording, after whatever read it and before whatever
- * reads it next. */
+/* Through the open recording, after whatever read it (or wrote it, from a
+ * shader) and before whatever reads or writes it next. The compute queue
+ * waits for the recording before it uses the buffer. */
 static fx_rhi_result copy_local(vkr_device *d, vkr_buffer *b, size_t offset, size_t size) {
     VkBuffer from;
     VkDeviceSize at;
@@ -17,16 +19,17 @@ static fx_rhi_result copy_local(vkr_device *d, vkr_buffer *b, size_t offset, siz
     fx_rhi_result r = fx_rhi__vk_staging(d, size, &from, &at, &mapped);
     if (r) return r;
     fx_vk_copy_to_mapped(mapped, b->shadow + offset, size);
-    VkBufferMemoryBarrier around = {VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER, NULL, 0, VK_ACCESS_TRANSFER_WRITE_BIT, VK_QUEUE_FAMILY_IGNORED,
+    const vkr_masks *m = &d->masks[VKR_GRAPHICS];
+    VkAccessFlags written = b->storage ? VK_ACCESS_SHADER_WRITE_BIT : 0;
+    VkBufferMemoryBarrier around = {VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER, NULL, written, VK_ACCESS_TRANSFER_WRITE_BIT, VK_QUEUE_FAMILY_IGNORED,
                                     VK_QUEUE_FAMILY_IGNORED, b->current.buffer, offset, size};
-    VkPipelineStageFlags reads = VK_PIPELINE_STAGE_VERTEX_INPUT_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
-    if (b->current.busy > d->completed) d->vk.cmdPipelineBarrier(d->cmd, reads, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 1, &around, 0, NULL);
+    if (!fx_rhi__vk_idle(d, &b->current)) d->vk.cmdPipelineBarrier(d->cmd, m->reads, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 1, &around, 0, NULL);
     VkBufferCopy copy = {at, offset, size};
     d->vk.cmdCopyBuffer(d->cmd, from, b->current.buffer, 1, &copy);
     around.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-    around.dstAccessMask = VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_INDEX_READ_BIT;
-    d->vk.cmdPipelineBarrier(d->cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, reads, 0, 0, NULL, 1, &around, 0, NULL);
-    b->current.busy = vkr_serial(d);
+    around.dstAccessMask = m->read_access | written;
+    d->vk.cmdPipelineBarrier(d->cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, m->reads, 0, 0, NULL, 1, &around, 0, NULL);
+    b->current.busy[VKR_GRAPHICS] = d->uploaded = vkr_serial(d);
     d->has_work = true;
     return FX_RHI_OK;
 }
@@ -46,13 +49,12 @@ static fx_rhi_result unsettle(vkr_device *d, vkr_buffer *b) {
 /* In place where the GPU is done with it; else into a version it is done
  * with, or a new one, which starts as the CPU copy. */
 static fx_rhi_result write_version(vkr_device *d, vkr_buffer *b, size_t offset, size_t size) {
-    if (b->current.busy > d->completed) fx_rhi__vk_poll(d);
-    if (b->current.busy <= d->completed) {
+    if (fx_rhi__vk_idle(d, &b->current)) {
         fx_vk_copy_to_mapped(b->current.mapped + offset, b->shadow + offset, size);
         return FX_RHI_OK;
     }
     uint32_t i = 0;
-    while (i < b->spare_count && b->spare[i].busy > d->completed) i++;
+    while (i < b->spare_count && !fx_rhi__vk_idle(d, &b->spare[i])) i++;
     vkr_version next;
     if (i < b->spare_count) {
         next = b->spare[i];
@@ -82,25 +84,28 @@ static void release_buffer(vkr_device *d, vkr_buffer *b) {
 }
 
 /* A mesh on the card (mapped where the card's memory is the CPU's); what is
- * rewritten often, and uniforms, in host memory. Whole words; uniform blocks
- * whole vec4s. A vertex buffer may stand in for an empty uniform slot and
- * the other way round. */
+ * rewritten often, and uniforms, in host memory; what shaders write on the
+ * card always, copied into and out of. Whole words; uniform blocks whole
+ * vec4s. A vertex buffer may stand in for an empty uniform slot and the
+ * other way round. */
 fx_rhi_result fx_rhi__vk_create_buffer(void *impl, const fx_rhi_buffer_desc *desc, void **native) {
     vkr_device *d = impl;
     static const VkBufferUsageFlags usages[] = {VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, VK_BUFFER_USAGE_INDEX_BUFFER_BIT,
-                                                VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT};
-    bool hosted = desc->dynamic || desc->kind == FX_RHI_UNIFORM_BUFFER;
+                                                VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT};
+    bool storage = desc->kind == FX_RHI_STORAGE_BUFFER || (desc->usage & FX_RHI_BUFFER_STORAGE);
+    bool hosted = !storage && (desc->dynamic || desc->kind == FX_RHI_UNIFORM_BUFFER);
     size_t align = desc->kind == FX_RHI_UNIFORM_BUFFER ? 16 : 4, size = desc->size ? (desc->size + align - 1) & ~(align - 1) : align;
     vkr_buffer *b = calloc(1, sizeof *b);
     if (!b) return FX_RHI_OUT_OF_MEMORY;
     if (!(b->shadow = calloc(1, size))) return free(b), FX_RHI_OUT_OF_MEMORY;
-    b->size = size;
-    b->usage = usages[desc->kind] | (hosted ? 0 : VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+    b->size = size, b->storage = storage;
+    b->usage = usages[desc->kind] | (storage ? VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT : 0) |
+               (desc->usage & FX_RHI_BUFFER_INDIRECT ? VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT : 0) | (hosted ? 0 : VK_BUFFER_USAGE_TRANSFER_DST_BIT);
     size_t initial = desc->data ? (desc->data_size < size ? desc->data_size : size) : 0;
     if (initial) memcpy(b->shadow, desc->data, initial);
     b->written = initial;
     fx_rhi_result r;
-    if (hosted || d->unified) {
+    if (hosted || (d->unified && !storage)) {
         r = fx_rhi__vk_buffer(d, size, b->usage, host, hosted ? 0 : VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &b->current);
         if (!r && initial) fx_vk_copy_to_mapped(b->current.mapped, b->shadow, initial);
     } else {
@@ -124,7 +129,34 @@ fx_rhi_result fx_rhi__vk_update_buffer(void *impl, void *native, size_t offset, 
     memcpy(b->shadow + offset, bytes, size);
     if (offset + size > b->written) b->written = offset + size;
     if (!b->local) return write_version(d, b, offset, size);
-    return ++b->rewrites < VKR_RESTLESS ? copy_local(d, b, offset, size) : unsettle(d, b);
+    return b->storage || ++b->rewrites < VKR_RESTLESS ? copy_local(d, b, offset, size) : unsettle(d, b);
+}
+
+/* Bytes only the CPU wrote are its own copy's; what shaders write is copied
+ * into the landing buffer behind everything submitted to either queue, and
+ * waited for. */
+fx_rhi_result fx_rhi__vk_read_buffer(void *impl, void *native, size_t offset, void *out, size_t size) {
+    vkr_device *d = impl;
+    vkr_buffer *b = native;
+    if (!b->storage) {
+        memcpy(out, b->shadow + offset, size);
+        return FX_RHI_OK;
+    }
+    fx_rhi_result r;
+    if ((r = fx_rhi__vk_land(d, size)) || (r = fx_rhi__vk_ensure(d))) return r;
+    const vkr_masks *m = &d->masks[VKR_GRAPHICS];
+    fx_rhi__vk_memory_barrier(d, m->shaders, VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+    VkBufferCopy copy = {offset, 0, size};
+    d->vk.cmdCopyBuffer(d->cmd, b->current.buffer, d->landing.buffer, 1, &copy);
+    fx_rhi__vk_memory_barrier(d, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
+    b->current.busy[VKR_GRAPHICS] = vkr_serial(d);
+    fx_rhi__vk_poll(d);
+    d->wait_compute = d->compute.submitted;
+    r = fx_rhi__vk_finish(d);
+    d->wait_compute = 0;
+    if (r || (r = fx_rhi__vk_wait_for(d, d->submitted))) return r;
+    memcpy(out, d->landing.mapped, size);
+    return FX_RHI_OK;
 }
 
 /* ---- Textures ----------------------------------------------------------- */
@@ -137,6 +169,16 @@ static VkImageAspectFlags aspect_of(fx_rhi_format format) {
 static fx_rhi_result make_view(vkr_device *d, const vkr_texture *t, VkImageViewType type, VkImageSubresourceRange range, VkImageView *out) {
     VkImageViewCreateInfo vi = {VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, NULL, 0, t->image, type, t->vk_format, {0}, range};
     return fx_rhi__vk_result(d->vk.createImageView(d->device, &vi, NULL, out));
+}
+
+/* A level as a shader writes it: every layer of it, or the whole of a
+ * volume's level; made the first time and kept. */
+fx_rhi_result fx_rhi__vk_storage_view(vkr_device *d, vkr_texture *t, uint32_t mip, VkImageView *out) {
+    if (t->storage_views[mip]) return *out = t->storage_views[mip], FX_RHI_OK;
+    VkImageViewType type = t->volume ? VK_IMAGE_VIEW_TYPE_3D : t->layers > 1 ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D;
+    fx_rhi_result r = make_view(d, t, type, vkr_range(t->aspect, mip, 1, 0, t->layers), &t->storage_views[mip]);
+    *out = t->storage_views[mip];
+    return r;
 }
 
 /* A level of a layer (a volume's slice, through a 2D view of the 3D image)
@@ -159,6 +201,9 @@ fx_rhi_result fx_rhi__vk_target_view(vkr_device *d, vkr_texture *t, uint32_t mip
 
 void fx_rhi__vk_free_texture(vkr_device *d, vkr_texture *t) {
     for (uint32_t i = 0; i < t->target_count; i++) d->vk.destroyImageView(d->device, t->targets[i].view, NULL);
+    for (uint32_t i = 0; t->storage_views && i < t->mip_levels; i++)
+        if (t->storage_views[i]) d->vk.destroyImageView(d->device, t->storage_views[i], NULL);
+    free(t->storage_views);
     if (t->read_view != t->view) d->vk.destroyImageView(d->device, t->read_view, NULL);
     if (t->view) d->vk.destroyImageView(d->device, t->view, NULL);
     if (t->image) d->vk.destroyImage(d->device, t->image, NULL);
@@ -220,7 +265,8 @@ fx_rhi_result fx_rhi__vk_create_texture(void *impl, const fx_rhi_texture_desc *d
     VkFormat format = fx_rhi__vk_format(desc->format);
     if (!format || !(d->caps.formats[desc->format].dimensions >> desc->dimension & 1)) return FX_RHI_UNSUPPORTED;
     bool depth = fx_rhi_format_describe(desc->format)->depth, sampled = desc->usage & FX_RHI_USAGE_SAMPLED,
-         drawn = desc->usage & FX_RHI_USAGE_RENDER_TARGET, volume = desc->dimension == FX_RHI_D3, multisampled = desc->samples > 1;
+         drawn = desc->usage & FX_RHI_USAGE_RENDER_TARGET, volume = desc->dimension == FX_RHI_D3, multisampled = desc->samples > 1,
+         written = desc->usage & FX_RHI_USAGE_STORAGE;
     vkr_texture *t = calloc(1, sizeof *t);
     if (!t) return FX_RHI_OUT_OF_MEMORY;
     *t = (vkr_texture){
@@ -236,8 +282,13 @@ fx_rhi_result fx_rhi__vk_create_texture(void *impl, const fx_rhi_texture_desc *d
         usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
         t->rest = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
     } else {
-        usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | (drawn ? VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT : 0);
+        usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | (drawn ? VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT : 0) |
+                (written ? VK_IMAGE_USAGE_STORAGE_BIT : 0);
         t->rest = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        if (written && !(t->storage_views = calloc(desc->mip_levels, sizeof *t->storage_views))) {
+            free(t);
+            return FX_RHI_OUT_OF_MEMORY;
+        }
     }
     VkImageCreateFlags flags = (desc->dimension == FX_RHI_CUBE ? VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT : 0) |
                                (volume && drawn ? VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT : 0);
@@ -296,13 +347,7 @@ fx_rhi_result fx_rhi__vk_read_texture(void *impl, void *native, const fx_rhi_tex
     size_t row_bytes = fx_rhi_format_row_bytes(t->format, w);
     VkDeviceSize size = (VkDeviceSize)row_bytes * h;
     fx_rhi_result r;
-    if (size > d->landing_size) {
-        vkr_version landing;
-        if ((r = fx_rhi__vk_buffer(d, size, VK_BUFFER_USAGE_TRANSFER_DST_BIT, host, VK_MEMORY_PROPERTY_HOST_CACHED_BIT, &landing))) return r;
-        if (d->landing.buffer) fx_rhi__vk_bury(d, (vkr_grave){.kind = VKR_GRAVE_VERSION, .u.version = d->landing});
-        d->landing = landing, d->landing_size = size;
-    }
-    if ((r = fx_rhi__vk_ensure(d))) return r;
+    if ((r = fx_rhi__vk_land(d, size)) || (r = fx_rhi__vk_ensure(d))) return r;
     VkImageSubresourceRange range = level_range(t, sub.mip, sub.layer, 1);
     vkr_barriers b = {0};
     fx_rhi__vk_move(&b, t->image, range, t->rest, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, false);
@@ -385,22 +430,96 @@ void fx_rhi__vk_destroy_sampler(void *impl, void *native) {
     free(s);
 }
 
+/* ---- Bindless tables ---------------------------------------------------- */
+
+/* A pool of its own and one set, its textures as many as it has (the
+ * binding's count is variable); every index reads the dummy texture and
+ * sampler until it is written. Written in place, after the set is bound. */
+fx_rhi_result fx_rhi__vk_create_bindless(void *impl, const fx_rhi_bindless_desc *desc, void **native) {
+    vkr_device *d = impl;
+    uint32_t textures = desc->textures ? desc->textures : 1;
+    vkr_bindless *t = calloc(1, sizeof *t);
+    VkDescriptorImageInfo *infos = calloc(textures > VKR_BINDLESS_SAMPLERS ? textures : VKR_BINDLESS_SAMPLERS, sizeof *infos);
+    fx_rhi_result r = t && infos ? FX_RHI_OK : FX_RHI_OUT_OF_MEMORY;
+    VkDescriptorPoolSize sizes[2] = {{VK_DESCRIPTOR_TYPE_SAMPLER, VKR_BINDLESS_SAMPLERS}, {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, textures}};
+    VkDescriptorPoolCreateInfo pi = {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, NULL, VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT, 1, 2, sizes};
+    if (!r) r = fx_rhi__vk_result(d->vk.createDescriptorPool(d->device, &pi, NULL, &t->pool));
+    VkDescriptorSetVariableDescriptorCountAllocateInfo variable = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_VARIABLE_DESCRIPTOR_COUNT_ALLOCATE_INFO, NULL, 1, &textures};
+    VkDescriptorSetAllocateInfo ai = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, &variable, t ? t->pool : VK_NULL_HANDLE, 1, &d->layouts[VKR_SET_BINDLESS]};
+    if (!r) r = fx_rhi__vk_result(d->vk.allocateDescriptorSets(d->device, &ai, &t->set));
+    if (!r) {
+        for (uint32_t i = 0; i < VKR_BINDLESS_SAMPLERS; i++) infos[i] = (VkDescriptorImageInfo){d->dummy_sampler.sampler, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED};
+        VkWriteDescriptorSet write = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, t->set, 0, 0, VKR_BINDLESS_SAMPLERS, VK_DESCRIPTOR_TYPE_SAMPLER, infos, NULL, NULL};
+        d->vk.updateDescriptorSets(d->device, 1, &write, 0, NULL);
+        for (uint32_t i = 0; i < textures; i++)
+            infos[i] = (VkDescriptorImageInfo){VK_NULL_HANDLE, d->dummy_texture->view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+        write = (VkWriteDescriptorSet){VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, t->set, 1, 0, textures, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, infos, NULL, NULL};
+        d->vk.updateDescriptorSets(d->device, 1, &write, 0, NULL);
+    }
+    free(infos);
+    if (r) {
+        if (t && t->pool) d->vk.destroyDescriptorPool(d->device, t->pool, NULL);
+        free(t);
+        return r;
+    }
+    *native = t;
+    return FX_RHI_OK;
+}
+
+void fx_rhi__vk_destroy_bindless(void *impl, void *native) {
+    vkr_bindless *t = native;
+    fx_rhi__vk_bury(impl, (vkr_grave){.kind = VKR_GRAVE_POOL, .u.pool = t->pool});
+    free(t);
+}
+
+fx_rhi_result fx_rhi__vk_bindless_texture(void *impl, void *table, uint32_t index, void *texture) {
+    vkr_device *d = impl;
+    const vkr_texture *t = texture ? texture : d->dummy_texture;
+    VkDescriptorImageInfo info = {VK_NULL_HANDLE, t->read_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    VkWriteDescriptorSet write = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, ((vkr_bindless *)table)->set, 1, index, 1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, &info,
+                                  NULL, NULL};
+    d->vk.updateDescriptorSets(d->device, 1, &write, 0, NULL);
+    return FX_RHI_OK;
+}
+
+fx_rhi_result fx_rhi__vk_bindless_sampler(void *impl, void *table, uint32_t index, void *sampler) {
+    vkr_device *d = impl;
+    VkDescriptorImageInfo info = {((vkr_sampler *)sampler)->sampler, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED};
+    VkWriteDescriptorSet write = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, ((vkr_bindless *)table)->set, 0, index, 1, VK_DESCRIPTOR_TYPE_SAMPLER, &info, NULL, NULL};
+    d->vk.updateDescriptorSets(d->device, 1, &write, 0, NULL);
+    return FX_RHI_OK;
+}
+
 /* ---- What an unbound slot reads ----------------------------------------- */
 
+/* A buffer of zeros on the card that stands for any kind, a white texture,
+ * a plain sampler, and an image open to storage (in the general layout for
+ * good). */
 fx_rhi_result fx_rhi__vk_make_dummies(vkr_device *d) {
-    static const uint8_t white[4] = {255, 255, 255, 255};
-    fx_rhi_buffer_desc bd = {FX_RHI_UNIFORM_BUFFER, false, 16, NULL, 0, NULL};
+    static const uint8_t white[4] = {255, 255, 255, 255}, zero[16] = {0};
+    fx_rhi_buffer_desc bd = {.kind = FX_RHI_UNIFORM_BUFFER, .usage = FX_RHI_BUFFER_STORAGE, .size = sizeof zero, .data = zero, .data_size = sizeof zero};
     fx_rhi_texture_desc td = {FX_RHI_D2, 1, 1, 1, 1, 1, FX_RHI_RGBA8_UNORM, FX_RHI_USAGE_SAMPLED, white, 4, 0, {0}, NULL};
+    fx_rhi_texture_desc image = td;
+    image.usage = FX_RHI_USAGE_STORAGE, image.data = NULL;
     fx_rhi_sampler_desc sd = {0};
     fx_rhi_result r = fx_rhi__vk_create_buffer(d, &bd, (void **)&d->dummy_buffer);
     if (!r) r = fx_rhi__vk_create_texture(d, &td, (void **)&d->dummy_texture);
+    if (!r) r = fx_rhi__vk_create_texture(d, &image, (void **)&d->dummy_image);
     if (!r) r = make_sampler(d, &sd, &d->dummy_sampler.sampler);
+    if (!r) {
+        vkr_texture *t = d->dummy_image;
+        vkr_barriers b = {0};
+        fx_rhi__vk_move(&b, t->image, vkr_range(t->aspect, 0, 1, 0, 1), t->rest, VK_IMAGE_LAYOUT_GENERAL, true);
+        fx_rhi__vk_barrier(d, &b);
+        t->rest = VK_IMAGE_LAYOUT_GENERAL;
+    }
     return r;
 }
 
 void fx_rhi__vk_free_dummies(vkr_device *d) {
     if (d->dummy_buffer) fx_rhi__vk_destroy_buffer(d, d->dummy_buffer);
     if (d->dummy_texture) fx_rhi__vk_destroy_texture(d, d->dummy_texture);
+    if (d->dummy_image) fx_rhi__vk_destroy_texture(d, d->dummy_image);
     if (d->dummy_sampler.sampler) fx_rhi__vk_bury(d, (vkr_grave){.kind = VKR_GRAVE_SAMPLER, .u.sampler = d->dummy_sampler.sampler});
-    d->dummy_buffer = NULL, d->dummy_texture = NULL, d->dummy_sampler.sampler = VK_NULL_HANDLE;
+    d->dummy_buffer = NULL, d->dummy_texture = NULL, d->dummy_image = NULL, d->dummy_sampler.sampler = VK_NULL_HANDLE;
 }

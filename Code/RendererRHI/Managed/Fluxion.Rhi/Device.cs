@@ -69,25 +69,35 @@ public sealed unsafe class Device : IDisposable
     // --- Buffers -------------------------------------------------------------
 
     /// <summary>size zero: as big as data.</summary>
-    public GpuBuffer CreateBuffer<T>(BufferKind kind, ReadOnlySpan<T> data, bool dynamic = false, nuint size = 0, string? label = null) where T : unmanaged
+    public GpuBuffer CreateBuffer<T>(BufferKind kind, ReadOnlySpan<T> data, bool dynamic = false, nuint size = 0, string? label = null,
+                                     BufferUsage usage = BufferUsage.None) where T : unmanaged
     {
         using var arena = new Utf8Arena();
         nuint bytes = (nuint)(data.Length * sizeof(T));
         fixed (T* p = data)
         {
-            var desc = new BufferDesc { Kind = kind, Dynamic = dynamic, Size = size != 0 ? size : bytes, Data = p, DataSize = bytes, Label = arena.Add(label) };
+            var desc = new BufferDesc
+            {
+                Kind = kind, Usage = usage, Dynamic = dynamic, Size = size != 0 ? size : bytes, Data = p, DataSize = bytes, Label = arena.Add(label),
+            };
             GpuBuffer out_;
             Check(Native.fx_rhi_create_buffer(Live, &desc, &out_));
             return out_;
         }
     }
 
-    public GpuBuffer CreateBuffer(BufferKind kind, nuint size, bool dynamic = false, string? label = null) =>
-        CreateBuffer<byte>(kind, default, dynamic, size, label);
+    public GpuBuffer CreateBuffer(BufferKind kind, nuint size, bool dynamic = false, string? label = null, BufferUsage usage = BufferUsage.None) =>
+        CreateBuffer<byte>(kind, default, dynamic, size, label, usage);
 
     public void UpdateBuffer<T>(GpuBuffer buffer, nuint offset, ReadOnlySpan<T> data) where T : unmanaged
     {
         fixed (T* p = data) Check(Native.fx_rhi_update_buffer(Live, buffer, offset, p, (nuint)(data.Length * sizeof(T))));
+    }
+
+    /// <summary>What the GPU left in a buffer, once everything submitted is done.</summary>
+    public void ReadBuffer<T>(GpuBuffer buffer, nuint offset, Span<T> into) where T : unmanaged
+    {
+        fixed (T* p = into) Check(Native.fx_rhi_read_buffer(Live, buffer, offset, p, (nuint)(into.Length * sizeof(T))));
     }
 
     public void Destroy(GpuBuffer buffer) => Native.fx_rhi_destroy_buffer(Live, buffer);
@@ -148,17 +158,29 @@ public sealed unsafe class Device : IDisposable
     public Shader CreateShader(ShaderSources sources)
     {
         using var arena = new Utf8Arena();
-        fixed (uint* sv = sources.SpirvVertex, sf = sources.SpirvFragment)
+        fixed (uint* sv = sources.SpirvVertex, sf = sources.SpirvFragment, sc = sources.SpirvCompute, st = sources.SpirvTask, sm = sources.SpirvMesh)
+        fixed (byte* dv = sources.DxilVertex, df = sources.DxilFragment, dc = sources.DxilCompute, dt = sources.DxilTask, dm = sources.DxilMesh)
         {
             var desc = new ShaderDescNative
             {
                 Glsl = new() { Vertex = arena.Add(sources.GlslVertex), Fragment = arena.Add(sources.GlslFragment) },
                 GlslEs = new() { Vertex = arena.Add(sources.GlslEsVertex), Fragment = arena.Add(sources.GlslEsFragment) },
-                Hlsl = new() { Vertex = arena.Add(sources.HlslVertex), Fragment = arena.Add(sources.HlslFragment) },
+                Hlsl = new() { Vertex = arena.Add(sources.HlslVertex), Fragment = arena.Add(sources.HlslFragment), Compute = arena.Add(sources.HlslCompute) },
                 Spirv = new()
                 {
                     Vertex = sv, VertexCount = (nuint)(sources.SpirvVertex?.Length ?? 0),
                     Fragment = sf, FragmentCount = (nuint)(sources.SpirvFragment?.Length ?? 0),
+                    Compute = sc, ComputeCount = (nuint)(sources.SpirvCompute?.Length ?? 0),
+                    Task = st, TaskCount = (nuint)(sources.SpirvTask?.Length ?? 0),
+                    Mesh = sm, MeshCount = (nuint)(sources.SpirvMesh?.Length ?? 0),
+                },
+                Dxil = new()
+                {
+                    Vertex = dv, VertexSize = (nuint)(sources.DxilVertex?.Length ?? 0),
+                    Fragment = df, FragmentSize = (nuint)(sources.DxilFragment?.Length ?? 0),
+                    Compute = dc, ComputeSize = (nuint)(sources.DxilCompute?.Length ?? 0),
+                    Task = dt, TaskSize = (nuint)(sources.DxilTask?.Length ?? 0),
+                    Mesh = dm, MeshSize = (nuint)(sources.DxilMesh?.Length ?? 0),
                 },
                 Label = arena.Add(sources.Label),
             };
@@ -194,7 +216,34 @@ public sealed unsafe class Device : IDisposable
         }
     }
 
+    /// <summary>A pipeline that dispatches a shader's compute stage.</summary>
+    public Pipeline CreateComputePipeline(Shader shader, string? label = null)
+    {
+        using var arena = new Utf8Arena();
+        var desc = new ComputePipelineDescNative { Shader = shader, Label = arena.Add(label) };
+        Pipeline out_;
+        Check(Native.fx_rhi_create_compute_pipeline(Live, &desc, &out_));
+        return out_;
+    }
+
     public void Destroy(Pipeline pipeline) => Native.fx_rhi_destroy_pipeline(Live, pipeline);
+
+    // --- Bindless tables -----------------------------------------------------
+
+    /// <summary>Textures and samplers a shader picks by index; every index reads nothing until it is put.</summary>
+    public Bindless CreateBindless(uint textures, uint samplers, string? label = null)
+    {
+        using var arena = new Utf8Arena();
+        var desc = new BindlessDescNative { Textures = textures, Samplers = samplers, Label = arena.Add(label) };
+        Bindless out_;
+        Check(Native.fx_rhi_create_bindless(Live, &desc, &out_));
+        return out_;
+    }
+
+    public void Destroy(Bindless table) => Native.fx_rhi_destroy_bindless(Live, table);
+    /// <summary>A sampled texture (or none) at an index, outside any frame in flight that reads it.</summary>
+    public void Put(Bindless table, uint index, Texture texture) => Check(Native.fx_rhi_bindless_texture(Live, table, index, texture));
+    public void Put(Bindless table, uint index, Sampler sampler) => Check(Native.fx_rhi_bindless_sampler(Live, table, index, sampler));
 
     // --- Surfaces ------------------------------------------------------------
 
@@ -219,6 +268,13 @@ public sealed unsafe class Device : IDisposable
     public void SetPresentMode(Surface surface, PresentMode mode) => Check(Native.fx_rhi_set_present_mode(Live, surface, mode));
     public void Present(Surface surface) => Check(Native.fx_rhi_present(Live, surface));
 
+    /// <summary>A bit (1 &lt;&lt; <see cref="ColorSpace"/>) per colour space the surface's display takes now; sRGB always.</summary>
+    public uint ColorSpacesOf(Surface surface) => Native.fx_rhi_surface_color_spaces(Live, surface);
+    /// <summary>Remakes the surface's buffers in that colour space; nothing may be drawing. Unsupported leaves it in sRGB.</summary>
+    public void SetColorSpace(Surface surface, ColorSpace space) => Check(Native.fx_rhi_set_color_space(Live, surface, space));
+    /// <summary>The format a pass draws into the surface in, for its pipelines.</summary>
+    public Format FormatOf(Surface surface) => Native.fx_rhi_surface_format(Live, surface);
+
     // --- Frames --------------------------------------------------------------
 
     /// <summary>Starts a frame's list, emptying the last.</summary>
@@ -233,6 +289,29 @@ public sealed unsafe class Device : IDisposable
 
     /// <summary>Checks the list, hands it to the backend and empties it, refused or not.</summary>
     public void Submit() => Check(Native.fx_rhi_submit(Live));
+
+    /// <summary>The list to a queue, after the GPU reaches wait (none: at once); the fence of its end.</summary>
+    public Fence SubmitTo(Queue queue, Fence wait = default)
+    {
+        Fence done;
+        Check(Native.fx_rhi_submit_to(Live, queue, wait, &done));
+        return done;
+    }
+
+    /// <summary>A whole list to a queue: begin, record, submit after wait.</summary>
+    public Fence SubmitTo(Queue queue, CommandList list, Fence wait = default)
+    {
+        void* device = Live;
+        Native.fx_rhi_begin(device);
+        list.RecordInto(device);
+        Fence done;
+        Check(Native.fx_rhi_submit_to(device, queue, wait, &done));
+        return done;
+    }
+
+    /// <summary>Whether the GPU is past a fence, never waiting.</summary>
+    public bool Reached(Fence fence) => Native.fx_rhi_fence_reached(Live, fence);
+    public void Wait(Fence fence) => Check(Native.fx_rhi_wait_fence(Live, fence));
 
     /// <summary>A whole frame: begin, record the list, submit.</summary>
     public void Submit(CommandList list)
@@ -266,4 +345,19 @@ public sealed unsafe class Device : IDisposable
         Native.fx_rhi_cmd_draw_indexed(Live, indexCount, instanceCount, firstIndex, baseVertex);
     public void CmdGenerateMips(Texture texture) => Native.fx_rhi_cmd_generate_mips(Live, texture);
     public void CmdTimestamp(uint mark) => Native.fx_rhi_cmd_timestamp(Live, mark);
+    public void CmdSetStorageBuffer(uint slot, GpuBuffer buffer, uint offset = 0, uint size = 0) => Native.fx_rhi_cmd_set_storage_buffer(Live, slot, buffer, offset, size);
+    public void CmdSetStorageTexture(uint slot, Texture texture, uint mip = 0) => Native.fx_rhi_cmd_set_storage_texture(Live, slot, texture, mip);
+    public void CmdSetBindless(Bindless table) => Native.fx_rhi_cmd_set_bindless(Live, table);
+    public void CmdDispatch(uint x, uint y = 1, uint z = 1) => Native.fx_rhi_cmd_dispatch(Live, x, y, z);
+    public void CmdDispatchIndirect(GpuBuffer buffer, uint offset = 0) => Native.fx_rhi_cmd_dispatch_indirect(Live, buffer, offset);
+    public void CmdDrawIndirect(GpuBuffer buffer, uint offset = 0, uint drawCount = 1, uint stride = 0, GpuBuffer countBuffer = default, uint countOffset = 0) =>
+        Native.fx_rhi_cmd_draw_indirect(Live, buffer, offset, drawCount, stride, countBuffer, countOffset);
+    public void CmdDrawIndexedIndirect(GpuBuffer buffer, uint offset = 0, uint drawCount = 1, uint stride = 0, GpuBuffer countBuffer = default, uint countOffset = 0) =>
+        Native.fx_rhi_cmd_draw_indexed_indirect(Live, buffer, offset, drawCount, stride, countBuffer, countOffset);
+    public void CmdDrawMesh(uint x, uint y = 1, uint z = 1) => Native.fx_rhi_cmd_draw_mesh(Live, x, y, z);
+    public void CmdDrawMeshIndirect(GpuBuffer buffer, uint offset = 0, uint drawCount = 1, uint stride = 0, GpuBuffer countBuffer = default, uint countOffset = 0) =>
+        Native.fx_rhi_cmd_draw_mesh_indirect(Live, buffer, offset, drawCount, stride, countBuffer, countOffset);
+    public void CmdBarrier(GpuBuffer buffer, Access after) => Native.fx_rhi_cmd_barrier_buffer(Live, buffer, after);
+    public void CmdBarrier(Texture texture, Access after) => Native.fx_rhi_cmd_barrier_texture(Live, texture, after);
+    public void CmdBarrierAll() => Native.fx_rhi_cmd_barrier_all(Live);
 }

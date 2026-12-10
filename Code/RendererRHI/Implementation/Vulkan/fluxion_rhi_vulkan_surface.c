@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: BSL-1.0 */
-/* A window's swap chain: made for its size and present mode, made again
- * when it no longer fits; an image acquired by the first pass into it in a
- * frame, shown by present once what was drawn into it is done. */
+/* A window's swap chain: made for its size, present mode and colour space,
+ * made again when it no longer fits; an image acquired by the first pass
+ * into it in a frame, shown by present once what was drawn into it is done. */
 #include "fluxion_rhi_vulkan.h"
 
 #if defined(_WIN32)
@@ -43,8 +43,25 @@ static VkPresentModeKHR mode_for(vkr_device *d, VkSurfaceKHR surface, fx_rhi_pre
     return VK_PRESENT_MODE_FIFO_KHR;
 }
 
-/* Made (or made again in place of old) for the window's size, RGBA where it
- * has it and BGRA where not: a pipeline meets the other with a variant. A
+/* The surface's format in a colour space: sRGB in RGBA where it has it and
+ * BGRA where not; scRGB in half floats, linear; HDR10 in ten bits a channel,
+ * PQ-encoded. NULL where it has none. */
+static const VkSurfaceFormatKHR *format_in(const VkSurfaceFormatKHR *formats, uint32_t count, fx_rhi_color_space space) {
+    static const VkSurfaceFormatKHR wanted[][2] = {
+        [FX_RHI_COLOR_SPACE_SRGB] = {{VK_FORMAT_R8G8B8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR}, {VK_FORMAT_B8G8R8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR}},
+        [FX_RHI_COLOR_SPACE_SCRGB] = {{VK_FORMAT_R16G16B16A16_SFLOAT, VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT},
+                                      {VK_FORMAT_R16G16B16A16_SFLOAT, VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT}},
+        [FX_RHI_COLOR_SPACE_HDR10] = {{VK_FORMAT_A2B10G10R10_UNORM_PACK32, VK_COLOR_SPACE_HDR10_ST2084_EXT},
+                                      {VK_FORMAT_A2B10G10R10_UNORM_PACK32, VK_COLOR_SPACE_HDR10_ST2084_EXT}},
+    };
+    for (uint32_t w = 0; w < 2; w++)
+        for (uint32_t i = 0; i < count; i++)
+            if (formats[i].format == wanted[space][w].format && formats[i].colorSpace == wanted[space][w].colorSpace) return &formats[i];
+    return NULL;
+}
+
+/* Made (or made again in place of old) for the window's size, in its colour
+ * space's format: a pipeline meets another than its own with a variant. A
  * phone held sideways is drawn upright and turned by the system. */
 static fx_rhi_result build(vkr_device *d, vkr_surface *s, uint32_t want_width, uint32_t want_height) {
     if (!d->vk.createSwapchainKHR || !d->in.getPhysicalDeviceSurfaceCapabilitiesKHR || !d->in.getPhysicalDeviceSurfaceFormatsKHR) return FX_RHI_UNSUPPORTED;
@@ -57,11 +74,7 @@ static fx_rhi_result build(vkr_device *d, vkr_surface *s, uint32_t want_width, u
     VkSurfaceFormatKHR formats[MOST_FORMATS];
     uint32_t count = MOST_FORMATS;
     if (d->in.getPhysicalDeviceSurfaceFormatsKHR(d->physical, s->surface, &count, formats) < 0) return FX_RHI_FAILED;
-    const VkSurfaceFormatKHR *chosen = NULL;
-    static const VkFormat wanted[] = {VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_B8G8R8A8_UNORM};
-    for (uint32_t w = 0; w < 2 && !chosen; w++)
-        for (uint32_t i = 0; i < count && !chosen; i++)
-            if (formats[i].format == wanted[w] && formats[i].colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) chosen = &formats[i];
+    const VkSurfaceFormatKHR *chosen = format_in(formats, count, s->space);
     if (!chosen || !(caps.supportedUsageFlags & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)) return FX_RHI_UNSUPPORTED;
 
     bool turned = caps.currentTransform & (VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR | VK_SURFACE_TRANSFORM_ROTATE_270_BIT_KHR);
@@ -211,6 +224,43 @@ fx_rhi_result fx_rhi__vk_acquire(vkr_device *d, vkr_surface *s, VkSemaphore sign
         s->acquired = (int32_t)index;
         *acquired = true;
         return FX_RHI_OK;
+    }
+}
+
+/* sRGB always; the others where the display takes them now (the instance
+ * has VK_EXT_swapchain_colorspace, and the surface lists the format). */
+uint32_t fx_rhi__vk_color_spaces(void *impl, void *native) {
+    vkr_device *d = impl;
+    const vkr_surface *s = native;
+    VkSurfaceFormatKHR formats[MOST_FORMATS];
+    uint32_t count = MOST_FORMATS, spaces = 1u << FX_RHI_COLOR_SPACE_SRGB;
+    if (!d->hdr || d->in.getPhysicalDeviceSurfaceFormatsKHR(d->physical, s->surface, &count, formats) < 0) return spaces;
+    for (uint32_t space = FX_RHI_COLOR_SPACE_SCRGB; space <= FX_RHI_COLOR_SPACE_HDR10; space++)
+        if (format_in(formats, count, (fx_rhi_color_space)space)) spaces |= 1u << space;
+    return spaces;
+}
+
+/* The chain made again in the space's format, after what was drawn into it;
+ * back in sRGB where that cannot be made after all. */
+fx_rhi_result fx_rhi__vk_set_color_space(void *impl, void *native, fx_rhi_color_space space) {
+    vkr_device *d = impl;
+    vkr_surface *s = native;
+    fx_rhi_result r = fx_rhi__vk_flush(d);
+    if (r) return r;
+    s->space = space;
+    if (!(r = rebuild(d, s, s->width, s->height))) return FX_RHI_OK;
+    s->space = FX_RHI_COLOR_SPACE_SRGB;
+    fx_rhi_result back = rebuild(d, s, s->width, s->height);
+    return back ? back : FX_RHI_UNSUPPORTED;
+}
+
+fx_rhi_format fx_rhi__vk_surface_format(void *impl, void *native) {
+    (void)impl;
+    switch (((const vkr_surface *)native)->format) {
+    case VK_FORMAT_B8G8R8A8_UNORM: return FX_RHI_BGRA8_UNORM;
+    case VK_FORMAT_R16G16B16A16_SFLOAT: return FX_RHI_RGBA16_FLOAT;
+    case VK_FORMAT_A2B10G10R10_UNORM_PACK32: return FX_RHI_RGB10A2_UNORM;
+    default: return FX_RHI_RGBA8_UNORM;
     }
 }
 

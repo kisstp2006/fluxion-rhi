@@ -1,9 +1,10 @@
 /* SPDX-License-Identifier: BSL-1.0 */
-/* Opening a device: the queue, the slots, the one root signature, the
- * heaps; what it can do; its clock. */
+/* Opening a device: the queues, the slots, the one root signature, the
+ * heaps, the pipeline library; what it can do; its clock. */
 #include "fluxion_rhi_d3d12.h"
 
 #include <float.h>
+#include <limits.h>
 
 UINT fx_rhi__d3d12_format_bits(ID3D12Device *device, DXGI_FORMAT format) {
     D3D12_FEATURE_DATA_FORMAT_SUPPORT q = {format, 0, 0};
@@ -20,8 +21,26 @@ static bool takes_samples(ID3D12Device *device, DXGI_FORMAT format, UINT count) 
  * where they can be drawn into, and a colour one resolved. */
 static void compute_caps(d3d12_device *d) {
     fx_rhi_caps *c = &d->caps;
-    c->limits = (fx_rhi_limits){16384, 2048, 16384, 2048, 16, FX_RHI_MAX_COLOR_ATTACHMENTS, FX_RHI_D3D_UNIFORM_ALIGNMENT};
-    c->features = FX_RHI_FEATURE_SAMPLER_BORDER | FX_RHI_FEATURE_SAMPLER_LOD_BIAS | (d->query_heap ? FX_RHI_FEATURE_TIMESTAMPS : 0);
+    bool tiered = d->tier >= D3D12_RESOURCE_BINDING_TIER_2;
+    c->limits = (fx_rhi_limits){
+        .max_texture_2d = 16384,
+        .max_texture_3d = 2048,
+        .max_texture_cube = 16384,
+        .max_texture_layers = 2048,
+        .max_anisotropy = 16,
+        .max_color_attachments = FX_RHI_MAX_COLOR_ATTACHMENTS,
+        .uniform_offset_alignment = FX_RHI_D3D_UNIFORM_ALIGNMENT,
+        .storage_offset_alignment = FX_RHI_D3D_STORAGE_ALIGNMENT,
+        .max_storage_buffers = D3D12_STORAGE_BUFFERS,
+        .max_storage_textures = tiered ? D3D12_STORAGE_TEXTURES : 0,
+        .max_dispatch = D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION,
+        .max_bindless_textures = tiered ? D3D12_BINDLESS_TEXTURES : 0,
+        .max_bindless_samplers = tiered ? D3D12_BINDLESS_SAMPLERS : 0,
+    };
+    c->features = FX_RHI_FEATURE_SAMPLER_BORDER | FX_RHI_FEATURE_SAMPLER_LOD_BIAS | (d->query_heap ? FX_RHI_FEATURE_TIMESTAMPS : 0) |
+                  FX_RHI_FEATURE_COMPUTE | FX_RHI_FEATURE_GRAPHICS_STORAGE | FX_RHI_FEATURE_INDIRECT | FX_RHI_FEATURE_INDIRECT_COUNT |
+                  FX_RHI_FEATURE_HDR | (tiered ? FX_RHI_FEATURE_BINDLESS : 0) | (d->list6 ? FX_RHI_FEATURE_MESH_SHADERS : 0) |
+                  (d->compute.queue ? FX_RHI_FEATURE_ASYNC_COMPUTE : 0) | (d->keeps_pipelines ? FX_RHI_FEATURE_PIPELINE_CACHE : 0);
     for (uint32_t f = 1; f < FX_RHI_FORMAT_COUNT; f++) {
         const fx_rhi_d3d_format *n = fx_rhi_d3d_format_of((fx_rhi_format)f);
         if (!n) continue;
@@ -49,6 +68,7 @@ static void compute_caps(d3d12_device *d) {
         if (!depth && (bits & D3D12_FORMAT_SUPPORT1_BLENDABLE)) s->flags |= FX_RHI_FORMAT_BLENDABLE;
         /* Each level drawn from the one above, filtered. */
         if (!depth && drawn && (bits & D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE)) s->flags |= FX_RHI_FORMAT_GENERATE_MIPS;
+        if (!depth && (bits & D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW)) s->flags |= FX_RHI_FORMAT_STORAGE;
         s->dimensions = depth ? 1 << FX_RHI_D2
                               : (uint8_t)(1 << FX_RHI_D2 | 1 << FX_RHI_D2_ARRAY | cube | (bits & D3D12_FORMAT_SUPPORT1_TEXTURE3D ? 1 << FX_RHI_D3 : 0));
     }
@@ -65,17 +85,32 @@ static bool make_slots(d3d12_slots *s, uint32_t first, uint32_t limit) {
     return (s->free = malloc(limit * sizeof *s->free)) != NULL;
 }
 
-/* A root CBV a uniform slot, one table of textures, one of samplers, every
- * stage seeing all of them. */
+static D3D12_ROOT_PARAMETER table_of(const D3D12_DESCRIPTOR_RANGE *range) {
+    return (D3D12_ROOT_PARAMETER){.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE, .DescriptorTable = {1, range}};
+}
+
+/* A root CBV a uniform slot, a table of textures, one of samplers, a root
+ * UAV a storage buffer; with a binding tier of 2, a table of storage
+ * textures and the bindless tables, unbounded, in space 1. Every stage sees
+ * all of them. */
 static bool make_root(d3d12_device *d) {
     D3D12_DESCRIPTOR_RANGE textures = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, D3D12_TEXTURE_SLOTS, 0, 0, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND};
     D3D12_DESCRIPTOR_RANGE samplers = {D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER, D3D12_TEXTURE_SLOTS, 0, 0, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND};
-    D3D12_ROOT_PARAMETER params[D3D12_UNIFORM_SLOTS + 2];
+    D3D12_DESCRIPTOR_RANGE images = {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, D3D12_STORAGE_TEXTURES, D3D12_STORAGE_BUFFERS, 0, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND};
+    D3D12_DESCRIPTOR_RANGE bindless_textures = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, UINT_MAX, 0, 1, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND};
+    D3D12_DESCRIPTOR_RANGE bindless_samplers = {D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER, UINT_MAX, 0, 1, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND};
+    D3D12_ROOT_PARAMETER params[D3D12_ROOT_PARAMETERS];
     for (UINT i = 0; i < D3D12_UNIFORM_SLOTS; i++)
         params[i] = (D3D12_ROOT_PARAMETER){.ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV, .Descriptor = {i, 0}, .ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL};
-    params[D3D12_ROOT_TEXTURES] = (D3D12_ROOT_PARAMETER){.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE, .DescriptorTable = {1, &textures}};
-    params[D3D12_ROOT_SAMPLERS] = (D3D12_ROOT_PARAMETER){.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE, .DescriptorTable = {1, &samplers}};
-    D3D12_ROOT_SIGNATURE_DESC desc = {D3D12_UNIFORM_SLOTS + 2, params, 0, NULL, D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT};
+    for (UINT i = 0; i < D3D12_STORAGE_BUFFERS; i++)
+        params[D3D12_ROOT_STORAGE + i] = (D3D12_ROOT_PARAMETER){.ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV, .Descriptor = {i, 0}};
+    params[D3D12_ROOT_TEXTURES] = table_of(&textures);
+    params[D3D12_ROOT_SAMPLERS] = table_of(&samplers);
+    params[D3D12_ROOT_IMAGES] = table_of(&images);
+    params[D3D12_ROOT_BINDLESS_TEXTURES] = table_of(&bindless_textures);
+    params[D3D12_ROOT_BINDLESS_SAMPLERS] = table_of(&bindless_samplers);
+    UINT count = d->tier >= D3D12_RESOURCE_BINDING_TIER_2 ? D3D12_ROOT_PARAMETERS : D3D12_ROOT_TIER1;
+    D3D12_ROOT_SIGNATURE_DESC desc = {count, params, 0, NULL, D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT};
     PFN_D3D12_SERIALIZE_ROOT_SIGNATURE serialize = (PFN_D3D12_SERIALIZE_ROOT_SIGNATURE)(void *)d->lib.D3D12SerializeRootSignature;
     ID3DBlob *blob = NULL, *errors = NULL;
     if (!serialize || FAILED(serialize(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &errors))) {
@@ -93,8 +128,8 @@ static bool make_heaps(d3d12_device *d) {
         !(d->sampler_heap = make_heap(d, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, D3D12_SAMPLER_DESCRIPTORS, false)) ||
         !(d->rtv_heap = make_heap(d, D3D12_DESCRIPTOR_HEAP_TYPE_RTV, D3D12_RTV_DESCRIPTORS, false)) ||
         !(d->dsv_heap = make_heap(d, D3D12_DESCRIPTOR_HEAP_TYPE_DSV, D3D12_DSV_DESCRIPTORS, false)) ||
-        !(d->ring_srv_heap = make_heap(d, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, D3D12_RING_SRVS * D3D12_SLOTS, true)) ||
-        !(d->ring_sampler_heap = make_heap(d, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, D3D12_RING_SAMPLERS * D3D12_SLOTS, true)))
+        !(d->ring_srv_heap = make_heap(d, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, D3D12_VISIBLE_SRVS, true)) ||
+        !(d->ring_sampler_heap = make_heap(d, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, D3D12_VISIBLE_SAMPLERS, true)))
         return false;
     d->srv_step = ID3D12Device_GetDescriptorHandleIncrementSize(d->device, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
     d->sampler_step = ID3D12Device_GetDescriptorHandleIncrementSize(d->device, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
@@ -114,6 +149,15 @@ static bool make_heaps(d3d12_device *d) {
      * one does on Direct3D 11; a plain sampler is always a valid one. */
     D3D12_SHADER_RESOURCE_VIEW_DESC null_view = {DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_SRV_DIMENSION_TEXTURE2D, D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, .Texture2D = {0, 1, 0, 0}};
     ID3D12Device_CreateShaderResourceView(d->device, NULL, &null_view, d->srv_start);
+    /* And an empty storage texture slot, in the table every list sets where
+     * nothing is bound. */
+    D3D12_UNORDERED_ACCESS_VIEW_DESC null_image = {DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_UAV_DIMENSION_TEXTURE2D, .Texture2D = {0, 0}};
+    D3D12_CPU_DESCRIPTOR_HANDLE null_uav = d3d12_at(d->srv_start, D3D12_NULL_UAV, d->srv_step);
+    ID3D12Device_CreateUnorderedAccessView(d->device, NULL, NULL, &null_image, null_uav);
+    for (uint32_t i = 0; i < D3D12_STORAGE_TEXTURES; i++)
+        ID3D12Device_CopyDescriptorsSimple(d->device, 1, d3d12_at(d->ring_srv_cpu, D3D12_NULL_IMAGES + i, d->srv_step), null_uav,
+                                           D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    d->bindless_textures.limit = D3D12_BINDLESS_TEXTURES, d->bindless_samplers.limit = D3D12_BINDLESS_SAMPLERS;
     D3D12_SAMPLER_DESC plain = {D3D12_FILTER_MIN_MAG_MIP_LINEAR, D3D12_TEXTURE_ADDRESS_MODE_CLAMP, D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
                                 D3D12_TEXTURE_ADDRESS_MODE_CLAMP, 0, 1, D3D12_COMPARISON_FUNC_NEVER, {0, 0, 0, 0}, 0, 0};
     ID3D12Device_CreateSampler(d->device, &plain, d3d12_at(d->sampler_start, D3D12_PLAIN_SAMPLER, d->sampler_step));
@@ -130,7 +174,8 @@ static void make_clock(d3d12_device *d) {
     UINT count = FX_RHI_TIMING_SETS * FX_RHI_MAX_TIMESTAMPS;
     D3D12_QUERY_HEAP_DESC desc = {D3D12_QUERY_HEAP_TYPE_TIMESTAMP, count, 0};
     if (FAILED(ID3D12Device_CreateQueryHeap(d->device, &desc, &fx_rhi_iid_d3d12_query_heap, (void **)&d->query_heap))) return;
-    if (fx_rhi__d3d12_committed_buffer(d, D3D12_HEAP_TYPE_READBACK, count * sizeof(uint64_t), D3D12_RESOURCE_STATE_COPY_DEST, &d->query_landing)) {
+    if (fx_rhi__d3d12_committed_buffer(d, D3D12_HEAP_TYPE_READBACK, count * sizeof(uint64_t), D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST,
+                                       &d->query_landing)) {
         D3D12_RELEASE(d->query_heap);
         d->query_heap = NULL;
         return;
@@ -141,6 +186,17 @@ static void make_clock(d3d12_device *d) {
 static void close_device(void *impl) {
     d3d12_device *d = impl;
     if (d->queue && d->fence) fx_rhi__d3d12_wait_idle(d);
+    fx_rhi__d3d12_save_library(d);
+    D3D12_RELEASE(d->library1);
+    D3D12_RELEASE(d->library);
+    free(d->library_bytes); /* the library read it for its life */
+    for (uint32_t i = 0; i < d->signature_count; i++) D3D12_RELEASE(d->signatures[i].signature);
+    free(d->signatures);
+    d3d12_compute *c = &d->compute;
+    for (uint32_t i = 0; i < D3D12_SLOTS; i++) D3D12_RELEASE(c->allocators[i]);
+    D3D12_RELEASE(c->list);
+    D3D12_RELEASE(c->fence);
+    D3D12_RELEASE(c->queue);
     for (uint32_t i = 0; i < d->grave_count; i++) IUnknown_Release(d->graves[i].what);
     free(d->graves);
     free(d->used);
@@ -163,8 +219,10 @@ static void close_device(void *impl) {
     D3D12_RELEASE(d->srv_heap);
     D3D12_RELEASE(d->root);
     D3D12_RELEASE(d->fence);
-    D3D12_RELEASE(d->list);
+    D3D12_RELEASE(d->list6);
+    D3D12_RELEASE(d->graphics_list);
     D3D12_RELEASE(d->queue);
+    D3D12_RELEASE(d->device2);
     D3D12_RELEASE(d->device);
     free(d->srv_slots.free);
     free(d->sampler_slots.free);
@@ -247,16 +305,28 @@ static const fx_rhi_backend_vtable vtable = {
     .present = fx_rhi__d3d12_present,
     .submit = fx_rhi__d3d12_submit,
     .timings = timings,
+    .read_buffer = fx_rhi__d3d12_read_buffer,
+    .create_compute_pipeline = fx_rhi__d3d12_create_compute_pipeline,
+    .create_bindless = fx_rhi__d3d12_create_bindless,
+    .destroy_bindless = fx_rhi__d3d12_destroy_bindless,
+    .bindless_texture = fx_rhi__d3d12_bindless_texture,
+    .bindless_sampler = fx_rhi__d3d12_bindless_sampler,
+    .submit_to = fx_rhi__d3d12_submit_to,
+    .fence_reached = fx_rhi__d3d12_fence_reached,
+    .wait_fence = fx_rhi__d3d12_wait_fence,
+    .color_spaces = fx_rhi__d3d12_color_spaces,
+    .set_color_space = fx_rhi__d3d12_set_color_space,
+    .surface_format = fx_rhi__d3d12_surface_format,
 };
 
 /* The fastest card where a machine has two, or WARP; the default where the
  * chosen one makes no device. */
-static bool make_device(d3d12_device *d, bool software) {
+static bool make_device(d3d12_device *d, bool software, fx_rhi_adapter preference) {
     void *adapter = NULL;
     if (software) {
         if (FX_D3D_FAILED(fx_d3d_dxgi_warp_adapter(d->dxgi.factory, &adapter))) return false;
     } else {
-        adapter = fx_rhi_dxgi_preferred(&d->dxgi);
+        adapter = fx_rhi_dxgi_preferred(&d->dxgi, preference);
     }
     void *device = NULL;
     fx_d3d_hresult hr = fx_d3d_d3d12_create_device(&d->lib, adapter, D3D_FEATURE_LEVEL_11_0, &device);
@@ -271,6 +341,12 @@ static bool make_device(d3d12_device *d, bool software) {
     return FX_D3D_SUCCEEDED(hr);
 }
 
+/* A list is made recording, and closed before its first execute. */
+static bool make_list(d3d12_device *d, D3D12_COMMAND_LIST_TYPE type, ID3D12CommandAllocator *allocator, ID3D12GraphicsCommandList **out) {
+    return SUCCEEDED(ID3D12Device_CreateCommandList(d->device, 0, type, allocator, NULL, &fx_rhi_iid_d3d12_list, (void **)out)) &&
+           SUCCEEDED(ID3D12GraphicsCommandList_Close(*out));
+}
+
 static bool make_queue(d3d12_device *d) {
     void *queue;
     if (FX_D3D_FAILED(fx_d3d_d3d12_create_queue(d->device, FX_D3D12_QUEUE_DIRECT, 0, 0, &queue))) return false;
@@ -278,11 +354,56 @@ static bool make_queue(d3d12_device *d) {
     for (uint32_t i = 0; i < D3D12_SLOTS; i++)
         if (FAILED(ID3D12Device_CreateCommandAllocator(d->device, D3D12_COMMAND_LIST_TYPE_DIRECT, &fx_rhi_iid_d3d12_allocator, (void **)&d->slots[i].allocator)))
             return false;
-    /* A list is made recording, and closed before its first execute. */
-    if (FAILED(ID3D12Device_CreateCommandList(d->device, 0, D3D12_COMMAND_LIST_TYPE_DIRECT, d->slots[0].allocator, NULL, &fx_rhi_iid_d3d12_list, (void **)&d->list)) ||
-        FAILED(ID3D12GraphicsCommandList_Close(d->list)))
-        return false;
+    if (!make_list(d, D3D12_COMMAND_LIST_TYPE_DIRECT, d->slots[0].allocator, &d->graphics_list)) return false;
+    d->list = d->graphics_list;
     return SUCCEEDED(ID3D12Device_CreateFence(d->device, 0, D3D12_FENCE_FLAG_NONE, &fx_rhi_iid_d3d12_fence, (void **)&d->fence));
+}
+
+/* Best-effort: a device whose compute queue cannot be made has one queue. */
+static void make_compute_queue(d3d12_device *d) {
+    d3d12_compute *c = &d->compute;
+    void *queue;
+    if (FX_D3D_FAILED(fx_d3d_d3d12_create_queue(d->device, FX_D3D12_QUEUE_COMPUTE, 0, 0, &queue))) return;
+    c->queue = queue;
+    bool made = true;
+    for (uint32_t i = 0; i < D3D12_SLOTS && made; i++)
+        made = SUCCEEDED(ID3D12Device_CreateCommandAllocator(d->device, D3D12_COMMAND_LIST_TYPE_COMPUTE, &fx_rhi_iid_d3d12_allocator, (void **)&c->allocators[i]));
+    made = made && make_list(d, D3D12_COMMAND_LIST_TYPE_COMPUTE, c->allocators[0], &c->list) &&
+           SUCCEEDED(ID3D12Device_CreateFence(d->device, 0, D3D12_FENCE_FLAG_NONE, &fx_rhi_iid_d3d12_fence, (void **)&c->fence));
+    if (made) return;
+    for (uint32_t i = 0; i < D3D12_SLOTS; i++) D3D12_RELEASE(c->allocators[i]);
+    D3D12_RELEASE(c->list);
+    D3D12_RELEASE(c->fence);
+    D3D12_RELEASE(c->queue);
+    memset(c, 0, sizeof *c);
+}
+
+/* The highest DXIL shader model the device takes, asked from the highest
+ * known down: a runtime that does not know one turns the question down. */
+static D3D_SHADER_MODEL highest_shader_model(ID3D12Device *device) {
+    static const D3D_SHADER_MODEL asked[] = {D3D_SHADER_MODEL_6_5, D3D_SHADER_MODEL_6_4, D3D_SHADER_MODEL_6_3,
+                                             D3D_SHADER_MODEL_6_2, D3D_SHADER_MODEL_6_1, D3D_SHADER_MODEL_6_0};
+    for (size_t i = 0; i < sizeof asked / sizeof asked[0]; i++) {
+        D3D12_FEATURE_DATA_SHADER_MODEL q = {asked[i]};
+        if (SUCCEEDED(ID3D12Device_CheckFeatureSupport(device, D3D12_FEATURE_SHADER_MODEL, &q, sizeof q))) return q.HighestShaderModel;
+    }
+    return D3D_SHADER_MODEL_5_1;
+}
+
+/* The binding tier and the shader model; meshlets where the device has them
+ * (shader model 6.5, a mesh tier) and the newer interfaces they are made and
+ * drawn with. */
+static void ask_features(d3d12_device *d) {
+    D3D12_FEATURE_DATA_D3D12_OPTIONS options = {0};
+    if (SUCCEEDED(ID3D12Device_CheckFeatureSupport(d->device, D3D12_FEATURE_D3D12_OPTIONS, &options, sizeof options))) d->tier = options.ResourceBindingTier;
+    d->shader_model = highest_shader_model(d->device);
+    D3D12_FEATURE_DATA_D3D12_OPTIONS7 options7 = {0};
+    if (d->shader_model < D3D_SHADER_MODEL_6_5 ||
+        FAILED(ID3D12Device_CheckFeatureSupport(d->device, D3D12_FEATURE_D3D12_OPTIONS7, &options7, sizeof options7)) ||
+        options7.MeshShaderTier < D3D12_MESH_SHADER_TIER_1)
+        return;
+    if (FAILED(ID3D12Device_QueryInterface(d->device, &fx_rhi_iid_d3d12_device2, (void **)&d->device2))) d->device2 = NULL;
+    if (d->device2 && FAILED(ID3D12GraphicsCommandList_QueryInterface(d->graphics_list, &fx_rhi_iid_d3d12_list6, (void **)&d->list6))) d->list6 = NULL;
 }
 
 fx_rhi_result fx_rhi__d3d12_open(const fx_rhi_device_desc *desc, void **impl, const fx_rhi_backend_vtable **out) {
@@ -298,10 +419,17 @@ fx_rhi_result fx_rhi__d3d12_open(const fx_rhi_device_desc *desc, void **impl, co
     if (desc->debug) fx_d3d_d3d12_enable_debug_layer(&d->lib);
     fx_rhi_hlsl_init(&d->hlsl, desc);
     d->debug = desc->debug;
-    if (!make_device(d, desc->software) || !make_queue(d) || !make_root(d) || !make_heaps(d)) {
+    if (!make_device(d, desc->software, desc->adapter) || !make_queue(d)) {
         close_device(d);
         return FX_RHI_NO_DEVICE;
     }
+    ask_features(d);
+    if (!make_root(d) || !make_heaps(d)) {
+        close_device(d);
+        return FX_RHI_NO_DEVICE;
+    }
+    make_compute_queue(d);
+    fx_rhi__d3d12_open_library(d, desc->shader_cache);
     make_clock(d);
     compute_caps(d);
     *impl = d;

@@ -27,10 +27,13 @@ void fx_rhi_dxgi_close(fx_rhi_dxgi *dxgi) {
 }
 
 /* What Windows calls the default card is, for a program it was told nothing
- * of, the one that saves power: on a laptop, the one in the processor. */
-IDXGIAdapter1 *fx_rhi_dxgi_preferred(fx_rhi_dxgi *dxgi) {
-    void *adapter = NULL;
-    return FX_D3D_SUCCEEDED(fx_d3d_dxgi_adapter_by_preference(dxgi->factory, 0, 2, &adapter)) ? adapter : NULL;
+ * of, the one that saves power: on a laptop, the one in the processor. So it
+ * is asked by name: DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE or MINIMUM_POWER. */
+IDXGIAdapter1 *fx_rhi_dxgi_preferred(fx_rhi_dxgi *dxgi, fx_rhi_adapter adapter) {
+    enum { MINIMUM_POWER = 1, HIGH_PERFORMANCE = 2 };
+    uint32_t preference = adapter == FX_RHI_ADAPTER_LOW_POWER ? MINIMUM_POWER : HIGH_PERFORMANCE;
+    void *found = NULL;
+    return FX_D3D_SUCCEEDED(fx_d3d_dxgi_adapter_by_preference(dxgi->factory, 0, preference, &found)) ? found : NULL;
 }
 
 void fx_rhi_dxgi_name(fx_rhi_dxgi *dxgi, IDXGIAdapter1 *adapter, bool software, char out[128]) {
@@ -77,6 +80,68 @@ fx_rhi_result fx_rhi_dxgi_present(IDXGISwapChain1 *chain, uint32_t flags, fx_rhi
     HRESULT hr = IDXGISwapChain1_Present(chain, waits, present);
     if (SUCCEEDED(hr)) return FX_RHI_OK;
     return hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET ? FX_RHI_DEVICE_LOST : FX_RHI_FAILED;
+}
+
+/* scRGB is linear and wide in half floats, HDR10 is PQ over BT.2020 in ten
+ * bits: what DXGI calls them and what their buffers are. */
+static const DXGI_COLOR_SPACE_TYPE native_spaces[] = {
+    [FX_RHI_COLOR_SPACE_SRGB] = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
+    [FX_RHI_COLOR_SPACE_SCRGB] = DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709,
+    [FX_RHI_COLOR_SPACE_HDR10] = DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020,
+};
+static const DXGI_FORMAT space_formats[] = {
+    [FX_RHI_COLOR_SPACE_SRGB] = DXGI_FORMAT_R8G8B8A8_UNORM,
+    [FX_RHI_COLOR_SPACE_SCRGB] = DXGI_FORMAT_R16G16B16A16_FLOAT,
+    [FX_RHI_COLOR_SPACE_HDR10] = DXGI_FORMAT_R10G10B10A2_UNORM,
+};
+
+/* scRGB on any display, which the compositor takes half floats to; HDR10
+ * where Windows drives the display the chain is on in HDR now. What a chain
+ * says it presents in hangs on its buffers' format, so it is asked when the
+ * space is set, in that format. */
+uint32_t fx_rhi_dxgi_color_spaces(IDXGISwapChain1 *chain) {
+    uint32_t spaces = 1u << FX_RHI_COLOR_SPACE_SCRGB;
+    IDXGIOutput *output = NULL;
+    IDXGIOutput6 *output6 = NULL;
+    DXGI_OUTPUT_DESC1 desc;
+    if (SUCCEEDED(IDXGISwapChain1_GetContainingOutput(chain, &output)) &&
+        SUCCEEDED(IDXGIOutput_QueryInterface(output, &fx_rhi_iid_output6, (void **)&output6)) &&
+        SUCCEEDED(IDXGIOutput6_GetDesc1(output6, &desc)) && desc.ColorSpace == native_spaces[FX_RHI_COLOR_SPACE_HDR10])
+        spaces |= 1u << FX_RHI_COLOR_SPACE_HDR10;
+    if (output6) IDXGIOutput6_Release(output6);
+    if (output) IDXGIOutput_Release(output);
+    return spaces;
+}
+
+fx_rhi_format fx_rhi_dxgi_surface_format(fx_rhi_color_space space) {
+    static const fx_rhi_format formats_of[] = {
+        [FX_RHI_COLOR_SPACE_SRGB] = FX_RHI_RGBA8_UNORM,
+        [FX_RHI_COLOR_SPACE_SCRGB] = FX_RHI_RGBA16_FLOAT,
+        [FX_RHI_COLOR_SPACE_HDR10] = FX_RHI_RGB10A2_UNORM,
+    };
+    return formats_of[space];
+}
+
+fx_rhi_result fx_rhi_dxgi_set_color_space(IDXGISwapChain1 *chain, uint32_t flags, fx_rhi_color_space space) {
+    IDXGISwapChain3 *chain3 = NULL;
+    if (FAILED(IDXGISwapChain1_QueryInterface(chain, &fx_rhi_iid_swap_chain3, (void **)&chain3))) return FX_RHI_UNSUPPORTED;
+    /* The size it has, not the window's now: a resize is the caller's to say. */
+    DXGI_SWAP_CHAIN_DESC1 desc;
+    HRESULT hr = IDXGISwapChain3_GetDesc1(chain3, &desc);
+    if (SUCCEEDED(hr)) hr = IDXGISwapChain3_ResizeBuffers(chain3, 0, desc.Width, desc.Height, space_formats[space], flags);
+    UINT support = 0;
+    bool presents = SUCCEEDED(hr) && SUCCEEDED(IDXGISwapChain3_CheckColorSpaceSupport(chain3, native_spaces[space], &support)) &&
+                    (support & DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT);
+    fx_rhi_result result = FX_RHI_OK;
+    /* Not taken after all: back to sRGB, which every chain presents in. */
+    if (SUCCEEDED(hr) && !presents) {
+        result = FX_RHI_UNSUPPORTED;
+        space = FX_RHI_COLOR_SPACE_SRGB;
+        hr = IDXGISwapChain3_ResizeBuffers(chain3, 0, desc.Width, desc.Height, space_formats[space], flags);
+    }
+    if (SUCCEEDED(hr)) hr = IDXGISwapChain3_SetColorSpace1(chain3, native_spaces[space]);
+    IDXGISwapChain3_Release(chain3);
+    return FAILED(hr) ? FX_RHI_FAILED : result;
 }
 
 /* ---- Formats and state -------------------------------------------------- */

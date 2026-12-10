@@ -1,12 +1,34 @@
 /* SPDX-License-Identifier: BSL-1.0 */
-/* A frame's commands, recorded into the open list: passes and their
- * targets' states, bindings said only when they change, tables copied into
- * the ring at the draw that needs them, chains of levels drawn. */
+/* A frame's commands, recorded into the open list or a compute queue's
+ * list: passes and their targets' states, barriers, bindings said only when
+ * they change (a draw's to the graphics root arguments, a dispatch's to the
+ * compute ones), tables copied into the ring at the draw or dispatch that
+ * needs them, indirect commands, chains of levels drawn; the queues' fences. */
 #include "fluxion_rhi_d3d12.h"
+
+#include <limits.h>
 
 static void *texture_native(fx_rhi_device *device, fx_rhi_texture t) { return fx_rhi_texture_of(device, t.bits)->native; }
 static void *surface_native(fx_rhi_device *device, fx_rhi_surface s) { return fx_rhi_surface_of(device, s.bits)->native; }
 static d3d12_buffer *buffer_native(fx_rhi_device *device, uint64_t handle) { return fx_rhi_buffer_of(device, handle)->native; }
+
+/* Which side a binding is: inside a pass a draw's, outside a dispatch's. */
+static uint32_t side_now(const d3d12_device *d) { return d->in_pass ? D3D12_DRAWING : D3D12_DISPATCHING; }
+
+static void root_uniform(d3d12_device *d, uint32_t side, UINT index, D3D12_GPU_VIRTUAL_ADDRESS address) {
+    if (side == D3D12_DRAWING) ID3D12GraphicsCommandList_SetGraphicsRootConstantBufferView(d->list, index, address);
+    else ID3D12GraphicsCommandList_SetComputeRootConstantBufferView(d->list, index, address);
+}
+
+static void root_storage(d3d12_device *d, uint32_t side, UINT index, D3D12_GPU_VIRTUAL_ADDRESS address) {
+    if (side == D3D12_DRAWING) ID3D12GraphicsCommandList_SetGraphicsRootUnorderedAccessView(d->list, index, address);
+    else ID3D12GraphicsCommandList_SetComputeRootUnorderedAccessView(d->list, index, address);
+}
+
+static void root_table(d3d12_device *d, uint32_t side, UINT index, D3D12_GPU_DESCRIPTOR_HANDLE table) {
+    if (side == D3D12_DRAWING) ID3D12GraphicsCommandList_SetGraphicsRootDescriptorTable(d->list, index, table);
+    else ID3D12GraphicsCommandList_SetComputeRootDescriptorTable(d->list, index, table);
+}
 
 static void set_rect(d3d12_device *d, LONG left, LONG top, LONG right, LONG bottom) {
     d->scissor = (D3D12_RECT){left, top, right, bottom};
@@ -20,72 +42,116 @@ static void bind_target(d3d12_device *d) {
     ID3D12GraphicsCommandList_RSSetScissorRects(d->list, 1, &d->scissor);
 }
 
-static void set_pipeline_state(d3d12_device *d, ID3D12PipelineState *pso, D3D_PRIMITIVE_TOPOLOGY topology) {
-    ID3D12GraphicsCommandList_SetPipelineState(d->list, pso);
-    ID3D12GraphicsCommandList_IASetPrimitiveTopology(d->list, topology);
+static void bindless_tables(d3d12_device *d, uint32_t side, const d3d12_bindless *t) {
+    root_table(d, side, D3D12_ROOT_BINDLESS_TEXTURES, d3d12_gpu_at(d->ring_srv_gpu, D3D12_VISIBLE_BINDLESS + t->texture_first, d->srv_step));
+    root_table(d, side, D3D12_ROOT_BINDLESS_SAMPLERS, d3d12_gpu_at(d->ring_sampler_gpu, D3D12_RING_SAMPLERS * D3D12_SLOTS + t->sampler_first, d->sampler_step));
 }
 
 /* What every slot says at the start of a submit: nothing bound, which reads
- * as zero, and a plain sampler. */
+ * as zero, and a plain sampler; the pipeline state and topology to be said
+ * again. */
 static void reset_bindings(d3d12_device *d) {
-    d->pipeline = NULL;
     d->used_count = 0;
+    d->said_pso = NULL;
+    d->said_topology = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
     memset(d->vertex_views, 0, sizeof d->vertex_views);
     memset(d->said_views, 0xFF, sizeof d->said_views);
     d->bindings_dirty = true;
     memset(&d->index_view, 0, sizeof d->index_view);
-    memset(d->uniforms, 0, sizeof d->uniforms);
     D3D12_CPU_DESCRIPTOR_HANDLE plain = d3d12_at(d->sampler_start, D3D12_PLAIN_SAMPLER, d->sampler_step);
-    for (uint32_t i = 0; i < D3D12_TEXTURE_SLOTS; i++) d->textures[i] = d->srv_start, d->samplers[i] = plain;
-    d->textures_dirty = d->samplers_dirty = true;
+    for (uint32_t which = 0; which < 2; which++) {
+        d3d12_side *side = &d->sides[which];
+        memset(side, 0, sizeof *side);
+        for (uint32_t i = 0; i < D3D12_TEXTURE_SLOTS; i++) side->textures[i] = d->srv_start, side->samplers[i] = plain;
+        side->textures_dirty = side->samplers_dirty = true;
+    }
 }
 
 /* The ring ran out mid-submit: what is recorded executed, a new recording
- * told everything bound so far again. */
+ * told everything bound so far again. Only the open list has a ring. */
 static fx_rhi_result restart(d3d12_device *d) {
     fx_rhi_result r = fx_rhi__d3d12_execute(d);
     if (!r) r = fx_rhi__d3d12_begin_recording(d);
     if (r) return r;
-    for (uint32_t i = 0; i < d->used_count; i++) d->used[i]->current.busy = d->fence_value + 1;
+    for (uint32_t i = 0; i < d->used_count; i++) {
+        d3d12_buffer *b = d->used[i];
+        b->current.busy[D3D12_GRAPHICS] = d3d12_next(d, D3D12_GRAPHICS);
+        if (b->tracked) fx_rhi__d3d12_move_buffer(d, b, fx_rhi__d3d12_wanted(d, b));
+    }
     if (d->in_pass) bind_target(d);
-    if (d->pipeline) set_pipeline_state(d, d->pipeline->pso, d->pipeline->topology);
+    d->said_topology = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
     memset(d->said_views, 0xFF, sizeof d->said_views);
     d->bindings_dirty = true;
     if (d->index_view.BufferLocation) ID3D12GraphicsCommandList_IASetIndexBuffer(d->list, &d->index_view);
-    for (UINT i = 0; i < D3D12_UNIFORM_SLOTS; i++)
-        if (d->uniforms[i]) ID3D12GraphicsCommandList_SetGraphicsRootConstantBufferView(d->list, i, d->uniforms[i]);
-    d->textures_dirty = d->samplers_dirty = true;
+    for (uint32_t which = 0; which < 2; which++) {
+        d3d12_side *side = &d->sides[which];
+        for (UINT i = 0; i < D3D12_UNIFORM_SLOTS; i++)
+            if (side->uniforms[i]) root_uniform(d, which, i, side->uniforms[i]);
+        for (UINT i = 0; i < D3D12_STORAGE_BUFFERS; i++)
+            if (side->storage[i]) root_storage(d, which, D3D12_ROOT_STORAGE + i, side->storage[i]);
+        if (side->bindless) bindless_tables(d, which, side->bindless);
+        side->textures_dirty = side->samplers_dirty = side->images_dirty = true;
+    }
     return FX_RHI_OK;
 }
 
 /* A table of handles into the next part of its ring, in one call. */
-static void copy_table(d3d12_device *d, bool samplers, const D3D12_CPU_DESCRIPTOR_HANDLE *from) {
+static void copy_table(d3d12_device *d, uint32_t side, bool samplers, const D3D12_CPU_DESCRIPTOR_HANDLE *from) {
     uint32_t *used = samplers ? &d->ring_sampler_used : &d->ring_srv_used;
     uint32_t base = d->at * (samplers ? D3D12_RING_SAMPLERS : D3D12_RING_SRVS) + *used;
     UINT step = samplers ? d->sampler_step : d->srv_step, count = D3D12_TEXTURE_SLOTS;
     D3D12_CPU_DESCRIPTOR_HANDLE to = d3d12_at(samplers ? d->ring_sampler_cpu : d->ring_srv_cpu, base, step);
     ID3D12Device_CopyDescriptors(d->device, 1, &to, &count, count, from, NULL,
                                  samplers ? D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER : D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-    D3D12_GPU_DESCRIPTOR_HANDLE gpu = samplers ? d->ring_sampler_gpu : d->ring_srv_gpu;
-    gpu.ptr += (UINT64)base * step;
-    ID3D12GraphicsCommandList_SetGraphicsRootDescriptorTable(d->list, samplers ? D3D12_ROOT_SAMPLERS : D3D12_ROOT_TEXTURES, gpu);
+    root_table(d, side, samplers ? D3D12_ROOT_SAMPLERS : D3D12_ROOT_TEXTURES, d3d12_gpu_at(samplers ? d->ring_sampler_gpu : d->ring_srv_gpu, base, step));
     *used += D3D12_TEXTURE_SLOTS;
 }
 
-/* Room in both rings for a table each, restarting where there is none. */
+/* A storage texture's level as a shader writes it. */
+static void write_uav(d3d12_device *d, const d3d12_texture *t, uint32_t mip, D3D12_CPU_DESCRIPTOR_HANDLE at) {
+    D3D12_UNORDERED_ACCESS_VIEW_DESC v = {.Format = t->view};
+    if (t->volume) v.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE3D, v.Texture3D = (D3D12_TEX3D_UAV){mip, 0, UINT_MAX};
+    else if (t->arrayed) v.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2DARRAY, v.Texture2DArray = (D3D12_TEX2D_ARRAY_UAV){mip, 0, t->layers, 0};
+    else v.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D, v.Texture2D = (D3D12_TEX2D_UAV){mip, 0};
+    ID3D12Device_CreateUnorderedAccessView(d->device, t->resource, NULL, &v, at);
+}
+
+/* The storage textures' views written straight into the ring; with none
+ * bound, the table of nulls every list starts with. */
+static void write_images(d3d12_device *d, uint32_t which) {
+    const d3d12_side *side = &d->sides[which];
+    bool any = false;
+    for (uint32_t i = 0; i < D3D12_STORAGE_TEXTURES; i++) any |= side->images[i] != NULL;
+    if (!any) {
+        root_table(d, which, D3D12_ROOT_IMAGES, d3d12_gpu_at(d->ring_srv_gpu, D3D12_NULL_IMAGES, d->srv_step));
+        return;
+    }
+    uint32_t base = d->at * D3D12_RING_SRVS + d->ring_srv_used;
+    D3D12_CPU_DESCRIPTOR_HANDLE null_uav = d3d12_at(d->srv_start, D3D12_NULL_UAV, d->srv_step);
+    for (uint32_t i = 0; i < D3D12_STORAGE_TEXTURES; i++) {
+        D3D12_CPU_DESCRIPTOR_HANDLE at = d3d12_at(d->ring_srv_cpu, base + i, d->srv_step);
+        if (side->images[i]) write_uav(d, side->images[i], side->image_mips[i], at);
+        else ID3D12Device_CopyDescriptorsSimple(d->device, 1, at, null_uav, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    }
+    root_table(d, which, D3D12_ROOT_IMAGES, d3d12_gpu_at(d->ring_srv_gpu, base, d->srv_step));
+    d->ring_srv_used += D3D12_STORAGE_TEXTURES;
+}
+
+/* Room in both rings for a side's tables, restarting where there is none. */
 static fx_rhi_result ring_room(d3d12_device *d, bool *restarted) {
-    *restarted = d->ring_srv_used + D3D12_TEXTURE_SLOTS > D3D12_RING_SRVS || d->ring_sampler_used + D3D12_TEXTURE_SLOTS > D3D12_RING_SAMPLERS;
+    *restarted = d->ring_srv_used + D3D12_TEXTURE_SLOTS + D3D12_STORAGE_TEXTURES > D3D12_RING_SRVS ||
+                 d->ring_sampler_used + D3D12_TEXTURE_SLOTS > D3D12_RING_SAMPLERS;
     return *restarted ? restart(d) : FX_RHI_OK;
 }
 
 /* The bound vertex buffers with the pipeline's strides, the run of slots
  * from the first that changed to the last, in one call. */
-static void flush_bindings(d3d12_device *d) {
-    if (!d->bindings_dirty || !d->pipeline) return;
+static void flush_bindings(d3d12_device *d, const d3d12_pipeline *p) {
+    if (!d->bindings_dirty) return;
     d->bindings_dirty = false;
     uint32_t low = D3D12_VERTEX_SLOTS, high = 0;
-    for (uint32_t i = 0; i < d->pipeline->buffer_count; i++) {
-        d->vertex_views[i].StrideInBytes = d->pipeline->strides[i];
+    for (uint32_t i = 0; i < p->buffer_count; i++) {
+        d->vertex_views[i].StrideInBytes = p->strides[i];
         if (!memcmp(&d->vertex_views[i], &d->said_views[i], sizeof d->said_views[i])) continue;
         d->said_views[i] = d->vertex_views[i];
         if (i < low) low = i;
@@ -94,17 +160,36 @@ static void flush_bindings(d3d12_device *d) {
     if (low < high) ID3D12GraphicsCommandList_IASetVertexBuffers(d->list, low, high - low, d->vertex_views + low);
 }
 
-static fx_rhi_result prepare_draw(d3d12_device *d) {
-    if (d->textures_dirty || d->samplers_dirty) {
+/* A side's changed tables into the ring (the compute queue's lists have no
+ * ring, and bind no textures), its pipeline state, and a draw's topology
+ * and vertex buffers. */
+static FX_NOINLINE fx_rhi_result prepare_changed(d3d12_device *d, uint32_t which) {
+    d3d12_side *side = &d->sides[which];
+    if (d->list_queue == D3D12_GRAPHICS && (side->textures_dirty || side->samplers_dirty || side->images_dirty)) {
         bool restarted;
         fx_rhi_result r = ring_room(d, &restarted);
         if (r) return r;
-        if (d->textures_dirty) copy_table(d, false, d->textures);
-        if (d->samplers_dirty) copy_table(d, true, d->samplers);
-        d->textures_dirty = d->samplers_dirty = false;
+        if (side->textures_dirty) copy_table(d, which, false, side->textures);
+        if (side->samplers_dirty) copy_table(d, which, true, side->samplers);
+        if (side->images_dirty) write_images(d, which);
+        side->textures_dirty = side->samplers_dirty = side->images_dirty = false;
     }
-    flush_bindings(d);
+    const d3d12_pipeline *p = side->pipeline;
+    if (d->said_pso != p->pso) ID3D12GraphicsCommandList_SetPipelineState(d->list, p->pso), d->said_pso = p->pso;
+    if (which == D3D12_DISPATCHING || p->mesh) return FX_RHI_OK;
+    if (d->said_topology != p->topology) ID3D12GraphicsCommandList_IASetPrimitiveTopology(d->list, p->topology), d->said_topology = p->topology;
+    flush_bindings(d, p);
     return FX_RHI_OK;
+}
+
+/* What a draw or dispatch sets before it, looked at in line: for most, what
+ * was said before is still true. */
+static FX_ALWAYS_INLINE fx_rhi_result prepare(d3d12_device *d, uint32_t which) {
+    const d3d12_side *side = &d->sides[which];
+    const d3d12_pipeline *p = side->pipeline;
+    bool unchanged = !(side->textures_dirty | side->samplers_dirty | side->images_dirty | d->bindings_dirty) && d->said_pso == p->pso &&
+                     (which == D3D12_DISPATCHING || p->mesh || d->said_topology == p->topology);
+    return FX_LIKELY(unchanged) ? FX_RHI_OK : prepare_changed(d, which);
 }
 
 /* ---- Passes ------------------------------------------------------------- */
@@ -118,7 +203,7 @@ static fx_rhi_result add_resolve(d3d12_device *d, fx_rhi_device *device, const f
     }
     /* A swap chain has one format and one size, and a resolve converts neither. */
     d3d12_surface *s = surface_native(device, a->resolve_surface);
-    if (source->format != FX_RHI_RGBA8_UNORM || s->width != source->width || s->height != source->height) return FX_RHI_INVALID_ARGUMENT;
+    if (source->format != fx_rhi_dxgi_surface_format(s->space) || s->width != source->width || s->height != source->height) return FX_RHI_INVALID_ARGUMENT;
     *out = (d3d12_resolve){NULL, s->back_buffers[IDXGISwapChain3_GetCurrentBackBufferIndex(s->chain)], source->view};
     (void)d;
     return FX_RHI_OK;
@@ -211,12 +296,13 @@ void fx_rhi__d3d12_end_target(d3d12_device *d) {
 
 /* ---- Bindings ----------------------------------------------------------- */
 
+/* Said to the list at the draw or dispatch: the two sides share its one
+ * pipeline state. */
 static void set_pipeline(d3d12_device *d, d3d12_pipeline *p) {
-    if (d->pipeline == p) return;
-    if (!d->pipeline || d->pipeline->topology != p->topology) ID3D12GraphicsCommandList_IASetPrimitiveTopology(d->list, p->topology);
-    ID3D12GraphicsCommandList_SetPipelineState(d->list, p->pso);
-    d->pipeline = p;
-    d->bindings_dirty = true;
+    d3d12_side *side = &d->sides[side_now(d)];
+    if (side->pipeline == p) return;
+    side->pipeline = p;
+    if (d->in_pass) d->bindings_dirty = true;
 }
 
 /* The whole buffer: an index buffer is bound from its start. */
@@ -228,29 +314,80 @@ static void set_index_buffer(d3d12_device *d, d3d12_buffer *b, const fx_rhi_comm
     ID3D12GraphicsCommandList_IASetIndexBuffer(d->list, &view);
 }
 
-/* A root CBV is an address: a part of a buffer is its offset. */
-static fx_rhi_result set_uniform_buffer(d3d12_device *d, d3d12_buffer *b, const fx_rhi_command *c) {
-    if (c->slot >= D3D12_UNIFORM_SLOTS) return FX_RHI_UNSUPPORTED;
+/* A root CBV or UAV is an address: a part of a buffer is its offset. */
+static fx_rhi_result set_buffer(d3d12_device *d, d3d12_buffer *b, const fx_rhi_command *c, bool storage) {
+    if (c->slot >= (storage ? D3D12_STORAGE_BUFFERS : D3D12_UNIFORM_SLOTS)) return FX_RHI_UNSUPPORTED;
     fx_rhi__d3d12_use(d, b);
+    uint32_t which = side_now(d);
     D3D12_GPU_VIRTUAL_ADDRESS address = b->current.address + c->u.range.offset;
-    if (d->uniforms[c->slot] == address) return FX_RHI_OK;
-    d->uniforms[c->slot] = address;
-    ID3D12GraphicsCommandList_SetGraphicsRootConstantBufferView(d->list, c->slot, address);
+    D3D12_GPU_VIRTUAL_ADDRESS *said = storage ? &d->sides[which].storage[c->slot] : &d->sides[which].uniforms[c->slot];
+    if (*said == address) return FX_RHI_OK;
+    *said = address;
+    if (storage) root_storage(d, which, D3D12_ROOT_STORAGE + c->slot, address);
+    else root_uniform(d, which, c->slot, address);
     return FX_RHI_OK;
 }
 
 static void set_texture(d3d12_device *d, fx_rhi_device *device, const fx_rhi_command *c) {
+    d3d12_side *side = &d->sides[side_now(d)];
     D3D12_CPU_DESCRIPTOR_HANDLE srv = ((d3d12_texture *)fx_rhi_texture_of(device, c->handle)->native)->srv;
     D3D12_CPU_DESCRIPTOR_HANDLE sampler = ((d3d12_sampler *)fx_rhi_sampler_of(device, c->sampler))->cpu;
-    if (d->textures[c->slot].ptr != srv.ptr) d->textures[c->slot] = srv, d->textures_dirty = true;
-    if (d->samplers[c->slot].ptr != sampler.ptr) d->samplers[c->slot] = sampler, d->samplers_dirty = true;
+    if (side->textures[c->slot].ptr != srv.ptr) side->textures[c->slot] = srv, side->textures_dirty = true;
+    if (side->samplers[c->slot].ptr != sampler.ptr) side->samplers[c->slot] = sampler, side->samplers_dirty = true;
+}
+
+static void set_storage_texture(d3d12_device *d, fx_rhi_device *device, const fx_rhi_command *c) {
+    d3d12_side *side = &d->sides[side_now(d)];
+    d3d12_texture *t = fx_rhi_texture_of(device, c->handle)->native;
+    if (side->images[c->slot] == t && side->image_mips[c->slot] == c->u.level.mip) return;
+    side->images[c->slot] = t, side->image_mips[c->slot] = c->u.level.mip, side->images_dirty = true;
+}
+
+static void set_bindless(d3d12_device *d, fx_rhi_device *device, const fx_rhi_command *c) {
+    uint32_t which = side_now(d);
+    const d3d12_bindless *t = fx_rhi_bindless_of(device, c->handle)->native;
+    if (d->sides[which].bindless == t) return;
+    d->sides[which].bindless = t;
+    bindless_tables(d, which, t);
+}
+
+/* ---- Barriers ----------------------------------------------------------- */
+
+static void uav_barrier(d3d12_device *d, ID3D12Resource *resource) {
+    D3D12_RESOURCE_BARRIER b = {.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV, .UAV = {resource}};
+    ID3D12GraphicsCommandList_ResourceBarrier(d->list, 1, &b);
+}
+
+/* A storage resource moved between read and storage access; from storage to
+ * storage, its writes seen by what comes after. A texture waits where its
+ * access leaves it. */
+static void barrier(d3d12_device *d, fx_rhi_device *device, const fx_rhi_command *c) {
+    uint32_t before = c->u.barrier.before, after = c->u.barrier.after;
+    if (c->slot == FX_RHI_BARRIER_ALL) {
+        uav_barrier(d, NULL);
+        return;
+    }
+    if (c->slot == FX_RHI_BARRIER_BUFFER) {
+        d3d12_buffer *b = buffer_native(device, c->handle);
+        b->access = (fx_rhi_access)after;
+        fx_rhi__d3d12_move_buffer(d, b, fx_rhi__d3d12_wanted(d, b));
+        if (before == FX_RHI_ACCESS_STORAGE && after == FX_RHI_ACCESS_STORAGE) uav_barrier(d, b->local);
+        return;
+    }
+    d3d12_texture *t = texture_native(device, (fx_rhi_texture){c->handle});
+    if (before == FX_RHI_ACCESS_STORAGE && after == FX_RHI_ACCESS_STORAGE) {
+        uav_barrier(d, t->resource);
+        return;
+    }
+    t->rest = after == FX_RHI_ACCESS_STORAGE ? D3D12_RESOURCE_STATE_UNORDERED_ACCESS : D3D12_SAMPLED;
+    fx_rhi__d3d12_transition(d, t, t->rest);
 }
 
 /* ---- Chains of levels --------------------------------------------------- */
 
 /* Each level of each layer drawn from the one above through the scratch
- * view and the mip RTV, the two levels' states moved alone. The bindings
- * are said again afterwards. */
+ * view and the mip RTV, the two levels' states moved alone. A draw's
+ * pipeline state, topology and tables are said again afterwards. */
 static fx_rhi_result generate_mips(d3d12_device *d, d3d12_texture *t) {
     if (t->volume || !(d->caps.formats[t->format].flags & FX_RHI_FORMAT_GENERATE_MIPS)) return FX_RHI_UNSUPPORTED;
     if (t->mip_levels < 2) return FX_RHI_OK;
@@ -264,18 +401,19 @@ static fx_rhi_result generate_mips(d3d12_device *d, d3d12_texture *t) {
     D3D12_CPU_DESCRIPTOR_HANDLE plain = d3d12_at(d->sampler_start, D3D12_PLAIN_SAMPLER, d->sampler_step);
     for (uint32_t i = 0; i < D3D12_TEXTURE_SLOTS; i++) textures[i] = d->srv_start, samplers[i] = plain;
     textures[0] = scratch, samplers[0] = d3d12_at(d->sampler_start, D3D12_MIP_SAMPLER, d->sampler_step);
-    bool said = false;
     for (uint32_t layer = 0; layer < t->layers; layer++) {
         for (uint32_t level = 1; level < t->mip_levels; level++) {
             bool restarted;
             if ((r = ring_room(d, &restarted))) return r;
-            if (!said || restarted) set_pipeline_state(d, pso, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST), said = true;
+            if (d->said_pso != pso) ID3D12GraphicsCommandList_SetPipelineState(d->list, pso), d->said_pso = pso;
+            if (d->said_topology != D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST)
+                ID3D12GraphicsCommandList_IASetPrimitiveTopology(d->list, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST), d->said_topology = D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
             D3D12_SHADER_RESOURCE_VIEW_DESC v = {.Format = fx_rhi_d3d_format_of(t->format)->srv, .Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING};
             if (t->arrayed) v.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY, v.Texture2DArray = (D3D12_TEX2D_ARRAY_SRV){level - 1, 1, layer, 1, 0, 0};
             else v.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D, v.Texture2D = (D3D12_TEX2D_SRV){level - 1, 1, 0, 0};
             ID3D12Device_CreateShaderResourceView(d->device, t->resource, &v, scratch);
-            copy_table(d, false, textures);
-            copy_table(d, true, samplers);
+            copy_table(d, D3D12_DRAWING, false, textures);
+            copy_table(d, D3D12_DRAWING, true, samplers);
             fx_rhi__d3d12_write_rtv(d, t, level, layer, rtv);
             UINT sub = d3d12_subresource(t, level, layer);
             fx_rhi__d3d12_barrier(d, t->resource, sub, D3D12_SAMPLED, D3D12_RESOURCE_STATE_RENDER_TARGET);
@@ -291,15 +429,46 @@ static fx_rhi_result generate_mips(d3d12_device *d, d3d12_texture *t) {
     }
     fx_rhi__d3d12_transition(d, t, t->rest);
     if (d->in_pass) bind_target(d);
-    if (d->pipeline) set_pipeline_state(d, d->pipeline->pso, d->pipeline->topology);
-    d->textures_dirty = d->samplers_dirty = true;
+    d->sides[D3D12_DRAWING].textures_dirty = d->sides[D3D12_DRAWING].samplers_dirty = true;
+    return FX_RHI_OK;
+}
+
+/* ---- Indirect ----------------------------------------------------------- */
+
+/* The signature of a kind of command at a stride, made the first time. */
+static fx_rhi_result signature_of(d3d12_device *d, D3D12_INDIRECT_ARGUMENT_TYPE kind, uint32_t stride, ID3D12CommandSignature **out) {
+    for (uint32_t i = 0; i < d->signature_count; i++)
+        if (d->signatures[i].kind == kind && d->signatures[i].stride == stride) return *out = d->signatures[i].signature, FX_RHI_OK;
+    d3d12_signature *grown = realloc(d->signatures, (d->signature_count + 1) * sizeof *grown);
+    if (!grown) return FX_RHI_OUT_OF_MEMORY;
+    d->signatures = grown;
+    D3D12_INDIRECT_ARGUMENT_DESC argument = {.Type = kind};
+    D3D12_COMMAND_SIGNATURE_DESC desc = {stride, 1, &argument, 0};
+    if (FAILED(ID3D12Device_CreateCommandSignature(d->device, &desc, NULL, &fx_rhi_iid_d3d12_signature, (void **)out))) return FX_RHI_FAILED;
+    d->signatures[d->signature_count++] = (d3d12_signature){kind, stride, *out};
+    return FX_RHI_OK;
+}
+
+/* As many commands as draw_count, or as the count buffer says up to it. */
+static fx_rhi_result run_indirect(d3d12_device *d, fx_rhi_device *device, const fx_rhi_command *c, D3D12_INDIRECT_ARGUMENT_TYPE kind, uint32_t size) {
+    d3d12_buffer *arguments = buffer_native(device, c->handle);
+    d3d12_buffer *count = c->u.indirect.count_buffer ? buffer_native(device, c->u.indirect.count_buffer) : NULL;
+    fx_rhi__d3d12_use(d, arguments);
+    if (count) fx_rhi__d3d12_use(d, count);
+    ID3D12CommandSignature *signature;
+    uint32_t stride = c->u.indirect.stride > size ? c->u.indirect.stride : size;
+    fx_rhi_result r = signature_of(d, kind, stride, &signature);
+    if (!r) r = prepare(d, kind == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH ? D3D12_DISPATCHING : D3D12_DRAWING);
+    if (r) return r;
+    ID3D12GraphicsCommandList_ExecuteIndirect(d->list, signature, c->u.indirect.draw_count, arguments->current.resource, c->u.indirect.offset,
+                                              count ? count->current.resource : NULL, c->u.indirect.count_offset);
     return FX_RHI_OK;
 }
 
 /* ---- Submit ------------------------------------------------------------- */
 
 static fx_rhi_result draw(d3d12_device *d, const fx_rhi_command *c, bool indexed) {
-    fx_rhi_result r = prepare_draw(d);
+    fx_rhi_result r = prepare(d, D3D12_DRAWING);
     if (r) return r;
     if (indexed) ID3D12GraphicsCommandList_DrawIndexedInstanced(d->list, c->u.draw.count, c->u.draw.instances, c->u.draw.first, c->u.draw.base_vertex, 0);
     else ID3D12GraphicsCommandList_DrawInstanced(d->list, c->u.draw.count, c->u.draw.instances, c->u.draw.first, 0);
@@ -307,6 +476,7 @@ static fx_rhi_result draw(d3d12_device *d, const fx_rhi_command *c, bool indexed
 }
 
 static fx_rhi_result run(d3d12_device *d, fx_rhi_device *device, const fx_rhi_command *c, const fx_rhi_pass_desc *passes) {
+    fx_rhi_result r;
     switch ((fx_rhi_command_kind)c->kind) {
     case FX_RHI_CMD_BEGIN_PASS: return begin_pass(d, device, &passes[c->slot]);
     case FX_RHI_CMD_END_PASS: fx_rhi__d3d12_end_target(d); return FX_RHI_OK;
@@ -318,8 +488,8 @@ static fx_rhi_result run(d3d12_device *d, fx_rhi_device *device, const fx_rhi_co
         return FX_RHI_OK;
     }
     case FX_RHI_CMD_SET_SCISSOR: {
-        const fx_rhi_rect *r = &c->u.scissor;
-        if (c->slot) set_rect(d, r->x, r->y, r->x + (LONG)r->width, r->y + (LONG)r->height);
+        const fx_rhi_rect *rect = &c->u.scissor;
+        if (c->slot) set_rect(d, rect->x, rect->y, rect->x + (LONG)rect->width, rect->y + (LONG)rect->height);
         else set_rect(d, 0, 0, (LONG)d->target.width, (LONG)d->target.height);
         return FX_RHI_OK;
     }
@@ -332,13 +502,32 @@ static fx_rhi_result run(d3d12_device *d, fx_rhi_device *device, const fx_rhi_co
         return FX_RHI_OK;
     }
     case FX_RHI_CMD_SET_INDEX_BUFFER: set_index_buffer(d, buffer_native(device, c->handle), c); return FX_RHI_OK;
-    case FX_RHI_CMD_SET_UNIFORM_BUFFER: return set_uniform_buffer(d, buffer_native(device, c->handle), c);
+    case FX_RHI_CMD_SET_UNIFORM_BUFFER: return set_buffer(d, buffer_native(device, c->handle), c, false);
+    case FX_RHI_CMD_SET_STORAGE_BUFFER: return set_buffer(d, buffer_native(device, c->handle), c, true);
     case FX_RHI_CMD_SET_TEXTURE: set_texture(d, device, c); return FX_RHI_OK;
+    case FX_RHI_CMD_SET_STORAGE_TEXTURE: set_storage_texture(d, device, c); return FX_RHI_OK;
+    case FX_RHI_CMD_SET_BINDLESS: set_bindless(d, device, c); return FX_RHI_OK;
     case FX_RHI_CMD_DRAW: return draw(d, c, false);
     case FX_RHI_CMD_DRAW_INDEXED: return draw(d, c, true);
+    case FX_RHI_CMD_DRAW_INDIRECT: return run_indirect(d, device, c, D3D12_INDIRECT_ARGUMENT_TYPE_DRAW, sizeof(fx_rhi_draw_arguments));
+    case FX_RHI_CMD_DRAW_INDEXED_INDIRECT:
+        return run_indirect(d, device, c, D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED, sizeof(fx_rhi_draw_indexed_arguments));
+    case FX_RHI_CMD_DRAW_MESH:
+        if ((r = prepare(d, D3D12_DRAWING))) return r;
+        ID3D12GraphicsCommandList6_DispatchMesh(d->list6, c->u.groups.x, c->u.groups.y, c->u.groups.z);
+        return FX_RHI_OK;
+    case FX_RHI_CMD_DRAW_MESH_INDIRECT:
+        return run_indirect(d, device, c, D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH, sizeof(fx_rhi_dispatch_arguments));
+    case FX_RHI_CMD_DISPATCH:
+        if ((r = prepare(d, D3D12_DISPATCHING))) return r;
+        ID3D12GraphicsCommandList_Dispatch(d->list, c->u.groups.x, c->u.groups.y, c->u.groups.z);
+        return FX_RHI_OK;
+    case FX_RHI_CMD_DISPATCH_INDIRECT: return run_indirect(d, device, c, D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH, sizeof(fx_rhi_dispatch_arguments));
+    case FX_RHI_CMD_BARRIER: barrier(d, device, c); return FX_RHI_OK;
     case FX_RHI_CMD_GENERATE_MIPS: return generate_mips(d, texture_native(device, (fx_rhi_texture){c->handle}));
     case FX_RHI_CMD_TIMESTAMP: {
-        if (!d->query_heap) return FX_RHI_OK;
+        /* The marks are the direct queue's: its clock is the one they read. */
+        if (!d->query_heap || d->list_queue != D3D12_GRAPHICS) return FX_RHI_OK;
         bool first;
         uint32_t query = fx_rhi_timing_write(&d->timing, c->slot, &first);
         ID3D12GraphicsCommandList_EndQuery(d->list, d->query_heap, D3D12_QUERY_TYPE_TIMESTAMP, query);
@@ -348,17 +537,92 @@ static fx_rhi_result run(d3d12_device *d, fx_rhi_device *device, const fx_rhi_co
     return FX_RHI_INVALID_ARGUMENT;
 }
 
+static fx_rhi_result record(d3d12_device *d, fx_rhi_device *device, const fx_rhi_command *commands, size_t count, const fx_rhi_pass_desc *passes) {
+    reset_bindings(d);
+    fx_rhi_result r = FX_RHI_OK;
+    for (size_t i = 0; i < count && !r; i++) r = run(d, device, &commands[i], passes);
+    return r;
+}
+
 /* Into the open list; executed every D3D12_MAX_LISTS submits so a program
  * that never presents or reads back still gets its work done. */
 fx_rhi_result fx_rhi__d3d12_submit(void *impl, fx_rhi_device *device, const fx_rhi_command *commands, size_t count, const fx_rhi_pass_desc *passes) {
     d3d12_device *d = impl;
     fx_rhi_result r = d->recording ? FX_RHI_OK : fx_rhi__d3d12_begin_recording(d);
     if (r) return r;
-    reset_bindings(d);
-    for (size_t i = 0; i < count && !r; i++) r = run(d, device, &commands[i], passes);
-    if (r) {
+    if ((r = record(d, device, commands, count, passes))) {
         fx_rhi__d3d12_abandon(d);
         return r;
     }
     return ++d->lists >= D3D12_MAX_LISTS ? fx_rhi__d3d12_execute(d) : FX_RHI_OK;
+}
+
+/* Recorded into the compute queue's next list and executed whatever
+ * happened, so the states kept for its list stay true; behind the direct
+ * queue's value where there is one (it went out with a fence: it was
+ * executed), and behind the bytes copied up to buffers so far, the open
+ * list executed first where they are in it. */
+static fx_rhi_result submit_compute(d3d12_device *d, fx_rhi_device *device, const fx_rhi_command *commands, size_t count, uint64_t wait_value,
+                                    uint64_t *done) {
+    d3d12_compute *c = &d->compute;
+    fx_rhi_result r = d->recording && d->uploaded > d->fence_value ? fx_rhi__d3d12_execute(d) : FX_RHI_OK;
+    if (r) return r;
+    if (d->uploaded > wait_value && !fx_rhi__d3d12_fence_reached(d, FX_RHI_QUEUE_GRAPHICS, d->uploaded)) wait_value = d->uploaded;
+    c->at = (c->at + 1) % D3D12_SLOTS;
+    uint64_t last = c->values[c->at];
+    if (!fx_rhi__d3d12_compute_done(d, last)) {
+        if (FAILED(ID3D12Fence_SetEventOnCompletion(c->fence, last, NULL))) return FX_RHI_DEVICE_LOST;
+        c->completed = last;
+    }
+    ID3D12CommandAllocator *allocator = c->allocators[c->at];
+    if (FAILED(ID3D12CommandAllocator_Reset(allocator)) || FAILED(ID3D12GraphicsCommandList_Reset(c->list, allocator, NULL))) return FX_RHI_FAILED;
+    fx_rhi__d3d12_open_list(d, c->list, false);
+    d->list = c->list, d->list_queue = D3D12_COMPUTE;
+    r = record(d, device, commands, count, NULL);
+    d->list = d->graphics_list, d->list_queue = D3D12_GRAPHICS;
+    if (FAILED(ID3D12GraphicsCommandList_Close(c->list))) return FX_RHI_FAILED;
+    if (wait_value && FAILED(ID3D12CommandQueue_Wait(c->queue, d->fence, wait_value))) return FX_RHI_DEVICE_LOST;
+    ID3D12CommandList *lists[1] = {(ID3D12CommandList *)c->list};
+    ID3D12CommandQueue_ExecuteCommandLists(c->queue, 1, lists);
+    if (FAILED(ID3D12CommandQueue_Signal(c->queue, c->fence, ++c->fence_value))) return FX_RHI_DEVICE_LOST;
+    c->values[c->at] = *done = c->fence_value;
+    return r;
+}
+
+/* On the direct queue: what is recorded so far goes ahead of a wait for the
+ * compute queue, this list behind it; executed, so its fence is signalled. */
+fx_rhi_result fx_rhi__d3d12_submit_to(void *impl, fx_rhi_device *device, const fx_rhi_command *commands, size_t count, const fx_rhi_pass_desc *passes,
+                                      fx_rhi_queue queue, fx_rhi_queue wait_queue, uint64_t wait_value, uint64_t *done) {
+    d3d12_device *d = impl;
+    if (queue == FX_RHI_QUEUE_COMPUTE) return submit_compute(d, device, commands, count, wait_queue == FX_RHI_QUEUE_GRAPHICS ? wait_value : 0, done);
+    fx_rhi_result r;
+    if (wait_value && wait_queue == FX_RHI_QUEUE_COMPUTE) {
+        if ((r = fx_rhi__d3d12_flush(d))) return r;
+        if (FAILED(ID3D12CommandQueue_Wait(d->queue, d->compute.fence, wait_value))) return FX_RHI_DEVICE_LOST;
+    }
+    if ((r = fx_rhi__d3d12_submit(d, device, commands, count, passes)) || (r = fx_rhi__d3d12_flush(d))) return r;
+    *done = d->fence_value;
+    return FX_RHI_OK;
+}
+
+bool fx_rhi__d3d12_fence_reached(void *impl, fx_rhi_queue queue, uint64_t value) {
+    d3d12_device *d = impl;
+    if (queue == FX_RHI_QUEUE_COMPUTE) return fx_rhi__d3d12_compute_done(d, value);
+    if (value > d->completed) {
+        uint64_t now = ID3D12Fence_GetCompletedValue(d->fence);
+        if (now > d->completed) d->completed = now;
+    }
+    return value <= d->completed;
+}
+
+/* A value no list signals is never reached: refused rather than waited for. */
+fx_rhi_result fx_rhi__d3d12_wait_fence(void *impl, fx_rhi_queue queue, uint64_t value) {
+    d3d12_device *d = impl;
+    if (queue == FX_RHI_QUEUE_GRAPHICS) return value > d->fence_value ? FX_RHI_INVALID_ARGUMENT : fx_rhi__d3d12_wait_for(d, value);
+    d3d12_compute *c = &d->compute;
+    if (value > c->fence_value) return FX_RHI_INVALID_ARGUMENT;
+    if (fx_rhi__d3d12_compute_done(d, value)) return FX_RHI_OK;
+    if (FAILED(ID3D12Fence_SetEventOnCompletion(c->fence, value, NULL))) return FX_RHI_DEVICE_LOST;
+    c->completed = value;
+    return FX_RHI_OK;
 }

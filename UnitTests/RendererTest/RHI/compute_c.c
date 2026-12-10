@@ -1,0 +1,917 @@
+/* SPDX-License-Identifier: BSL-1.0 */
+/* What a device does beyond drawing, on each backend and card this machine
+ * has: dispatches and storage, indirect and mesh draws, bindless tables, the
+ * compute queue, the pipeline cache and HDR surfaces, each read back where
+ * the caps say the device has it, and refused as FX_RHI_UNSUPPORTED where
+ * they say it has not. The shaders are the files in Data/Base/Shaders/Tests,
+ * their SPIR-V and DXIL built by Tools/Shaders/compile-test-shaders.ps1. */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "fluxion_rhi.h"
+#include "fluxion_test.h"
+#include "rhi_gl_window.h"
+
+enum {
+    SIDE = 64,                       /* the targets drawn into */
+    COLUMNS = 4,                     /* columns-vertex's and columns-mesh's, across SIDE */
+    COLUMN_WIDTH = SIDE / COLUMNS,
+    GROUP = 64,                      /* the threads of fill's and scale's workgroups */
+    RAMP = 16,                       /* ramp's and texel's level, 8x8 groups of it */
+    RAMP_GROUPS = RAMP / 8,
+    BIAS = 7,                        /* fill's uniform */
+    WHITE = 0xFF,
+};
+
+static const char fill_hlsl[] = {
+#embed "../../../Data/Base/Shaders/Tests/fill.hlsl"
+    , 0};
+static _Alignas(4) const unsigned char fill_spv[] = {
+#embed "../../../Data/Base/Shaders/Tests/fill.spv"
+};
+static const unsigned char fill_dxil[] = {
+#embed "../../../Data/Base/Shaders/Tests/fill.dxil"
+};
+static const char scale_hlsl[] = {
+#embed "../../../Data/Base/Shaders/Tests/scale.hlsl"
+    , 0};
+static _Alignas(4) const unsigned char scale_spv[] = {
+#embed "../../../Data/Base/Shaders/Tests/scale.spv"
+};
+static const char arguments_hlsl[] = {
+#embed "../../../Data/Base/Shaders/Tests/arguments.hlsl"
+    , 0};
+static _Alignas(4) const unsigned char arguments_spv[] = {
+#embed "../../../Data/Base/Shaders/Tests/arguments.spv"
+};
+static const char ramp_hlsl[] = {
+#embed "../../../Data/Base/Shaders/Tests/ramp.hlsl"
+    , 0};
+static _Alignas(4) const unsigned char ramp_spv[] = {
+#embed "../../../Data/Base/Shaders/Tests/ramp.spv"
+};
+static const char texel_hlsl[] = {
+#embed "../../../Data/Base/Shaders/Tests/texel.hlsl"
+    , 0};
+static _Alignas(4) const unsigned char texel_spv[] = {
+#embed "../../../Data/Base/Shaders/Tests/texel.spv"
+};
+static const char position_vertex_hlsl[] = {
+#embed "../../../Data/Base/Shaders/Tests/position-vertex.hlsl"
+    , 0};
+static _Alignas(4) const unsigned char position_vertex_spv[] = {
+#embed "../../../Data/Base/Shaders/Tests/position-vertex.spv"
+};
+static const char fullscreen_vertex_hlsl[] = {
+#embed "../../../Data/Base/Shaders/Tests/fullscreen-vertex.hlsl"
+    , 0};
+static _Alignas(4) const unsigned char fullscreen_vertex_spv[] = {
+#embed "../../../Data/Base/Shaders/Tests/fullscreen-vertex.spv"
+};
+static const char white_pixel_hlsl[] = {
+#embed "../../../Data/Base/Shaders/Tests/white-pixel.hlsl"
+    , 0};
+static _Alignas(4) const unsigned char white_pixel_spv[] = {
+#embed "../../../Data/Base/Shaders/Tests/white-pixel.spv"
+};
+static const unsigned char white_pixel_dxil[] = {
+#embed "../../../Data/Base/Shaders/Tests/white-pixel.dxil"
+};
+static const char count_pixel_hlsl[] = {
+#embed "../../../Data/Base/Shaders/Tests/count-pixel.hlsl"
+    , 0};
+static _Alignas(4) const unsigned char count_pixel_spv[] = {
+#embed "../../../Data/Base/Shaders/Tests/count-pixel.spv"
+};
+static const char bindless_pixel_hlsl[] = {
+#embed "../../../Data/Base/Shaders/Tests/bindless-pixel.hlsl"
+    , 0};
+static _Alignas(4) const unsigned char bindless_pixel_spv[] = {
+#embed "../../../Data/Base/Shaders/Tests/bindless-pixel.spv"
+};
+static _Alignas(4) const unsigned char columns_mesh_spv[] = {
+#embed "../../../Data/Base/Shaders/Tests/columns-mesh.spv"
+};
+static const unsigned char columns_mesh_dxil[] = {
+#embed "../../../Data/Base/Shaders/Tests/columns-mesh.dxil"
+};
+static _Alignas(4) const unsigned char columns_task_spv[] = {
+#embed "../../../Data/Base/Shaders/Tests/columns-task.spv"
+};
+static const unsigned char columns_task_dxil[] = {
+#embed "../../../Data/Base/Shaders/Tests/columns-task.dxil"
+};
+static _Alignas(4) const unsigned char columns_mesh_task_spv[] = {
+#embed "../../../Data/Base/Shaders/Tests/columns-mesh-task.spv"
+};
+static const unsigned char columns_mesh_task_dxil[] = {
+#embed "../../../Data/Base/Shaders/Tests/columns-mesh-task.dxil"
+};
+
+#define WORDS(a) (const uint32_t *)(const void *)(a), sizeof(a) / 4
+#define BYTES(a) (const void *)(a), sizeof(a)
+
+static const fx_rhi_dispatch_arguments no_groups;
+
+/* ---- Helpers ------------------------------------------------------------ */
+
+static bool has(fx_rhi_device *device, uint32_t feature) { return (fx_rhi_device_caps(device)->features & feature) != 0; }
+
+static fx_rhi_result said(fx_rhi_device *device, fx_rhi_result r, const char *what) {
+    if (r != FX_RHI_OK) fprintf(stderr, "%s: %d %s\n", what, (int)r, fx_rhi_device_diagnostics(device));
+    return r;
+}
+
+static fx_rhi_result submit(fx_rhi_device *device) { return said(device, fx_rhi_submit(device), "submit"); }
+
+static fx_rhi_shader shader_of(fx_rhi_device *device, const fx_rhi_shader_desc *desc) {
+    fx_rhi_shader shader = {0};
+    FX_REQUIRE(said(device, fx_rhi_create_shader(device, desc, &shader), "create_shader") == FX_RHI_OK);
+    return shader;
+}
+
+static fx_rhi_pipeline compute_pipeline(fx_rhi_device *device, const char *hlsl, const uint32_t *spirv, size_t words) {
+    fx_rhi_shader_desc sd = {.hlsl = {.compute = hlsl}, .spirv = {.compute = spirv, .compute_count = words}};
+    fx_rhi_shader shader = shader_of(device, &sd);
+    fx_rhi_pipeline pipeline = {0};
+    fx_rhi_compute_pipeline_desc pd = {.shader = shader};
+    FX_REQUIRE(said(device, fx_rhi_create_compute_pipeline(device, &pd, &pipeline), "create_compute_pipeline") == FX_RHI_OK);
+    fx_rhi_destroy_shader(device, shader); /* the pipeline keeps what it needs */
+    return pipeline;
+}
+
+/* One RGBA8 target; no vertex buffers, or with positions a float2 position
+ * from slot 0. */
+static fx_rhi_pipeline draw_pipeline(fx_rhi_device *device, const fx_rhi_shader_desc *sd, bool positions) {
+    static const fx_rhi_vertex_attribute position = {0, FX_RHI_FLOAT2, 0, 0};
+    static const fx_rhi_vertex_buffer_layout layout = {sizeof(float) * 2, FX_RHI_PER_VERTEX};
+    fx_rhi_shader shader = shader_of(device, sd);
+    fx_rhi_pipeline_desc pd = {.shader = shader, .color_formats = {FX_RHI_RGBA8_UNORM}};
+    if (positions) pd.attributes = &position, pd.attribute_count = 1, pd.buffers = &layout, pd.buffer_count = 1;
+    fx_rhi_pipeline pipeline = {0};
+    FX_REQUIRE(said(device, fx_rhi_create_pipeline(device, &pd, &pipeline), "create_pipeline") == FX_RHI_OK);
+    fx_rhi_destroy_shader(device, shader);
+    return pipeline;
+}
+
+static fx_rhi_buffer buffer_of(fx_rhi_device *device, fx_rhi_buffer_kind kind, uint32_t usage, size_t size, const void *data) {
+    fx_rhi_buffer_desc desc = {.kind = kind, .usage = usage, .size = size, .data = data, .data_size = data ? size : 0};
+    fx_rhi_buffer buffer = {0};
+    FX_REQUIRE(said(device, fx_rhi_create_buffer(device, &desc, &buffer), "create_buffer") == FX_RHI_OK);
+    return buffer;
+}
+
+static fx_rhi_buffer storage(fx_rhi_device *device, uint32_t usage, size_t size, const void *data) {
+    return buffer_of(device, FX_RHI_STORAGE_BUFFER, usage, size, data);
+}
+
+static fx_rhi_texture target(fx_rhi_device *device) {
+    fx_rhi_texture_desc desc = {.width = SIDE, .height = SIDE, .format = FX_RHI_RGBA8_UNORM, .usage = FX_RHI_USAGE_RENDER_TARGET | FX_RHI_USAGE_SAMPLED};
+    fx_rhi_texture t = {0};
+    FX_REQUIRE(fx_rhi_create_texture(device, &desc, &t) == FX_RHI_OK);
+    return t;
+}
+
+static fx_rhi_pass_desc clear_to_black(fx_rhi_texture t) {
+    fx_rhi_pass_desc pass = {.color_count = 1};
+    pass.colors[0] = fx_rhi_color_to_texture(t);
+    return pass;
+}
+
+static uint8_t pixels[SIDE * SIDE * 4];
+
+static bool read_back(fx_rhi_device *device, fx_rhi_texture t) {
+    fx_rhi_subresource sub = {0, 0};
+    return said(device, fx_rhi_read_texture(device, t, &sub, pixels, sizeof pixels), "read_texture") == FX_RHI_OK;
+}
+
+static const uint8_t *pixel(uint32_t x, uint32_t y, uint32_t width) { return pixels + ((size_t)y * width + x) * 4; }
+
+/* A bit per column of the target drawn white, halfway down. */
+static uint32_t white_columns(fx_rhi_device *device, fx_rhi_texture t) {
+    if (!read_back(device, t)) return ~0u;
+    uint32_t bits = 0;
+    for (uint32_t column = 0; column < COLUMNS; column++) {
+        const uint8_t *p = pixel(column * COLUMN_WIDTH + COLUMN_WIDTH / 2, SIDE / 2, SIDE);
+        if (p[0] == WHITE && p[1] == WHITE && p[2] == WHITE) bits |= 1u << column;
+    }
+    return bits;
+}
+
+static uint32_t read_word(fx_rhi_device *device, fx_rhi_buffer buffer, size_t offset) {
+    uint32_t word = 0xDEADBEEF;
+    said(device, fx_rhi_read_buffer(device, buffer, offset, &word, sizeof word), "read_buffer");
+    return word;
+}
+
+/* ---- Compute ------------------------------------------------------------ */
+
+/* Two groups store index * 3 + bias and count themselves with an atomic. A
+ * write to a buffer still in READ is refused, and the list with it. */
+static void a_dispatch_fills_a_buffer(fx_rhi_device *device) {
+    enum { GROUPS = 2, FILLED = GROUPS * GROUP };
+    static const uint32_t zero[4], bias[4] = {BIAS};
+    fx_rhi_pipeline fill = compute_pipeline(device, fill_hlsl, WORDS(fill_spv));
+    fx_rhi_buffer values = storage(device, 0, FILLED * 4, NULL), counter = storage(device, 0, 4, zero);
+    fx_rhi_buffer look = buffer_of(device, FX_RHI_UNIFORM_BUFFER, 0, sizeof bias, bias);
+
+    fx_rhi_begin(device);
+    fx_rhi_cmd_set_pipeline(device, fill);
+    fx_rhi_cmd_set_storage_buffer(device, 0, values, 0, 0);
+    fx_rhi_cmd_set_storage_buffer(device, 1, counter, 0, 0);
+    fx_rhi_cmd_dispatch(device, GROUPS, 1, 1);
+    FX_CHECK(fx_rhi_submit(device) == FX_RHI_INVALID_ARGUMENT);
+
+    fx_rhi_begin(device);
+    fx_rhi_cmd_barrier_buffer(device, values, FX_RHI_ACCESS_STORAGE);
+    fx_rhi_cmd_barrier_buffer(device, counter, FX_RHI_ACCESS_STORAGE);
+    fx_rhi_cmd_set_pipeline(device, fill);
+    fx_rhi_cmd_set_uniform_buffer(device, 0, look, 0, 0);
+    fx_rhi_cmd_set_storage_buffer(device, 0, values, 0, 0);
+    fx_rhi_cmd_set_storage_buffer(device, 1, counter, 0, 0);
+    fx_rhi_cmd_dispatch(device, GROUPS, 1, 1);
+    fx_rhi_cmd_barrier_buffer(device, values, FX_RHI_ACCESS_READ);
+    fx_rhi_cmd_barrier_buffer(device, counter, FX_RHI_ACCESS_READ);
+    FX_CHECK(submit(device) == FX_RHI_OK);
+
+    static uint32_t got[FILLED];
+    FX_CHECK(fx_rhi_read_buffer(device, values, 0, got, sizeof got) == FX_RHI_OK);
+    bool right = true;
+    for (uint32_t i = 0; i < FILLED; i++) right = right && got[i] == i * 3 + BIAS;
+    FX_CHECK(right);
+    FX_CHECK(read_word(device, counter, 0) == FILLED);
+    fx_rhi_destroy_buffer(device, values);
+    fx_rhi_destroy_buffer(device, counter);
+    fx_rhi_destroy_buffer(device, look);
+    fx_rhi_destroy_pipeline(device, fill);
+}
+
+/* Part of a buffer bound from an offset: scale doubles the second half. */
+static void a_dispatch_reads_part_of_a_buffer(fx_rhi_device *device) {
+    static uint32_t words[2 * GROUP];
+    for (uint32_t i = 0; i < 2 * GROUP; i++) words[i] = i;
+    const uint32_t offset = GROUP * 4;
+    if (offset % fx_rhi_device_caps(device)->limits.storage_offset_alignment) return;
+    fx_rhi_pipeline scale = compute_pipeline(device, scale_hlsl, WORDS(scale_spv));
+    fx_rhi_buffer source = storage(device, 0, sizeof words, words), doubled = storage(device, 0, GROUP * 4, NULL);
+    fx_rhi_begin(device);
+    fx_rhi_cmd_barrier_buffer(device, source, FX_RHI_ACCESS_STORAGE);
+    fx_rhi_cmd_barrier_buffer(device, doubled, FX_RHI_ACCESS_STORAGE);
+    fx_rhi_cmd_set_pipeline(device, scale);
+    fx_rhi_cmd_set_storage_buffer(device, 0, source, offset, GROUP * 4);
+    fx_rhi_cmd_set_storage_buffer(device, 1, doubled, 0, 0);
+    fx_rhi_cmd_dispatch(device, 1, 1, 1);
+    fx_rhi_cmd_barrier_buffer(device, source, FX_RHI_ACCESS_READ);
+    fx_rhi_cmd_barrier_buffer(device, doubled, FX_RHI_ACCESS_READ);
+    FX_CHECK(submit(device) == FX_RHI_OK);
+    FX_CHECK(read_word(device, doubled, 0) == 2 * GROUP && read_word(device, doubled, (GROUP - 1) * 4) == 2 * (2 * GROUP - 1));
+    fx_rhi_destroy_buffer(device, source);
+    fx_rhi_destroy_buffer(device, doubled);
+    fx_rhi_destroy_pipeline(device, scale);
+}
+
+/* What the core refuses of a list that uses compute wrongly, on any device
+ * that has it: the same answer from every backend. */
+static void the_core_refuses_compute_misused(fx_rhi_device *device) {
+    static const uint32_t zero[4];
+    fx_rhi_pipeline fill = compute_pipeline(device, fill_hlsl, WORDS(fill_spv));
+    fx_rhi_pipeline scale = compute_pipeline(device, scale_hlsl, WORDS(scale_spv));
+    fx_rhi_buffer values = storage(device, 0, GROUP * 4, NULL), plain = buffer_of(device, FX_RHI_VERTEX_BUFFER, 0, 16, zero);
+    fx_rhi_buffer source = storage(device, 0, GROUP * 4, NULL), doubled = storage(device, 0, GROUP * 4, NULL);
+    fx_rhi_texture t = target(device);
+    fx_rhi_pass_desc pass = clear_to_black(t);
+
+    fx_rhi_begin(device); /* a dispatch inside a pass */
+    fx_rhi_cmd_begin_pass(device, &pass);
+    fx_rhi_cmd_set_pipeline(device, fill);
+    fx_rhi_cmd_end_pass(device);
+    FX_CHECK(fx_rhi_submit(device) == FX_RHI_INVALID_ARGUMENT);
+
+    fx_rhi_begin(device); /* storage that is not a storage buffer */
+    fx_rhi_cmd_set_storage_buffer(device, 0, plain, 0, 0);
+    FX_CHECK(fx_rhi_submit(device) == FX_RHI_INVALID_ARGUMENT);
+
+    fx_rhi_begin(device); /* an offset off the alignment (half of it: AMD's Vulkan aligns to a word) */
+    fx_rhi_cmd_set_storage_buffer(device, 0, values, fx_rhi_device_caps(device)->limits.storage_offset_alignment / 2, 0);
+    FX_CHECK(fx_rhi_submit(device) == FX_RHI_INVALID_ARGUMENT);
+
+    fx_rhi_begin(device); /* no compute pipeline set */
+    fx_rhi_cmd_dispatch(device, 1, 1, 1);
+    FX_CHECK(fx_rhi_submit(device) == FX_RHI_INVALID_ARGUMENT);
+
+    fx_rhi_begin(device); /* a barrier on what nothing writes */
+    fx_rhi_cmd_barrier_buffer(device, plain, FX_RHI_ACCESS_STORAGE);
+    FX_CHECK(fx_rhi_submit(device) == FX_RHI_INVALID_ARGUMENT);
+
+    fx_rhi_begin(device); /* a refused list moves nothing: values is still in READ */
+    fx_rhi_cmd_barrier_buffer(device, values, FX_RHI_ACCESS_STORAGE);
+    fx_rhi_cmd_dispatch(device, 1, 1, 1);
+    FX_CHECK(fx_rhi_submit(device) == FX_RHI_INVALID_ARGUMENT);
+    fx_rhi_begin(device);
+    fx_rhi_cmd_set_pipeline(device, fill);
+    fx_rhi_cmd_set_storage_buffer(device, 0, values, 0, 0);
+    fx_rhi_cmd_dispatch(device, 1, 1, 1);
+    FX_CHECK(fx_rhi_submit(device) == FX_RHI_INVALID_ARGUMENT);
+
+    /* A barrier lets go of the slot that held it for writing: values in slot
+     * 2, which scale does not read, moved to READ, is not held against it. */
+    fx_rhi_begin(device);
+    fx_rhi_cmd_barrier_buffer(device, values, FX_RHI_ACCESS_STORAGE);
+    fx_rhi_cmd_barrier_buffer(device, source, FX_RHI_ACCESS_STORAGE);
+    fx_rhi_cmd_barrier_buffer(device, doubled, FX_RHI_ACCESS_STORAGE);
+    fx_rhi_cmd_set_pipeline(device, scale);
+    fx_rhi_cmd_set_storage_buffer(device, 0, source, 0, 0);
+    fx_rhi_cmd_set_storage_buffer(device, 1, doubled, 0, 0);
+    fx_rhi_cmd_set_storage_buffer(device, 2, values, 0, 0);
+    fx_rhi_cmd_barrier_buffer(device, values, FX_RHI_ACCESS_READ);
+    fx_rhi_cmd_dispatch(device, 1, 1, 1);
+    fx_rhi_cmd_barrier_buffer(device, source, FX_RHI_ACCESS_READ);
+    fx_rhi_cmd_barrier_buffer(device, doubled, FX_RHI_ACCESS_READ);
+    FX_CHECK(submit(device) == FX_RHI_OK);
+
+    fx_rhi_destroy_texture(device, t);
+    fx_rhi_buffer gone[] = {values, plain, source, doubled};
+    for (size_t i = 0; i < sizeof gone / sizeof gone[0]; i++) fx_rhi_destroy_buffer(device, gone[i]);
+    fx_rhi_destroy_pipeline(device, fill);
+    fx_rhi_destroy_pipeline(device, scale);
+}
+
+/* ramp writes a level as a storage texture; texel reads it back sampled, in
+ * a dispatch, into a buffer: the two agree with what read_texture gives. */
+static void a_dispatch_writes_and_reads_a_texture(fx_rhi_device *device) {
+    const fx_rhi_caps *caps = fx_rhi_device_caps(device);
+    if (!caps->limits.max_storage_textures || !(caps->formats[FX_RHI_RGBA8_UNORM].flags & FX_RHI_FORMAT_STORAGE)) return;
+    fx_rhi_pipeline ramp = compute_pipeline(device, ramp_hlsl, WORDS(ramp_spv));
+    fx_rhi_pipeline texel = compute_pipeline(device, texel_hlsl, WORDS(texel_spv));
+    fx_rhi_texture_desc td = {.width = RAMP, .height = RAMP, .format = FX_RHI_RGBA8_UNORM, .usage = FX_RHI_USAGE_STORAGE | FX_RHI_USAGE_SAMPLED};
+    fx_rhi_texture image;
+    FX_REQUIRE(said(device, fx_rhi_create_texture(device, &td, &image), "create_texture") == FX_RHI_OK);
+    fx_rhi_sampler sampler;
+    FX_REQUIRE(fx_rhi_create_sampler(device, &(fx_rhi_sampler_desc){0}, &sampler) == FX_RHI_OK);
+    fx_rhi_buffer texels = storage(device, 0, RAMP * RAMP * 4, NULL);
+
+    fx_rhi_begin(device);
+    fx_rhi_cmd_barrier_texture(device, image, FX_RHI_ACCESS_STORAGE);
+    fx_rhi_cmd_set_pipeline(device, ramp);
+    fx_rhi_cmd_set_storage_texture(device, 0, image, 0);
+    fx_rhi_cmd_dispatch(device, RAMP_GROUPS, RAMP_GROUPS, 1);
+    fx_rhi_cmd_barrier_texture(device, image, FX_RHI_ACCESS_READ);
+    fx_rhi_cmd_barrier_buffer(device, texels, FX_RHI_ACCESS_STORAGE);
+    fx_rhi_cmd_set_pipeline(device, texel);
+    fx_rhi_cmd_set_texture(device, 0, image, sampler);
+    fx_rhi_cmd_set_storage_buffer(device, 0, texels, 0, 0);
+    fx_rhi_cmd_dispatch(device, RAMP_GROUPS, RAMP_GROUPS, 1);
+    fx_rhi_cmd_barrier_buffer(device, texels, FX_RHI_ACCESS_READ);
+    FX_CHECK(submit(device) == FX_RHI_OK);
+
+    fx_rhi_subresource sub = {0, 0};
+    FX_REQUIRE(fx_rhi_read_texture(device, image, &sub, pixels, RAMP * RAMP * 4) == FX_RHI_OK);
+    const uint8_t *right = pixel(RAMP - 1, 0, RAMP), *low = pixel(0, RAMP - 1, RAMP);
+    FX_CHECK(right[0] == WHITE && right[1] == 0 && (right[2] == 127 || right[2] == 128) && right[3] == WHITE);
+    FX_CHECK(low[0] == 0 && low[1] == WHITE);
+    static uint8_t packed[RAMP * RAMP * 4];
+    FX_CHECK(fx_rhi_read_buffer(device, texels, 0, packed, sizeof packed) == FX_RHI_OK);
+    FX_CHECK(!memcmp(packed, pixels, sizeof packed));
+
+    fx_rhi_destroy_buffer(device, texels);
+    fx_rhi_destroy_sampler(device, sampler);
+    fx_rhi_destroy_texture(device, image);
+    fx_rhi_destroy_pipeline(device, ramp);
+    fx_rhi_destroy_pipeline(device, texel);
+}
+
+/* count-pixel counts the pixels of a full-screen triangle into a storage
+ * buffer bound inside the pass: every one of them, once. */
+static void a_draw_writes_storage(fx_rhi_device *device) {
+    static const uint32_t zero[4];
+    fx_rhi_texture t = target(device);
+    fx_rhi_pass_desc pass = clear_to_black(t);
+    fx_rhi_buffer counter = storage(device, 0, 4, zero);
+    if (!has(device, FX_RHI_FEATURE_GRAPHICS_STORAGE)) {
+        fx_rhi_begin(device);
+        fx_rhi_cmd_begin_pass(device, &pass);
+        fx_rhi_cmd_set_storage_buffer(device, 0, counter, 0, 0);
+        fx_rhi_cmd_end_pass(device);
+        FX_CHECK(fx_rhi_submit(device) == FX_RHI_UNSUPPORTED);
+    } else {
+        fx_rhi_shader_desc sd = {.hlsl = {.vertex = fullscreen_vertex_hlsl, .fragment = count_pixel_hlsl},
+                                 .spirv = {.vertex = WORDS(fullscreen_vertex_spv), .fragment = WORDS(count_pixel_spv)}};
+        fx_rhi_pipeline count = draw_pipeline(device, &sd, false);
+        fx_rhi_begin(device);
+        fx_rhi_cmd_barrier_buffer(device, counter, FX_RHI_ACCESS_STORAGE);
+        fx_rhi_cmd_begin_pass(device, &pass);
+        fx_rhi_cmd_set_pipeline(device, count);
+        fx_rhi_cmd_set_storage_buffer(device, 0, counter, 0, 0);
+        fx_rhi_cmd_draw(device, 3, 1, 0);
+        fx_rhi_cmd_end_pass(device);
+        fx_rhi_cmd_barrier_buffer(device, counter, FX_RHI_ACCESS_READ);
+        FX_CHECK(submit(device) == FX_RHI_OK);
+        FX_CHECK(read_word(device, counter, 0) == SIDE * SIDE);
+        FX_CHECK(read_back(device, t) && pixel(SIDE / 2, SIDE / 2, SIDE)[2] == WHITE);
+
+        fx_rhi_begin(device); /* bound to be written while in READ */
+        fx_rhi_cmd_begin_pass(device, &pass);
+        fx_rhi_cmd_set_pipeline(device, count);
+        fx_rhi_cmd_set_storage_buffer(device, 0, counter, 0, 0);
+        fx_rhi_cmd_draw(device, 3, 1, 0);
+        fx_rhi_cmd_end_pass(device);
+        FX_CHECK(fx_rhi_submit(device) == FX_RHI_INVALID_ARGUMENT);
+
+        /* A vertex buffer the GPU writes is read in READ alone; one that is
+         * not takes its slot, and with it what it held against the draw. */
+        fx_rhi_buffer written = buffer_of(device, FX_RHI_VERTEX_BUFFER, FX_RHI_BUFFER_STORAGE, sizeof zero, zero);
+        fx_rhi_buffer plain = buffer_of(device, FX_RHI_VERTEX_BUFFER, 0, sizeof zero, zero);
+        fx_rhi_begin(device);
+        fx_rhi_cmd_barrier_buffer(device, counter, FX_RHI_ACCESS_STORAGE);
+        fx_rhi_cmd_barrier_buffer(device, written, FX_RHI_ACCESS_STORAGE);
+        fx_rhi_cmd_begin_pass(device, &pass);
+        fx_rhi_cmd_set_pipeline(device, count);
+        fx_rhi_cmd_set_storage_buffer(device, 0, counter, 0, 0);
+        fx_rhi_cmd_set_vertex_buffer(device, 0, written, 0);
+        fx_rhi_cmd_draw(device, 3, 1, 0);
+        fx_rhi_cmd_end_pass(device);
+        FX_CHECK(fx_rhi_submit(device) == FX_RHI_INVALID_ARGUMENT);
+        fx_rhi_begin(device);
+        fx_rhi_cmd_barrier_buffer(device, counter, FX_RHI_ACCESS_STORAGE);
+        fx_rhi_cmd_barrier_buffer(device, written, FX_RHI_ACCESS_STORAGE);
+        fx_rhi_cmd_begin_pass(device, &pass);
+        fx_rhi_cmd_set_pipeline(device, count);
+        fx_rhi_cmd_set_storage_buffer(device, 0, counter, 0, 0);
+        fx_rhi_cmd_set_vertex_buffer(device, 0, written, 0);
+        fx_rhi_cmd_set_vertex_buffer(device, 0, plain, 0);
+        fx_rhi_cmd_draw(device, 3, 1, 0);
+        fx_rhi_cmd_draw(device, 3, 1, 0);
+        fx_rhi_cmd_end_pass(device);
+        fx_rhi_cmd_barrier_buffer(device, counter, FX_RHI_ACCESS_READ);
+        fx_rhi_cmd_barrier_buffer(device, written, FX_RHI_ACCESS_READ);
+        FX_CHECK(submit(device) == FX_RHI_OK);
+        FX_CHECK(read_word(device, counter, 0) == 3 * SIDE * SIDE);
+        fx_rhi_destroy_buffer(device, written);
+        fx_rhi_destroy_buffer(device, plain);
+        fx_rhi_destroy_pipeline(device, count);
+    }
+    fx_rhi_destroy_buffer(device, counter);
+    fx_rhi_destroy_texture(device, t);
+}
+
+/* ---- Indirect ----------------------------------------------------------- */
+
+/* Six vertices a column, the columns one after another: a draw's first
+ * vertex picks its column. */
+static fx_rhi_buffer columns_of(fx_rhi_device *device) {
+    enum { CORNERS = 6 };
+    static const float corners[CORNERS][2] = {{0, 0}, {1, 0}, {0, 1}, {1, 0}, {1, 1}, {0, 1}};
+    static float positions[COLUMNS * CORNERS][2];
+    for (uint32_t column = 0; column < COLUMNS; column++)
+        for (uint32_t corner = 0; corner < CORNERS; corner++) {
+            positions[column * CORNERS + corner][0] = (column + corners[corner][0]) / COLUMNS * 2.0f - 1.0f;
+            positions[column * CORNERS + corner][1] = corners[corner][1] * 2.0f - 1.0f;
+        }
+    return buffer_of(device, FX_RHI_VERTEX_BUFFER, 0, sizeof positions, positions);
+}
+
+/* arguments writes four draws (a column each), a count of two and a dispatch
+ * of three groups. Drawn all, drawn as many as the count says, drawn from
+ * arguments the CPU wrote by index, and dispatched. */
+static void indirect_draws_read_their_arguments(fx_rhi_device *device) {
+    enum { DRAW_BYTES = sizeof(fx_rhi_draw_arguments), INDEXED_GROUPS = 3 };
+    fx_rhi_texture t = target(device);
+    fx_rhi_pass_desc pass = clear_to_black(t);
+    static const fx_rhi_draw_indexed_arguments third = {6, 1, 12, 0, 0}; /* indices 12..17: column 2 */
+    fx_rhi_buffer typed = buffer_of(device, FX_RHI_VERTEX_BUFFER, FX_RHI_BUFFER_INDIRECT, sizeof third, &third);
+    if (!has(device, FX_RHI_FEATURE_INDIRECT)) {
+        fx_rhi_begin(device);
+        fx_rhi_cmd_draw_indirect(device, typed, 0, 1, 0, (fx_rhi_buffer){0}, 0);
+        fx_rhi_result r = fx_rhi_submit(device);
+        FX_CHECK(r == FX_RHI_UNSUPPORTED || r == FX_RHI_INVALID_ARGUMENT);
+        fx_rhi_destroy_buffer(device, typed);
+        fx_rhi_destroy_texture(device, t);
+        return;
+    }
+    static const uint32_t zero[4];
+    fx_rhi_pipeline arguments = compute_pipeline(device, arguments_hlsl, WORDS(arguments_spv));
+    fx_rhi_pipeline fill = compute_pipeline(device, fill_hlsl, WORDS(fill_spv));
+    fx_rhi_shader_desc sd = {.hlsl = {.vertex = position_vertex_hlsl, .fragment = white_pixel_hlsl},
+                             .spirv = {.vertex = WORDS(position_vertex_spv), .fragment = WORDS(white_pixel_spv)}};
+    fx_rhi_pipeline columns = draw_pipeline(device, &sd, true);
+    fx_rhi_buffer corners = columns_of(device);
+    fx_rhi_buffer draws = storage(device, FX_RHI_BUFFER_INDIRECT, COLUMNS * DRAW_BYTES, NULL);
+    fx_rhi_buffer count = storage(device, FX_RHI_BUFFER_INDIRECT, 4, NULL);
+    fx_rhi_buffer dispatch = storage(device, FX_RHI_BUFFER_INDIRECT, sizeof(fx_rhi_dispatch_arguments), &no_groups);
+    fx_rhi_buffer values = storage(device, 0, INDEXED_GROUPS * GROUP * 4, NULL), counter = storage(device, 0, 4, zero);
+    fx_rhi_buffer look = buffer_of(device, FX_RHI_UNIFORM_BUFFER, 0, sizeof zero, zero); /* fill's bias: every slot it reads is bound */
+    static uint16_t indices[COLUMNS * 6];
+    for (uint16_t i = 0; i < COLUMNS * 6; i++) indices[i] = i;
+    fx_rhi_buffer index = buffer_of(device, FX_RHI_INDEX_BUFFER, 0, sizeof indices, indices);
+
+    fx_rhi_begin(device);
+    fx_rhi_cmd_barrier_buffer(device, draws, FX_RHI_ACCESS_STORAGE);
+    fx_rhi_cmd_barrier_buffer(device, count, FX_RHI_ACCESS_STORAGE);
+    fx_rhi_cmd_barrier_buffer(device, dispatch, FX_RHI_ACCESS_STORAGE);
+    fx_rhi_cmd_set_pipeline(device, arguments);
+    fx_rhi_cmd_set_storage_buffer(device, 0, draws, 0, 0);
+    fx_rhi_cmd_set_storage_buffer(device, 1, count, 0, 0);
+    fx_rhi_cmd_set_storage_buffer(device, 2, dispatch, 0, 0);
+    fx_rhi_cmd_dispatch(device, 1, 1, 1);
+    fx_rhi_cmd_barrier_buffer(device, draws, FX_RHI_ACCESS_READ);
+    fx_rhi_cmd_barrier_buffer(device, count, FX_RHI_ACCESS_READ);
+    fx_rhi_cmd_barrier_buffer(device, dispatch, FX_RHI_ACCESS_READ);
+    fx_rhi_cmd_begin_pass(device, &pass);
+    fx_rhi_cmd_set_pipeline(device, columns);
+    fx_rhi_cmd_set_vertex_buffer(device, 0, corners, 0);
+    fx_rhi_cmd_draw_indirect(device, draws, 0, COLUMNS, DRAW_BYTES, (fx_rhi_buffer){0}, 0);
+    fx_rhi_cmd_end_pass(device);
+    FX_CHECK(submit(device) == FX_RHI_OK);
+    FX_CHECK(white_columns(device, t) == 0xF);
+
+    fx_rhi_begin(device);
+    fx_rhi_cmd_begin_pass(device, &pass);
+    fx_rhi_cmd_set_pipeline(device, columns);
+    fx_rhi_cmd_set_vertex_buffer(device, 0, corners, 0);
+    fx_rhi_cmd_draw_indirect(device, draws, 0, COLUMNS, DRAW_BYTES, count, 0);
+    fx_rhi_cmd_end_pass(device);
+    if (has(device, FX_RHI_FEATURE_INDIRECT_COUNT)) {
+        FX_CHECK(submit(device) == FX_RHI_OK);
+        FX_CHECK(white_columns(device, t) == 0x3);
+    } else {
+        FX_CHECK(fx_rhi_submit(device) == FX_RHI_UNSUPPORTED);
+    }
+
+    fx_rhi_begin(device);
+    fx_rhi_cmd_begin_pass(device, &pass);
+    fx_rhi_cmd_set_pipeline(device, columns);
+    fx_rhi_cmd_set_vertex_buffer(device, 0, corners, 0);
+    fx_rhi_cmd_set_index_buffer(device, index, FX_RHI_INDEX_U16);
+    fx_rhi_cmd_draw_indexed_indirect(device, typed, 0, 1, 0, (fx_rhi_buffer){0}, 0);
+    fx_rhi_cmd_end_pass(device);
+    FX_CHECK(submit(device) == FX_RHI_OK);
+    FX_CHECK(white_columns(device, t) == 0x4);
+
+    fx_rhi_begin(device);
+    fx_rhi_cmd_barrier_buffer(device, values, FX_RHI_ACCESS_STORAGE);
+    fx_rhi_cmd_barrier_buffer(device, counter, FX_RHI_ACCESS_STORAGE);
+    fx_rhi_cmd_set_pipeline(device, fill);
+    fx_rhi_cmd_set_uniform_buffer(device, 0, look, 0, 0);
+    fx_rhi_cmd_set_storage_buffer(device, 0, values, 0, 0);
+    fx_rhi_cmd_set_storage_buffer(device, 1, counter, 0, 0);
+    fx_rhi_cmd_dispatch_indirect(device, dispatch, 0);
+    fx_rhi_cmd_barrier_buffer(device, counter, FX_RHI_ACCESS_READ);
+    FX_CHECK(submit(device) == FX_RHI_OK);
+    FX_CHECK(read_word(device, counter, 0) == INDEXED_GROUPS * GROUP);
+
+    fx_rhi_buffer gone[] = {typed, draws, count, dispatch, values, counter, index, corners, look};
+    for (size_t i = 0; i < sizeof gone / sizeof gone[0]; i++) fx_rhi_destroy_buffer(device, gone[i]);
+    fx_rhi_destroy_pipeline(device, arguments);
+    fx_rhi_destroy_pipeline(device, fill);
+    fx_rhi_destroy_pipeline(device, columns);
+    fx_rhi_destroy_texture(device, t);
+}
+
+/* ---- Mesh shaders ------------------------------------------------------- */
+
+/* columns-mesh draws a column a workgroup; behind columns-task, two from the
+ * third on; and indirectly, as many groups as a buffer says. */
+static void meshlets_draw(fx_rhi_device *device) {
+    fx_rhi_shader_desc mesh = {.spirv = {.fragment = WORDS(white_pixel_spv), .mesh = WORDS(columns_mesh_spv)},
+                               .dxil = {.fragment = BYTES(white_pixel_dxil), .mesh = BYTES(columns_mesh_dxil)}};
+    if (!has(device, FX_RHI_FEATURE_MESH_SHADERS)) {
+        fx_rhi_shader shader;
+        FX_CHECK(fx_rhi_create_shader(device, &mesh, &shader) == FX_RHI_UNSUPPORTED);
+        return;
+    }
+    fx_rhi_shader_desc tasked = {.spirv = {.fragment = WORDS(white_pixel_spv), .task = WORDS(columns_task_spv), .mesh = WORDS(columns_mesh_task_spv)},
+                                 .dxil = {.fragment = BYTES(white_pixel_dxil), .task = BYTES(columns_task_dxil), .mesh = BYTES(columns_mesh_task_dxil)}};
+    fx_rhi_pipeline plain = draw_pipeline(device, &mesh, false), behind = draw_pipeline(device, &tasked, false);
+    fx_rhi_texture t = target(device);
+    fx_rhi_pass_desc pass = clear_to_black(t);
+    static const fx_rhi_dispatch_arguments two = {2, 1, 1};
+    fx_rhi_buffer groups = buffer_of(device, FX_RHI_VERTEX_BUFFER, FX_RHI_BUFFER_INDIRECT, sizeof two, &two);
+
+    fx_rhi_begin(device);
+    fx_rhi_cmd_begin_pass(device, &pass);
+    fx_rhi_cmd_set_pipeline(device, plain);
+    fx_rhi_cmd_draw_mesh(device, COLUMNS, 1, 1);
+    fx_rhi_cmd_end_pass(device);
+    FX_CHECK(submit(device) == FX_RHI_OK);
+    FX_CHECK(white_columns(device, t) == 0xF);
+
+    fx_rhi_begin(device);
+    fx_rhi_cmd_begin_pass(device, &pass);
+    fx_rhi_cmd_set_pipeline(device, behind);
+    fx_rhi_cmd_draw_mesh(device, 1, 1, 1);
+    fx_rhi_cmd_end_pass(device);
+    FX_CHECK(submit(device) == FX_RHI_OK);
+    FX_CHECK(white_columns(device, t) == 0xC);
+
+    fx_rhi_begin(device);
+    fx_rhi_cmd_begin_pass(device, &pass);
+    fx_rhi_cmd_set_pipeline(device, plain);
+    fx_rhi_cmd_draw_mesh_indirect(device, groups, 0, 1, 0, (fx_rhi_buffer){0}, 0);
+    fx_rhi_cmd_end_pass(device);
+    FX_CHECK(submit(device) == FX_RHI_OK);
+    FX_CHECK(white_columns(device, t) == 0x3);
+
+    fx_rhi_begin(device); /* a mesh pipeline does not draw vertices */
+    fx_rhi_cmd_begin_pass(device, &pass);
+    fx_rhi_cmd_set_pipeline(device, plain);
+    fx_rhi_cmd_draw(device, 3, 1, 0);
+    fx_rhi_cmd_end_pass(device);
+    FX_CHECK(fx_rhi_submit(device) == FX_RHI_INVALID_ARGUMENT);
+
+    fx_rhi_destroy_buffer(device, groups);
+    fx_rhi_destroy_texture(device, t);
+    fx_rhi_destroy_pipeline(device, plain);
+    fx_rhi_destroy_pipeline(device, behind);
+}
+
+/* ---- Bindless ----------------------------------------------------------- */
+
+/* Four one-texel textures in a table; the uniform picks which is drawn. */
+static void a_table_picks_by_index(fx_rhi_device *device) {
+    enum { TEXTURES = 4, SAMPLERS = 2 };
+    fx_rhi_bindless_desc bd = {.textures = TEXTURES, .samplers = SAMPLERS};
+    fx_rhi_bindless table = {0};
+    if (!has(device, FX_RHI_FEATURE_BINDLESS)) {
+        FX_CHECK(fx_rhi_create_bindless(device, &bd, &table) == FX_RHI_UNSUPPORTED);
+        return;
+    }
+    FX_REQUIRE(said(device, fx_rhi_create_bindless(device, &bd, &table), "create_bindless") == FX_RHI_OK);
+    static const uint8_t colors[TEXTURES][4] = {{WHITE, 0, 0, WHITE}, {0, WHITE, 0, WHITE}, {0, 0, WHITE, WHITE}, {WHITE, WHITE, WHITE, WHITE}};
+    fx_rhi_texture textures[TEXTURES];
+    for (uint32_t i = 0; i < TEXTURES; i++) {
+        fx_rhi_texture_desc td = {.width = 1, .height = 1, .format = FX_RHI_RGBA8_UNORM, .usage = FX_RHI_USAGE_SAMPLED, .data = colors[i], .data_size = 4, .row_pitch = 4};
+        FX_REQUIRE(said(device, fx_rhi_create_texture(device, &td, &textures[i]), "create_texture") == FX_RHI_OK);
+        FX_CHECK(fx_rhi_bindless_texture(device, table, i, textures[i]) == FX_RHI_OK);
+    }
+    fx_rhi_sampler samplers[SAMPLERS];
+    for (uint32_t i = 0; i < SAMPLERS; i++) {
+        FX_REQUIRE(fx_rhi_create_sampler(device, &(fx_rhi_sampler_desc){0}, &samplers[i]) == FX_RHI_OK);
+        FX_CHECK(fx_rhi_bindless_sampler(device, table, i, samplers[i]) == FX_RHI_OK);
+    }
+    FX_CHECK(fx_rhi_bindless_texture(device, table, TEXTURES, textures[0]) == FX_RHI_INVALID_ARGUMENT);
+
+    fx_rhi_shader_desc sd = {.hlsl = {.vertex = fullscreen_vertex_hlsl, .fragment = bindless_pixel_hlsl},
+                             .spirv = {.vertex = WORDS(fullscreen_vertex_spv), .fragment = WORDS(bindless_pixel_spv)}};
+    fx_rhi_pipeline picked = draw_pipeline(device, &sd, false);
+    uint32_t pick[4] = {2, 1};
+    fx_rhi_buffer look = buffer_of(device, FX_RHI_UNIFORM_BUFFER, 0, sizeof pick, pick);
+    fx_rhi_texture t = target(device);
+    fx_rhi_pass_desc pass = clear_to_black(t);
+    for (int round = 0; round < 2; round++) {
+        fx_rhi_begin(device);
+        fx_rhi_cmd_begin_pass(device, &pass);
+        fx_rhi_cmd_set_pipeline(device, picked);
+        fx_rhi_cmd_set_bindless(device, table);
+        fx_rhi_cmd_set_uniform_buffer(device, 0, look, 0, 0);
+        fx_rhi_cmd_draw(device, 3, 1, 0);
+        fx_rhi_cmd_end_pass(device);
+        FX_CHECK(submit(device) == FX_RHI_OK);
+        FX_REQUIRE(read_back(device, t));
+        const uint8_t *p = pixel(SIDE / 2, SIDE / 2, SIDE);
+        FX_CHECK(!memcmp(p, colors[pick[0]], 4));
+        pick[0] = 0, pick[1] = 0;
+        FX_CHECK(fx_rhi_update_buffer(device, look, 0, pick, sizeof pick) == FX_RHI_OK);
+    }
+
+    fx_rhi_destroy_texture(device, t);
+    fx_rhi_destroy_buffer(device, look);
+    fx_rhi_destroy_pipeline(device, picked);
+    fx_rhi_destroy_bindless(device, table);
+    for (uint32_t i = 0; i < SAMPLERS; i++) fx_rhi_destroy_sampler(device, samplers[i]);
+    for (uint32_t i = 0; i < TEXTURES; i++) fx_rhi_destroy_texture(device, textures[i]);
+}
+
+/* ---- The compute queue -------------------------------------------------- */
+
+/* fill on the compute queue; scale on the graphics queue after its fence;
+ * the CPU waits for the second fence and reads what both did. */
+static void the_compute_queue_runs_beside(fx_rhi_device *device) {
+    static const uint32_t zero[4], bias[4] = {BIAS};
+    fx_rhi_fence filled = {0}, scaled = {0};
+    if (!has(device, FX_RHI_FEATURE_ASYNC_COMPUTE)) {
+        fx_rhi_begin(device);
+        FX_CHECK(fx_rhi_submit_to(device, FX_RHI_QUEUE_COMPUTE, (fx_rhi_fence){0}, &filled) == FX_RHI_UNSUPPORTED);
+        return;
+    }
+    fx_rhi_pipeline fill = compute_pipeline(device, fill_hlsl, WORDS(fill_spv));
+    fx_rhi_pipeline scale = compute_pipeline(device, scale_hlsl, WORDS(scale_spv));
+    fx_rhi_buffer values = storage(device, 0, GROUP * 4, NULL), counter = storage(device, 0, 4, zero), doubled = storage(device, 0, GROUP * 4, NULL);
+    fx_rhi_buffer look = buffer_of(device, FX_RHI_UNIFORM_BUFFER, 0, sizeof bias, bias);
+
+    fx_rhi_begin(device); /* the compute queue takes no pass */
+    fx_rhi_texture t = target(device);
+    fx_rhi_pass_desc pass = clear_to_black(t);
+    fx_rhi_cmd_begin_pass(device, &pass);
+    fx_rhi_cmd_end_pass(device);
+    FX_CHECK(fx_rhi_submit_to(device, FX_RHI_QUEUE_COMPUTE, (fx_rhi_fence){0}, NULL) == FX_RHI_INVALID_ARGUMENT);
+    fx_rhi_destroy_texture(device, t);
+
+    fx_rhi_begin(device);
+    fx_rhi_cmd_barrier_buffer(device, values, FX_RHI_ACCESS_STORAGE);
+    fx_rhi_cmd_barrier_buffer(device, counter, FX_RHI_ACCESS_STORAGE);
+    fx_rhi_cmd_set_pipeline(device, fill);
+    fx_rhi_cmd_set_uniform_buffer(device, 0, look, 0, 0);
+    fx_rhi_cmd_set_storage_buffer(device, 0, values, 0, 0);
+    fx_rhi_cmd_set_storage_buffer(device, 1, counter, 0, 0);
+    fx_rhi_cmd_dispatch(device, 1, 1, 1);
+    fx_rhi_cmd_barrier_buffer(device, values, FX_RHI_ACCESS_READ);
+    fx_rhi_cmd_barrier_buffer(device, counter, FX_RHI_ACCESS_READ);
+    FX_CHECK(said(device, fx_rhi_submit_to(device, FX_RHI_QUEUE_COMPUTE, (fx_rhi_fence){0}, &filled), "submit_to compute") == FX_RHI_OK);
+    FX_CHECK(filled.bits != 0);
+
+    fx_rhi_begin(device);
+    fx_rhi_cmd_barrier_buffer(device, values, FX_RHI_ACCESS_STORAGE);
+    fx_rhi_cmd_barrier_buffer(device, doubled, FX_RHI_ACCESS_STORAGE);
+    fx_rhi_cmd_set_pipeline(device, scale);
+    fx_rhi_cmd_set_storage_buffer(device, 0, values, 0, 0);
+    fx_rhi_cmd_set_storage_buffer(device, 1, doubled, 0, 0);
+    fx_rhi_cmd_dispatch(device, 1, 1, 1);
+    fx_rhi_cmd_barrier_buffer(device, values, FX_RHI_ACCESS_READ);
+    fx_rhi_cmd_barrier_buffer(device, doubled, FX_RHI_ACCESS_READ);
+    FX_CHECK(said(device, fx_rhi_submit_to(device, FX_RHI_QUEUE_GRAPHICS, filled, &scaled), "submit_to graphics") == FX_RHI_OK);
+    FX_CHECK(fx_rhi_wait_fence(device, scaled) == FX_RHI_OK);
+    FX_CHECK(fx_rhi_fence_reached(device, scaled) && fx_rhi_fence_reached(device, filled));
+    FX_CHECK(read_word(device, doubled, 0) == 2 * BIAS && read_word(device, doubled, (GROUP - 1) * 4) == 2 * ((GROUP - 1) * 3 + BIAS));
+    FX_CHECK(read_word(device, counter, 0) == GROUP);
+
+    fx_rhi_buffer gone[] = {values, counter, doubled, look};
+    for (size_t i = 0; i < sizeof gone / sizeof gone[0]; i++) fx_rhi_destroy_buffer(device, gone[i]);
+    fx_rhi_destroy_pipeline(device, fill);
+    fx_rhi_destroy_pipeline(device, scale);
+}
+
+/* ---- The pipeline cache ------------------------------------------------- */
+
+/* A cache in memory, which tells what the backend keeps there of its own
+ * (a pipeline cache, under a magic of "FX") from compiled shaders. */
+enum { KEPT = 16, KEY = 32 };
+typedef struct memory_cache {
+    uint8_t keys[KEPT][KEY];
+    uint8_t *bytes[KEPT];
+    size_t sizes[KEPT];
+    int count, pipeline_hits, pipeline_stores;
+} memory_cache;
+
+static bool is_pipelines(const void *bytes, size_t size) { return size > 2 && !memcmp(bytes, "FX", 2); }
+
+static bool cache_load(void *context, const uint8_t key[KEY], const void **bytes, size_t *size) {
+    memory_cache *c = context;
+    for (int i = 0; i < c->count; i++) {
+        if (memcmp(c->keys[i], key, KEY)) continue;
+        if (is_pipelines(c->bytes[i], c->sizes[i])) c->pipeline_hits++;
+        *bytes = c->bytes[i], *size = c->sizes[i];
+        return true;
+    }
+    return false;
+}
+
+static void cache_store(void *context, const uint8_t key[KEY], const void *bytes, size_t size) {
+    memory_cache *c = context;
+    int slot = 0;
+    while (slot < c->count && memcmp(c->keys[slot], key, KEY)) slot++;
+    if (slot == KEPT) return;
+    if (slot == c->count) c->count++;
+    else free(c->bytes[slot]);
+    memcpy(c->keys[slot], key, KEY);
+    c->bytes[slot] = malloc(size);
+    memcpy(c->bytes[slot], bytes, size);
+    c->sizes[slot] = size;
+    if (is_pipelines(bytes, size)) c->pipeline_stores++;
+}
+
+/* A pipeline made, kept at close and found by the next device: shaders given
+ * as SPIR-V and DXIL, so nothing else is compiled into the cache. */
+static void pipelines_are_kept(const fx_rhi_device_desc *opened) {
+    memory_cache kept = {0};
+    fx_rhi_shader_cache cache = {.context = &kept, .load = cache_load, .store = cache_store};
+    fx_rhi_device_desc desc = *opened;
+    desc.shader_cache = &cache;
+    for (int round = 0; round < 2; round++) {
+        fx_rhi_device *device;
+        FX_REQUIRE(fx_rhi_device_open(&desc, &device) == FX_RHI_OK);
+        fx_rhi_shader_desc sd = {.spirv = {.compute = WORDS(fill_spv)}, .dxil = {.compute = BYTES(fill_dxil)}};
+        fx_rhi_shader shader = shader_of(device, &sd);
+        fx_rhi_pipeline pipeline;
+        FX_CHECK(said(device, fx_rhi_create_compute_pipeline(device, &(fx_rhi_compute_pipeline_desc){.shader = shader}, &pipeline), "pipeline") == FX_RHI_OK);
+        fx_rhi_device_close(device);
+        if (round == 0) FX_CHECK(kept.pipeline_hits == 0 && kept.pipeline_stores >= 1);
+        else FX_CHECK(kept.pipeline_hits >= 1);
+    }
+    for (int i = 0; i < kept.count; i++) free(kept.bytes[i]);
+}
+
+/* ---- HDR surfaces ------------------------------------------------------- */
+
+#if defined(_WIN32)
+/* sRGB always; each colour space the display takes now, set, cleared into
+ * and presented, in the format it says. */
+static void a_surface_changes_colour_space(fx_rhi_device *device) {
+    HWND window = CreateWindowExA(0, "STATIC", "fluxion-rhi", WS_POPUP, 0, 0, SIDE, SIDE, NULL, NULL, NULL, NULL);
+    FX_REQUIRE(window != NULL);
+    fx_rhi_surface_desc sd = {.native_window = (uintptr_t)window, .width = SIDE, .height = SIDE};
+    fx_rhi_surface surface;
+    FX_REQUIRE(fx_rhi_create_surface(device, &sd, &surface) == FX_RHI_OK);
+    uint32_t spaces = fx_rhi_surface_color_spaces(device, surface);
+    FX_CHECK(spaces & 1u << FX_RHI_COLOR_SPACE_SRGB);
+    FX_CHECK(fx_rhi_surface_format(device, surface) == FX_RHI_RGBA8_UNORM || fx_rhi_surface_format(device, surface) == FX_RHI_BGRA8_UNORM);
+    if (!has(device, FX_RHI_FEATURE_HDR)) FX_CHECK(spaces == 1u << FX_RHI_COLOR_SPACE_SRGB);
+    static const fx_rhi_format formats[] = {[FX_RHI_COLOR_SPACE_SCRGB] = FX_RHI_RGBA16_FLOAT, [FX_RHI_COLOR_SPACE_HDR10] = FX_RHI_RGB10A2_UNORM};
+    static const char *const names[] = {"sRGB", "scRGB", "HDR10"};
+    printf("    colour spaces:");
+    for (uint32_t space = FX_RHI_COLOR_SPACE_SRGB; space <= FX_RHI_COLOR_SPACE_HDR10; space++)
+        if (spaces & 1u << space) printf(" %s", names[space]);
+    printf("\n");
+    for (uint32_t space = FX_RHI_COLOR_SPACE_SCRGB; space <= FX_RHI_COLOR_SPACE_HDR10; space++) {
+        if (!(spaces & 1u << space)) {
+            FX_CHECK(fx_rhi_set_color_space(device, surface, (fx_rhi_color_space)space) == FX_RHI_UNSUPPORTED);
+            continue;
+        }
+        FX_CHECK(said(device, fx_rhi_set_color_space(device, surface, (fx_rhi_color_space)space), "set_color_space") == FX_RHI_OK);
+        FX_CHECK(fx_rhi_surface_format(device, surface) == formats[space]);
+        fx_rhi_pass_desc pass = {.color_count = 1};
+        pass.colors[0] = fx_rhi_color_to_surface(surface);
+        fx_rhi_begin(device);
+        fx_rhi_cmd_begin_pass(device, &pass);
+        fx_rhi_cmd_end_pass(device);
+        FX_CHECK(submit(device) == FX_RHI_OK);
+        FX_CHECK(fx_rhi_present(device, surface) == FX_RHI_OK);
+    }
+    FX_CHECK(fx_rhi_set_color_space(device, surface, FX_RHI_COLOR_SPACE_SRGB) == FX_RHI_OK);
+    fx_rhi_destroy_surface(device, surface);
+    DestroyWindow(window);
+}
+#endif
+
+/* ---- Each device -------------------------------------------------------- */
+
+static void features_line(fx_rhi_device *device) {
+    static const char *const names[] = {"compute", "graphics-storage", "indirect", "indirect-count", "mesh", "bindless", "async-compute", "pipeline-cache", "hdr"};
+    printf("    has:");
+    for (uint32_t bit = 0; bit < sizeof names / sizeof names[0]; bit++)
+        if (has(device, FX_RHI_FEATURE_COMPUTE << bit)) printf(" %s", names[bit]);
+    printf("\n");
+}
+
+/* A device without compute refuses all of it, and makes nothing for it. */
+static void none_of_it(fx_rhi_device *device) {
+    fx_rhi_shader shader;
+    fx_rhi_shader_desc sd = {.hlsl = {.compute = fill_hlsl}, .spirv = {.compute = WORDS(fill_spv)}};
+    FX_CHECK(fx_rhi_create_shader(device, &sd, &shader) == FX_RHI_UNSUPPORTED);
+    fx_rhi_buffer buffer;
+    FX_CHECK(fx_rhi_create_buffer(device, &(fx_rhi_buffer_desc){.kind = FX_RHI_STORAGE_BUFFER, .size = 16}, &buffer) == FX_RHI_UNSUPPORTED);
+    fx_rhi_begin(device);
+    fx_rhi_cmd_dispatch(device, 1, 1, 1);
+    FX_CHECK(fx_rhi_submit(device) == FX_RHI_UNSUPPORTED);
+    fx_rhi_bindless table;
+    FX_CHECK(fx_rhi_create_bindless(device, &(fx_rhi_bindless_desc){.textures = 1}, &table) == FX_RHI_UNSUPPORTED);
+}
+
+static void on(fx_rhi_backend backend, const fx_rhi_gl_hooks *gl, bool software, fx_rhi_adapter adapter) {
+    fx_rhi_device_desc desc = {.backend = backend, .gl = gl, .debug = true, .software = software, .adapter = adapter};
+    fx_rhi_device *device;
+    if (fx_rhi_device_open(&desc, &device) != FX_RHI_OK) {
+        printf("compute: no %d device here, passed over\n", (int)backend);
+        return;
+    }
+    printf("compute: %s on %s\n", fx_rhi_device_info(device).name, fx_rhi_device_info(device).renderer);
+    features_line(device);
+    if (!has(device, FX_RHI_FEATURE_COMPUTE)) {
+        none_of_it(device);
+        fx_rhi_device_close(device);
+        return;
+    }
+    a_dispatch_fills_a_buffer(device);
+    a_dispatch_reads_part_of_a_buffer(device);
+    the_core_refuses_compute_misused(device);
+    a_dispatch_writes_and_reads_a_texture(device);
+    a_draw_writes_storage(device);
+    indirect_draws_read_their_arguments(device);
+    meshlets_draw(device);
+    a_table_picks_by_index(device);
+    the_compute_queue_runs_beside(device);
+#if defined(_WIN32)
+    a_surface_changes_colour_space(device);
+#endif
+    bool caches = has(device, FX_RHI_FEATURE_PIPELINE_CACHE);
+    fx_rhi_device_close(device);
+    if (caches) pipelines_are_kept(&desc);
+}
+
+int main(void) {
+    setvbuf(stdout, NULL, _IONBF, 0); /* in order with the failures on stderr */
+    rhi_gl_window window;
+    if (rhi_gl_window_open(&window, SIDE, false)) {
+        on(FX_RHI_GL, &window.hooks, false, FX_RHI_ADAPTER_HIGH_PERFORMANCE);
+        rhi_gl_window_close(&window);
+    } else {
+        printf("compute: no OpenGL context here, passed over\n");
+    }
+    static const fx_rhi_backend backends[] = {FX_RHI_D3D11, FX_RHI_D3D12, FX_RHI_VULKAN};
+    for (size_t i = 0; i < sizeof backends / sizeof backends[0]; i++) {
+        on(backends[i], NULL, false, FX_RHI_ADAPTER_HIGH_PERFORMANCE);
+        on(backends[i], NULL, false, FX_RHI_ADAPTER_LOW_POWER);
+        on(backends[i], NULL, true, FX_RHI_ADAPTER_HIGH_PERFORMANCE); /* WARP; a CPU Vulkan where there is one */
+    }
+    return fx_test_result("fluxion_rhi beyond drawing");
+}

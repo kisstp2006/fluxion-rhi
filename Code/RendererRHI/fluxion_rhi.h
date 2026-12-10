@@ -44,6 +44,14 @@
  * viewport's far depth) the fx_rhi_color_to_*, fx_rhi_depth_to and
  * fx_rhi_viewport_of helpers fill it in.
  *
+ * Beyond drawing, where caps.features says a device has them: compute
+ * pipelines and dispatches, storage buffers and textures, indirect and
+ * multi-draw indirect draws, task and mesh pipelines, bindless tables, a
+ * second queue for compute with fences, pipelines kept between runs and HDR
+ * surfaces. A resource a shader writes is in STORAGE or READ, as the
+ * barriers recorded say; the core checks every use against that, and the
+ * backends make the barriers.
+ *
  * One thread: a device is used from the thread that opened it. */
 #ifndef FLUXION_RHI_H
 #define FLUXION_RHI_H
@@ -66,10 +74,12 @@
 extern "C" {
 #endif
 
-#define FX_RHI_ABI_VERSION 1
+#define FX_RHI_ABI_VERSION 2
 #define FX_RHI_MAX_COLOR_ATTACHMENTS 8
 #define FX_RHI_MAX_VERTEX_BUFFERS 32
 #define FX_RHI_MAX_TEXTURE_SLOTS 16
+#define FX_RHI_MAX_STORAGE_BUFFERS 8
+#define FX_RHI_MAX_STORAGE_TEXTURES 4
 #define FX_RHI_MAX_TIMESTAMPS 32
 /* The most of a uniform buffer one binding covers. */
 #define FX_RHI_MAX_UNIFORM_RANGE 65536
@@ -114,7 +124,11 @@ FX_RHI_HANDLE(sampler);
 FX_RHI_HANDLE(shader);
 FX_RHI_HANDLE(pipeline);
 FX_RHI_HANDLE(surface);
+FX_RHI_HANDLE(bindless);
 #undef FX_RHI_HANDLE
+
+/* A point on a queue's timeline: a submit's end. Zero is none. */
+typedef struct fx_rhi_fence { uint64_t bits; } fx_rhi_fence;
 
 typedef struct fx_rhi_device fx_rhi_device;
 
@@ -181,10 +195,18 @@ FX_RHI_API uint32_t fx_rhi_full_mip_count(uint32_t width, uint32_t height, uint3
 
 /* ---- Buffers ------------------------------------------------------------ */
 
-typedef enum fx_rhi_buffer_kind { FX_RHI_VERTEX_BUFFER = 0, FX_RHI_INDEX_BUFFER, FX_RHI_UNIFORM_BUFFER } fx_rhi_buffer_kind;
+/* What a buffer is bound as. A storage buffer is one shaders read and
+ * write; it is never dynamic. */
+typedef enum fx_rhi_buffer_kind { FX_RHI_VERTEX_BUFFER = 0, FX_RHI_INDEX_BUFFER, FX_RHI_UNIFORM_BUFFER, FX_RHI_STORAGE_BUFFER } fx_rhi_buffer_kind;
+
+/* What else a buffer is used as: STORAGE lets a vertex or index buffer be
+ * written by shaders too, INDIRECT holds the arguments (and counts) of
+ * indirect draws and dispatches. */
+enum { FX_RHI_BUFFER_STORAGE = 1, FX_RHI_BUFFER_INDIRECT = 2 };
 
 typedef struct fx_rhi_buffer_desc {
     fx_rhi_buffer_kind kind;
+    uint32_t usage;        /* FX_RHI_BUFFER_* besides the kind */
     bool dynamic;          /* rewritten often; a uniform buffer always is */
     size_t size;
     const void *data;      /* the first data_size bytes, or NULL */
@@ -196,8 +218,9 @@ typedef struct fx_rhi_buffer_desc {
 
 typedef enum fx_rhi_dimension { FX_RHI_D2 = 0, FX_RHI_CUBE, FX_RHI_D3, FX_RHI_D2_ARRAY } fx_rhi_dimension;
 
-/* usage zero is FX_RHI_USAGE_SAMPLED. */
-enum { FX_RHI_USAGE_SAMPLED = 1, FX_RHI_USAGE_RENDER_TARGET = 2 };
+/* usage zero is FX_RHI_USAGE_SAMPLED. STORAGE: shaders write it, a level at a
+ * time, where the format's support has FX_RHI_FORMAT_STORAGE. */
+enum { FX_RHI_USAGE_SAMPLED = 1, FX_RHI_USAGE_RENDER_TARGET = 2, FX_RHI_USAGE_STORAGE = 4 };
 
 typedef struct fx_rhi_texture_desc {
     fx_rhi_dimension dimension;
@@ -259,21 +282,47 @@ typedef struct fx_rhi_sampler_desc {
 
 /* ---- Shaders and pipelines ---------------------------------------------- */
 
-typedef struct fx_rhi_shader_source { const char *vertex, *fragment; } fx_rhi_shader_source;
+/* A program's stages: vertex and fragment to draw, task (may be NULL) and
+ * mesh and fragment to draw meshlets, compute alone to dispatch. */
+typedef struct fx_rhi_shader_source { const char *vertex, *fragment, *compute, *task, *mesh; } fx_rhi_shader_source;
 typedef struct fx_rhi_shader_words {
     const uint32_t *vertex;
     size_t vertex_count;
     const uint32_t *fragment;
     size_t fragment_count;
+    const uint32_t *compute;
+    size_t compute_count;
+    const uint32_t *task;
+    size_t task_count;
+    const uint32_t *mesh;
+    size_t mesh_count;
 } fx_rhi_shader_words;
+typedef struct fx_rhi_shader_bytes {
+    const void *vertex;
+    size_t vertex_size;
+    const void *fragment;
+    size_t fragment_size;
+    const void *compute;
+    size_t compute_size;
+    const void *task;
+    size_t task_size;
+    const void *mesh;
+    size_t mesh_size;
+} fx_rhi_shader_bytes;
 
 /* The stages in every language a program has them in; each backend takes the
- * one it speaks (GLSL, GLSL ES, HLSL, SPIR-V) and says so if it is missing. */
+ * one it speaks (GLSL, GLSL ES, HLSL, SPIR-V) and says so if it is missing.
+ * Direct3D 12 takes DXIL (shader model 6) before HLSL, and needs it for task
+ * and mesh stages; a program's stages are all DXIL or all HLSL. */
 typedef struct fx_rhi_shader_desc {
     fx_rhi_shader_source glsl, glsl_es, hlsl;
     fx_rhi_shader_words spirv;
+    fx_rhi_shader_bytes dxil;
     const char *label;
 } fx_rhi_shader_desc;
+
+/* The stages a shader has, in any of its languages. */
+enum { FX_RHI_STAGE_VERTEX = 1, FX_RHI_STAGE_FRAGMENT = 2, FX_RHI_STAGE_COMPUTE = 4, FX_RHI_STAGE_TASK = 8, FX_RHI_STAGE_MESH = 16 };
 
 typedef enum fx_rhi_vertex_format {
     FX_RHI_FLOAT = 0,
@@ -353,6 +402,23 @@ typedef struct fx_rhi_pipeline_desc {
     uint32_t samples; /* zero is one */
     const char *label;
 } fx_rhi_pipeline_desc;
+
+/* A pipeline that draws with a shader's task and mesh stages has no vertex
+ * attributes or buffers; one of compute is made from this. */
+typedef struct fx_rhi_compute_pipeline_desc {
+    fx_rhi_shader shader;
+    const char *label;
+} fx_rhi_compute_pipeline_desc;
+
+/* ---- Bindless tables ---------------------------------------------------- */
+
+/* Textures and samplers a shader picks by index (space 1 in HLSL: t0 and s0
+ * on, set 3 bindings 1 and 0 in SPIR-V). An index is written outside any
+ * frame in flight that reads it: a table is not versioned. */
+typedef struct fx_rhi_bindless_desc {
+    uint32_t textures, samplers;
+    const char *label;
+} fx_rhi_bindless_desc;
 
 /* ---- Passes ------------------------------------------------------------- */
 
@@ -440,6 +506,11 @@ typedef struct fx_rhi_window_hooks {
     const fx_rhi_gl_window *gl; /* may be NULL */
 } fx_rhi_window_hooks;
 
+/* What a surface's colours mean: SRGB is the usual 8 bits a channel; SCRGB
+ * linear half floats, 1 at 80 nits; HDR10 Rec. 2020 with the PQ curve in 10
+ * bits. fx_rhi_surface_format says the format a pipeline draws into it with. */
+typedef enum fx_rhi_color_space { FX_RHI_COLOR_SPACE_SRGB = 0, FX_RHI_COLOR_SPACE_SCRGB, FX_RHI_COLOR_SPACE_HDR10 } fx_rhi_color_space;
+
 typedef struct fx_rhi_surface_desc {
     uintptr_t native_window;   /* HWND, ANativeWindow*, X11 Window... */
     uintptr_t native_instance; /* HINSTANCE, Display*... */
@@ -447,14 +518,19 @@ typedef struct fx_rhi_surface_desc {
     const fx_rhi_window_hooks *window;
     uint32_t width, height;
     fx_rhi_present_mode present_mode;
+    fx_rhi_color_space color_space;
 } fx_rhi_surface_desc;
 
 /* ---- Opening a device --------------------------------------------------- */
 
 typedef enum fx_rhi_hlsl_optimization { FX_RHI_HLSL_FULL = 0, FX_RHI_HLSL_FAST_COMPILE } fx_rhi_hlsl_optimization;
 
+/* Which GPU, where there are two: the faster one, or the one that saves power. */
+typedef enum fx_rhi_adapter { FX_RHI_ADAPTER_HIGH_PERFORMANCE = 0, FX_RHI_ADAPTER_LOW_POWER } fx_rhi_adapter;
+
 /* Where compiled shaders are kept between runs, keyed by a hash of the source
- * and the compiler's options. */
+ * and the compiler's options; and, where FX_RHI_FEATURE_PIPELINE_CACHE says
+ * so, the driver's compiled pipelines, under a key of the GPU and driver. */
 typedef struct fx_rhi_shader_cache {
     void *context;
     /* The bytes under key, which stay the cache's until release; false: none. */
@@ -472,6 +548,7 @@ typedef struct fx_rhi_device_desc {
     bool software; /* WARP on Direct3D */
     const fx_rhi_shader_cache *shader_cache;
     fx_rhi_hlsl_optimization hlsl_optimization;
+    fx_rhi_adapter adapter;
 } fx_rhi_device_desc;
 
 /* ---- What a device can do ----------------------------------------------- */
@@ -482,6 +559,7 @@ enum {
     FX_RHI_FORMAT_RENDER_TARGET = 4,
     FX_RHI_FORMAT_BLENDABLE = 8,
     FX_RHI_FORMAT_GENERATE_MIPS = 16,
+    FX_RHI_FORMAT_STORAGE = 32,
 };
 
 typedef struct fx_rhi_format_support {
@@ -494,6 +572,10 @@ typedef struct fx_rhi_format_support {
 typedef struct fx_rhi_limits {
     uint32_t max_texture_2d, max_texture_3d, max_texture_cube, max_texture_layers;
     uint32_t max_anisotropy, max_color_attachments, uniform_offset_alignment;
+    uint32_t storage_offset_alignment;
+    uint32_t max_storage_buffers, max_storage_textures; /* slots, in compute and, with GRAPHICS_STORAGE, drawing */
+    uint32_t max_dispatch;                              /* workgroups along each axis of a dispatch or mesh draw */
+    uint32_t max_bindless_textures, max_bindless_samplers;
 } fx_rhi_limits;
 
 enum {
@@ -502,6 +584,23 @@ enum {
     FX_RHI_FEATURE_COMPRESSED_PARTIAL_BLOCKS = 4,
     FX_RHI_FEATURE_RENDER_TARGET_ORIGIN_BOTTOM_LEFT = 8,
     FX_RHI_FEATURE_TIMESTAMPS = 16,
+    /* Compute pipelines, dispatches (indirect too), barriers, storage buffers
+     * with 32-bit atomics and storage textures in compute shaders. */
+    FX_RHI_FEATURE_COMPUTE = 32,
+    /* Storage buffers and textures in vertex, fragment, task and mesh shaders. */
+    FX_RHI_FEATURE_GRAPHICS_STORAGE = 64,
+    /* Draws whose arguments are in a buffer, many in one command. */
+    FX_RHI_FEATURE_INDIRECT = 128,
+    /* ...and how many of them, in a buffer too. */
+    FX_RHI_FEATURE_INDIRECT_COUNT = 256,
+    FX_RHI_FEATURE_MESH_SHADERS = 512,
+    FX_RHI_FEATURE_BINDLESS = 1024,
+    /* FX_RHI_QUEUE_COMPUTE, which dispatches beside drawing, and fences. */
+    FX_RHI_FEATURE_ASYNC_COMPUTE = 2048,
+    /* Compiled pipelines kept in the device's shader cache between runs. */
+    FX_RHI_FEATURE_PIPELINE_CACHE = 4096,
+    /* Surfaces in SCRGB or HDR10, where the display takes them. */
+    FX_RHI_FEATURE_HDR = 8192,
 };
 
 typedef struct fx_rhi_caps {
@@ -550,6 +649,8 @@ FX_RHI_API bool fx_rhi_device_memory(fx_rhi_device *device, fx_rhi_memory *out);
 FX_RHI_API bool fx_rhi_device_timings(fx_rhi_device *device, fx_rhi_timings *out);
 /* The last shader log or refusal, "" when nothing went wrong. */
 FX_RHI_API const char *fx_rhi_device_diagnostics(const fx_rhi_device *device);
+/* Every stage a shader has, in any of its languages (FX_RHI_STAGE_*). */
+FX_RHI_API uint32_t fx_rhi_shader_stages(const fx_rhi_shader_desc *desc);
 /* A Vulkan device's VkInstance and vkGetInstanceProcAddr, for making a
  * VkSurfaceKHR from them; false on every other backend. */
 FX_RHI_API bool fx_rhi_vulkan_instance(fx_rhi_device *device, uintptr_t *instance, const void **get_instance_proc_addr);
@@ -559,6 +660,8 @@ FX_RHI_API bool fx_rhi_vulkan_instance(fx_rhi_device *device, uintptr_t *instanc
 FX_RHI_API fx_rhi_result fx_rhi_create_buffer(fx_rhi_device *device, const fx_rhi_buffer_desc *desc, fx_rhi_buffer *out);
 FX_RHI_API void fx_rhi_destroy_buffer(fx_rhi_device *device, fx_rhi_buffer buffer);
 FX_RHI_API fx_rhi_result fx_rhi_update_buffer(fx_rhi_device *device, fx_rhi_buffer buffer, size_t offset, const void *bytes, size_t size);
+/* What the GPU left in a buffer, once everything submitted is done. */
+FX_RHI_API fx_rhi_result fx_rhi_read_buffer(fx_rhi_device *device, fx_rhi_buffer buffer, size_t offset, void *out, size_t size);
 
 FX_RHI_API fx_rhi_result fx_rhi_create_texture(fx_rhi_device *device, const fx_rhi_texture_desc *desc, fx_rhi_texture *out);
 FX_RHI_API void fx_rhi_destroy_texture(fx_rhi_device *device, fx_rhi_texture texture);
@@ -577,7 +680,15 @@ FX_RHI_API void fx_rhi_destroy_sampler(fx_rhi_device *device, fx_rhi_sampler sam
 FX_RHI_API fx_rhi_result fx_rhi_create_shader(fx_rhi_device *device, const fx_rhi_shader_desc *desc, fx_rhi_shader *out);
 FX_RHI_API void fx_rhi_destroy_shader(fx_rhi_device *device, fx_rhi_shader shader);
 FX_RHI_API fx_rhi_result fx_rhi_create_pipeline(fx_rhi_device *device, const fx_rhi_pipeline_desc *desc, fx_rhi_pipeline *out);
+FX_RHI_API fx_rhi_result fx_rhi_create_compute_pipeline(fx_rhi_device *device, const fx_rhi_compute_pipeline_desc *desc, fx_rhi_pipeline *out);
 FX_RHI_API void fx_rhi_destroy_pipeline(fx_rhi_device *device, fx_rhi_pipeline pipeline);
+
+FX_RHI_API fx_rhi_result fx_rhi_create_bindless(fx_rhi_device *device, const fx_rhi_bindless_desc *desc, fx_rhi_bindless *out);
+FX_RHI_API void fx_rhi_destroy_bindless(fx_rhi_device *device, fx_rhi_bindless table);
+/* Put a sampled texture (or none) at an index; a texture destroyed later
+ * must not be read through it. */
+FX_RHI_API fx_rhi_result fx_rhi_bindless_texture(fx_rhi_device *device, fx_rhi_bindless table, uint32_t index, fx_rhi_texture texture);
+FX_RHI_API fx_rhi_result fx_rhi_bindless_sampler(fx_rhi_device *device, fx_rhi_bindless table, uint32_t index, fx_rhi_sampler sampler);
 
 FX_RHI_API fx_rhi_result fx_rhi_create_surface(fx_rhi_device *device, const fx_rhi_surface_desc *desc, fx_rhi_surface *out);
 FX_RHI_API void fx_rhi_destroy_surface(fx_rhi_device *device, fx_rhi_surface surface);
@@ -586,6 +697,15 @@ FX_RHI_API fx_rhi_result fx_rhi_resize_surface(fx_rhi_device *device, fx_rhi_sur
 FX_RHI_API fx_rhi_result fx_rhi_surface_size(fx_rhi_device *device, fx_rhi_surface surface, uint32_t *width, uint32_t *height);
 FX_RHI_API fx_rhi_result fx_rhi_set_present_mode(fx_rhi_device *device, fx_rhi_surface surface, fx_rhi_present_mode mode);
 FX_RHI_API fx_rhi_result fx_rhi_present(fx_rhi_device *device, fx_rhi_surface surface);
+/* A bit (1 << fx_rhi_color_space) per colour space the surface's display
+ * takes now; SRGB always. 0 for a surface not alive. */
+FX_RHI_API uint32_t fx_rhi_surface_color_spaces(fx_rhi_device *device, fx_rhi_surface surface);
+/* Remakes the surface's buffers in that colour space; nothing may be drawing.
+ * FX_RHI_UNSUPPORTED where the display turns it down after all, the surface
+ * back in SRGB. */
+FX_RHI_API fx_rhi_result fx_rhi_set_color_space(fx_rhi_device *device, fx_rhi_surface surface, fx_rhi_color_space space);
+/* The format a pass draws into the surface in, for its pipelines. */
+FX_RHI_API fx_rhi_format fx_rhi_surface_format(fx_rhi_device *device, fx_rhi_surface surface);
 
 /* ---- Recording ---------------------------------------------------------- */
 
@@ -603,22 +723,65 @@ typedef enum fx_rhi_command_kind {
     FX_RHI_CMD_DRAW_INDEXED,
     FX_RHI_CMD_GENERATE_MIPS,
     FX_RHI_CMD_TIMESTAMP,
+    FX_RHI_CMD_SET_STORAGE_BUFFER,
+    FX_RHI_CMD_SET_STORAGE_TEXTURE,
+    FX_RHI_CMD_SET_BINDLESS,
+    FX_RHI_CMD_DISPATCH,
+    FX_RHI_CMD_DISPATCH_INDIRECT,
+    FX_RHI_CMD_DRAW_INDIRECT,
+    FX_RHI_CMD_DRAW_INDEXED_INDIRECT,
+    FX_RHI_CMD_DRAW_MESH,
+    FX_RHI_CMD_DRAW_MESH_INDIRECT,
+    FX_RHI_CMD_BARRIER,
 } fx_rhi_command_kind;
 
+/* What a resource shaders write is open to: READ by draws, dispatches,
+ * copies and indirect arguments, or STORAGE, bound for shaders to write. A
+ * barrier moves it from one to the other, or from STORAGE to STORAGE so the
+ * writes before are seen after. Every such resource starts in READ. */
+typedef enum fx_rhi_access { FX_RHI_ACCESS_READ = 0, FX_RHI_ACCESS_STORAGE } fx_rhi_access;
+
+/* What a barrier's handle is: a buffer, a texture, or nothing (slot ALL: the
+ * storage writes so far, before the reads and writes after). */
+enum { FX_RHI_BARRIER_BUFFER = 0, FX_RHI_BARRIER_TEXTURE, FX_RHI_BARRIER_ALL };
+
+/* Where a submit goes: the queue that draws, or one that dispatches beside it. */
+typedef enum fx_rhi_queue { FX_RHI_QUEUE_GRAPHICS = 0, FX_RHI_QUEUE_COMPUTE } fx_rhi_queue;
+
+/* The arguments an indirect command reads from its buffer, each four bytes. */
+typedef struct fx_rhi_draw_arguments { uint32_t vertex_count, instance_count, first_vertex, first_instance; } fx_rhi_draw_arguments;
+typedef struct fx_rhi_draw_indexed_arguments {
+    uint32_t index_count, instance_count, first_index;
+    int32_t base_vertex;
+    uint32_t first_instance;
+} fx_rhi_draw_indexed_arguments;
+typedef struct fx_rhi_dispatch_arguments { uint32_t x, y, z; } fx_rhi_dispatch_arguments;
+
 /* One command, 48 bytes, for fx_rhi_record.
- *   slot     the vertex, uniform or texture slot; an index buffer's format;
- *            a timestamp's mark; a scissor's 1 (rect) or 0 (none)
- *   handle   the pipeline, buffer or texture
+ *   slot     the vertex, uniform, texture or storage slot; an index buffer's
+ *            format; a timestamp's mark; a scissor's 1 (rect) or 0 (none);
+ *            a barrier's FX_RHI_BARRIER_*
+ *   handle   the pipeline, buffer, texture or bindless table
  *   sampler  set_texture's sampler
- * A recorded begin_pass keeps a copy of *pass. */
+ * A recorded begin_pass keeps a copy of *pass. Outside a pass, pipelines and
+ * bindings are a dispatch's, to the end of the list; inside, a draw's, to the
+ * end of the pass. A barrier lets go of the dispatch slots holding its
+ * resource for what it is no longer open to: storage slots when it moves to
+ * READ, texture slots when it moves to STORAGE. */
 typedef struct fx_rhi_command {
     uint32_t kind;
     uint32_t slot;
     uint64_t handle;
     uint64_t sampler;
     union {
-        struct { uint32_t offset, size; } range; /* vertex: offset; uniform: offset, size (0, 0 is all) */
+        struct { uint32_t offset, size; } range; /* vertex: offset; uniform, storage: offset, size (0, 0 is all) */
         struct { uint32_t count, instances, first; int32_t base_vertex; } draw;
+        struct { uint32_t x, y, z; } groups;     /* dispatch, draw_mesh */
+        /* draw_count commands stride bytes apart from offset; with a count
+         * buffer, as many as the uint32 at count_offset says, up to draw_count. */
+        struct { uint32_t offset, draw_count, stride, count_offset; uint64_t count_buffer; } indirect;
+        struct { uint32_t mip; } level;          /* set_storage_texture */
+        struct { uint32_t after, before; } barrier; /* before: the core's, as it was */
         fx_rhi_viewport viewport;
         fx_rhi_rect scissor;
         const fx_rhi_pass_desc *pass;
@@ -631,6 +794,12 @@ typedef struct fx_rhi_command {
 FX_RHI_API void fx_rhi_begin(fx_rhi_device *device);
 FX_RHI_API void fx_rhi_record(fx_rhi_device *device, const fx_rhi_command *commands, size_t count);
 FX_RHI_API fx_rhi_result fx_rhi_submit(fx_rhi_device *device);
+/* The list to a queue, after the GPU reaches wait (or none); *done (may be
+ * NULL) is the fence of its end. Fences need FX_RHI_FEATURE_ASYNC_COMPUTE. */
+FX_RHI_API fx_rhi_result fx_rhi_submit_to(fx_rhi_device *device, fx_rhi_queue queue, fx_rhi_fence wait, fx_rhi_fence *done);
+/* Whether the GPU is past a fence, never waiting; and waiting for it. */
+FX_RHI_API bool fx_rhi_fence_reached(fx_rhi_device *device, fx_rhi_fence fence);
+FX_RHI_API fx_rhi_result fx_rhi_wait_fence(fx_rhi_device *device, fx_rhi_fence fence);
 
 FX_RHI_API void fx_rhi_cmd_begin_pass(fx_rhi_device *device, const fx_rhi_pass_desc *pass);
 FX_RHI_API void fx_rhi_cmd_end_pass(fx_rhi_device *device);
@@ -647,6 +816,22 @@ FX_RHI_API void fx_rhi_cmd_draw(fx_rhi_device *device, uint32_t vertex_count, ui
 FX_RHI_API void fx_rhi_cmd_draw_indexed(fx_rhi_device *device, uint32_t index_count, uint32_t instance_count, uint32_t first_index, int32_t base_vertex);
 FX_RHI_API void fx_rhi_cmd_generate_mips(fx_rhi_device *device, fx_rhi_texture texture);
 FX_RHI_API void fx_rhi_cmd_timestamp(fx_rhi_device *device, uint32_t mark);
+FX_RHI_API void fx_rhi_cmd_set_storage_buffer(fx_rhi_device *device, uint32_t slot, fx_rhi_buffer buffer, uint32_t offset, uint32_t size);
+FX_RHI_API void fx_rhi_cmd_set_storage_texture(fx_rhi_device *device, uint32_t slot, fx_rhi_texture texture, uint32_t mip);
+FX_RHI_API void fx_rhi_cmd_set_bindless(fx_rhi_device *device, fx_rhi_bindless table);
+FX_RHI_API void fx_rhi_cmd_dispatch(fx_rhi_device *device, uint32_t x, uint32_t y, uint32_t z);
+FX_RHI_API void fx_rhi_cmd_dispatch_indirect(fx_rhi_device *device, fx_rhi_buffer buffer, uint32_t offset);
+/* count_buffer none: draw_count draws. */
+FX_RHI_API void fx_rhi_cmd_draw_indirect(fx_rhi_device *device, fx_rhi_buffer buffer, uint32_t offset, uint32_t draw_count, uint32_t stride,
+                                         fx_rhi_buffer count_buffer, uint32_t count_offset);
+FX_RHI_API void fx_rhi_cmd_draw_indexed_indirect(fx_rhi_device *device, fx_rhi_buffer buffer, uint32_t offset, uint32_t draw_count, uint32_t stride,
+                                                 fx_rhi_buffer count_buffer, uint32_t count_offset);
+FX_RHI_API void fx_rhi_cmd_draw_mesh(fx_rhi_device *device, uint32_t x, uint32_t y, uint32_t z);
+FX_RHI_API void fx_rhi_cmd_draw_mesh_indirect(fx_rhi_device *device, fx_rhi_buffer buffer, uint32_t offset, uint32_t draw_count, uint32_t stride,
+                                              fx_rhi_buffer count_buffer, uint32_t count_offset);
+FX_RHI_API void fx_rhi_cmd_barrier_buffer(fx_rhi_device *device, fx_rhi_buffer buffer, fx_rhi_access after);
+FX_RHI_API void fx_rhi_cmd_barrier_texture(fx_rhi_device *device, fx_rhi_texture texture, fx_rhi_access after);
+FX_RHI_API void fx_rhi_cmd_barrier_all(fx_rhi_device *device);
 
 /* ---- Recording in place ------------------------------------------------- */
 
@@ -705,6 +890,60 @@ static FX_ALWAYS_INLINE void fx_rhi__cmd_generate_mips(fx_rhi_device *device, fx
     fx_rhi__push(device, FX_RHI_CMD_GENERATE_MIPS, 0)->handle = texture.bits;
 }
 static FX_ALWAYS_INLINE void fx_rhi__cmd_timestamp(fx_rhi_device *device, uint32_t mark) { fx_rhi__push(device, FX_RHI_CMD_TIMESTAMP, mark); }
+static FX_ALWAYS_INLINE void fx_rhi__cmd_set_storage_buffer(fx_rhi_device *device, uint32_t slot, fx_rhi_buffer buffer, uint32_t offset, uint32_t size) {
+    fx_rhi_command *c = fx_rhi__push(device, FX_RHI_CMD_SET_STORAGE_BUFFER, slot);
+    c->handle = buffer.bits, c->u.range.offset = offset, c->u.range.size = size;
+}
+static FX_ALWAYS_INLINE void fx_rhi__cmd_set_storage_texture(fx_rhi_device *device, uint32_t slot, fx_rhi_texture texture, uint32_t mip) {
+    fx_rhi_command *c = fx_rhi__push(device, FX_RHI_CMD_SET_STORAGE_TEXTURE, slot);
+    c->handle = texture.bits, c->u.level.mip = mip;
+}
+static FX_ALWAYS_INLINE void fx_rhi__cmd_set_bindless(fx_rhi_device *device, fx_rhi_bindless table) {
+    fx_rhi__push(device, FX_RHI_CMD_SET_BINDLESS, 0)->handle = table.bits;
+}
+static FX_ALWAYS_INLINE void fx_rhi__cmd_groups(fx_rhi_device *device, uint32_t kind, uint32_t x, uint32_t y, uint32_t z) {
+    fx_rhi_command *c = fx_rhi__push(device, kind, 0);
+    c->u.groups.x = x, c->u.groups.y = y, c->u.groups.z = z;
+}
+static FX_ALWAYS_INLINE void fx_rhi__cmd_indirect(fx_rhi_device *device, uint32_t kind, fx_rhi_buffer buffer, uint32_t offset, uint32_t draw_count,
+                                                  uint32_t stride, fx_rhi_buffer count_buffer, uint32_t count_offset) {
+    fx_rhi_command *c = fx_rhi__push(device, kind, 0);
+    c->handle = buffer.bits, c->u.indirect.offset = offset, c->u.indirect.draw_count = draw_count, c->u.indirect.stride = stride;
+    c->u.indirect.count_offset = count_offset, c->u.indirect.count_buffer = count_buffer.bits;
+}
+static FX_ALWAYS_INLINE void fx_rhi__cmd_barrier(fx_rhi_device *device, uint32_t what, uint64_t handle, fx_rhi_access after) {
+    fx_rhi_command *c = fx_rhi__push(device, FX_RHI_CMD_BARRIER, what);
+    c->handle = handle, c->u.barrier.after = (uint32_t)after, c->u.barrier.before = (uint32_t)after;
+}
+static FX_ALWAYS_INLINE void fx_rhi__cmd_dispatch(fx_rhi_device *device, uint32_t x, uint32_t y, uint32_t z) {
+    fx_rhi__cmd_groups(device, FX_RHI_CMD_DISPATCH, x, y, z);
+}
+static FX_ALWAYS_INLINE void fx_rhi__cmd_dispatch_indirect(fx_rhi_device *device, fx_rhi_buffer buffer, uint32_t offset) {
+    fx_rhi_buffer none = {0};
+    fx_rhi__cmd_indirect(device, FX_RHI_CMD_DISPATCH_INDIRECT, buffer, offset, 1, 0, none, 0);
+}
+static FX_ALWAYS_INLINE void fx_rhi__cmd_draw_indirect(fx_rhi_device *device, fx_rhi_buffer buffer, uint32_t offset, uint32_t draw_count, uint32_t stride,
+                                                       fx_rhi_buffer count_buffer, uint32_t count_offset) {
+    fx_rhi__cmd_indirect(device, FX_RHI_CMD_DRAW_INDIRECT, buffer, offset, draw_count, stride, count_buffer, count_offset);
+}
+static FX_ALWAYS_INLINE void fx_rhi__cmd_draw_indexed_indirect(fx_rhi_device *device, fx_rhi_buffer buffer, uint32_t offset, uint32_t draw_count,
+                                                               uint32_t stride, fx_rhi_buffer count_buffer, uint32_t count_offset) {
+    fx_rhi__cmd_indirect(device, FX_RHI_CMD_DRAW_INDEXED_INDIRECT, buffer, offset, draw_count, stride, count_buffer, count_offset);
+}
+static FX_ALWAYS_INLINE void fx_rhi__cmd_draw_mesh(fx_rhi_device *device, uint32_t x, uint32_t y, uint32_t z) {
+    fx_rhi__cmd_groups(device, FX_RHI_CMD_DRAW_MESH, x, y, z);
+}
+static FX_ALWAYS_INLINE void fx_rhi__cmd_draw_mesh_indirect(fx_rhi_device *device, fx_rhi_buffer buffer, uint32_t offset, uint32_t draw_count,
+                                                            uint32_t stride, fx_rhi_buffer count_buffer, uint32_t count_offset) {
+    fx_rhi__cmd_indirect(device, FX_RHI_CMD_DRAW_MESH_INDIRECT, buffer, offset, draw_count, stride, count_buffer, count_offset);
+}
+static FX_ALWAYS_INLINE void fx_rhi__cmd_barrier_buffer(fx_rhi_device *device, fx_rhi_buffer buffer, fx_rhi_access after) {
+    fx_rhi__cmd_barrier(device, FX_RHI_BARRIER_BUFFER, buffer.bits, after);
+}
+static FX_ALWAYS_INLINE void fx_rhi__cmd_barrier_texture(fx_rhi_device *device, fx_rhi_texture texture, fx_rhi_access after) {
+    fx_rhi__cmd_barrier(device, FX_RHI_BARRIER_TEXTURE, texture.bits, after);
+}
+static FX_ALWAYS_INLINE void fx_rhi__cmd_barrier_all(fx_rhi_device *device) { fx_rhi__cmd_barrier(device, FX_RHI_BARRIER_ALL, 0, FX_RHI_ACCESS_STORAGE); }
 
 /* Variadic, so a compound literal's commas stay one argument. */
 #define fx_rhi_cmd_end_pass(...) fx_rhi__cmd_end_pass(__VA_ARGS__)
@@ -719,6 +958,18 @@ static FX_ALWAYS_INLINE void fx_rhi__cmd_timestamp(fx_rhi_device *device, uint32
 #define fx_rhi_cmd_draw_indexed(...) fx_rhi__cmd_draw_indexed(__VA_ARGS__)
 #define fx_rhi_cmd_generate_mips(...) fx_rhi__cmd_generate_mips(__VA_ARGS__)
 #define fx_rhi_cmd_timestamp(...) fx_rhi__cmd_timestamp(__VA_ARGS__)
+#define fx_rhi_cmd_set_storage_buffer(...) fx_rhi__cmd_set_storage_buffer(__VA_ARGS__)
+#define fx_rhi_cmd_set_storage_texture(...) fx_rhi__cmd_set_storage_texture(__VA_ARGS__)
+#define fx_rhi_cmd_set_bindless(...) fx_rhi__cmd_set_bindless(__VA_ARGS__)
+#define fx_rhi_cmd_dispatch(...) fx_rhi__cmd_dispatch(__VA_ARGS__)
+#define fx_rhi_cmd_dispatch_indirect(...) fx_rhi__cmd_dispatch_indirect(__VA_ARGS__)
+#define fx_rhi_cmd_draw_indirect(...) fx_rhi__cmd_draw_indirect(__VA_ARGS__)
+#define fx_rhi_cmd_draw_indexed_indirect(...) fx_rhi__cmd_draw_indexed_indirect(__VA_ARGS__)
+#define fx_rhi_cmd_draw_mesh(...) fx_rhi__cmd_draw_mesh(__VA_ARGS__)
+#define fx_rhi_cmd_draw_mesh_indirect(...) fx_rhi__cmd_draw_mesh_indirect(__VA_ARGS__)
+#define fx_rhi_cmd_barrier_buffer(...) fx_rhi__cmd_barrier_buffer(__VA_ARGS__)
+#define fx_rhi_cmd_barrier_texture(...) fx_rhi__cmd_barrier_texture(__VA_ARGS__)
+#define fx_rhi_cmd_barrier_all(...) fx_rhi__cmd_barrier_all(__VA_ARGS__)
 
 #ifdef __cplusplus
 }

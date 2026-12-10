@@ -4,3 +4,5 @@
 *.zon text eol=lf
 # SPIR-V is words, never text.
 *.spv binary
+# DXIL is bytes, never text.
+*.dxil binary

@@ -8,13 +8,15 @@ public static unsafe class Rhi
     public const int MaxColorAttachments = 8;
     public const int MaxVertexBuffers = 32;
     public const int MaxTextureSlots = 16;
+    public const int MaxStorageBuffers = 8;
+    public const int MaxStorageTextures = 4;
     public const int MaxTimestamps = 32;
     /// <summary>The most of a uniform buffer one binding covers.</summary>
     public const uint MaxUniformRange = 65536;
     /// <summary>MipLevels: every level down to one texel.</summary>
     public const uint FullMips = 0xFFFF_FFFF;
 
-    /// <summary>The C core's ABI version: 1 for this layer.</summary>
+    /// <summary>The C core's ABI version: 2 for this layer.</summary>
     public static uint AbiVersion => Native.fx_rhi_abi_version();
 
     /// <summary>The backends this build can open, None among them.</summary>

@@ -12,10 +12,15 @@ fn void layouts_match_the_c_core() @test
 	assert(rhi::Command::size == 48);
 	assert(rhi::ColorAttachment::size == 64);
 	assert(rhi::PassDesc::size == 552);
-	assert(rhi::Caps::size == 184);
+	assert(rhi::Caps::size == 208);
 	assert(rhi::PipelineDesc::size == 176);
 	assert(rhi::TextureDesc::size == 80);
 	assert(rhi::DeviceDesc::size == 40);
+	assert(rhi::BufferDesc::size == 48);
+	assert(rhi::ShaderDesc::size == 288);
+	assert(rhi::SurfaceDesc::size == 48);
+	assert(rhi::ComputePipelineDesc::size == 16 && rhi::BindlessDesc::size == 16);
+	assert(rhi::DrawIndexedArguments::size == 20 && rhi::DispatchArguments::size == 12);
 }
 
 fn void formats_know_their_sizes() @test

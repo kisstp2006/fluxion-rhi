@@ -92,6 +92,75 @@ public sealed unsafe class CommandList(int capacity = 256)
     /// <summary>Outside a pass; read back with <see cref="Device.TryGetTimings"/>.</summary>
     public void Timestamp(uint mark) => Push(CommandKind.Timestamp, mark);
 
+    /// <summary>offset = size = 0: the whole buffer. Outside a pass a dispatch's, inside a draw's.</summary>
+    public void SetStorageBuffer(uint slot, GpuBuffer buffer, uint offset = 0, uint size = 0)
+    {
+        ref Command c = ref Push(CommandKind.SetStorageBuffer, slot);
+        c.Handle = buffer.Bits;
+        c.Offset = offset;
+        c.Size = size;
+    }
+
+    public void SetStorageTexture(uint slot, Texture texture, uint mip = 0)
+    {
+        ref Command c = ref Push(CommandKind.SetStorageTexture, slot);
+        c.Handle = texture.Bits;
+        c.Mip = mip;
+    }
+
+    public void SetBindless(Bindless table) => Push(CommandKind.SetBindless).Handle = table.Bits;
+
+    private void Groups(CommandKind kind, uint x, uint y, uint z)
+    {
+        ref Command c = ref Push(kind);
+        c.X = x;
+        c.Y = y;
+        c.Z = z;
+    }
+
+    /// <summary>Outside a pass.</summary>
+    public void Dispatch(uint x, uint y = 1, uint z = 1) => Groups(CommandKind.Dispatch, x, y, z);
+    public void DrawMesh(uint x, uint y = 1, uint z = 1) => Groups(CommandKind.DrawMesh, x, y, z);
+
+    private void Indirect(CommandKind kind, GpuBuffer buffer, uint offset, uint drawCount, uint stride, GpuBuffer countBuffer, uint countOffset)
+    {
+        ref Command c = ref Push(kind);
+        c.Handle = buffer.Bits;
+        c.Offset = offset;
+        c.DrawCount = drawCount;
+        c.Stride = stride;
+        c.CountOffset = countOffset;
+        c.CountBuffer = countBuffer.Bits;
+    }
+
+    /// <summary>The <see cref="DispatchArguments"/> at offset.</summary>
+    public void DispatchIndirect(GpuBuffer buffer, uint offset = 0) => Indirect(CommandKind.DispatchIndirect, buffer, offset, 1, 0, default, 0);
+
+    /// <summary>drawCount <see cref="DrawArguments"/> stride bytes apart (zero: packed); with a count buffer, as many as its uint at countOffset says, up to drawCount.</summary>
+    public void DrawIndirect(GpuBuffer buffer, uint offset = 0, uint drawCount = 1, uint stride = 0, GpuBuffer countBuffer = default, uint countOffset = 0) =>
+        Indirect(CommandKind.DrawIndirect, buffer, offset, drawCount, stride, countBuffer, countOffset);
+
+    public void DrawIndexedIndirect(GpuBuffer buffer, uint offset = 0, uint drawCount = 1, uint stride = 0, GpuBuffer countBuffer = default, uint countOffset = 0) =>
+        Indirect(CommandKind.DrawIndexedIndirect, buffer, offset, drawCount, stride, countBuffer, countOffset);
+
+    /// <summary>drawCount <see cref="DispatchArguments"/>, each a mesh draw's workgroups.</summary>
+    public void DrawMeshIndirect(GpuBuffer buffer, uint offset = 0, uint drawCount = 1, uint stride = 0, GpuBuffer countBuffer = default, uint countOffset = 0) =>
+        Indirect(CommandKind.DrawMeshIndirect, buffer, offset, drawCount, stride, countBuffer, countOffset);
+
+    private void Barrier(BarrierOf what, ulong handle, Access after)
+    {
+        ref Command c = ref Push(CommandKind.Barrier, (uint)what);
+        c.Handle = handle;
+        c.After = after;
+        c.Before = after;
+    }
+
+    /// <summary>Outside a pass: what wrote the buffer is seen by what reads (Read) or writes (Storage) it after.</summary>
+    public void Barrier(GpuBuffer buffer, Access after) => Barrier(BarrierOf.Buffer, buffer.Bits, after);
+    public void Barrier(Texture texture, Access after) => Barrier(BarrierOf.Texture, texture.Bits, after);
+    /// <summary>Every storage write so far, before every read and write after.</summary>
+    public void BarrierAll() => Barrier(BarrierOf.All, 0, Access.Storage);
+
     internal void RecordInto(void* device)
     {
         fixed (Command* c = commands)
