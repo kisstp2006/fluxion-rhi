@@ -247,6 +247,42 @@ static void a_dispatch_fills_a_buffer(fx_rhi_device *device) {
     fx_rhi_destroy_pipeline(device, fill);
 }
 
+/* A buffer an earlier dispatch left bound in a slot its pipeline does not
+ * use, bound by the next in another, is written by the next: no backend
+ * keeps it in both slots, which Direct3D 11 would not bind at all. */
+static void a_buffer_bound_in_another_slot_is_written(fx_rhi_device *device) {
+    enum { GROUPS = 2, FILLED = GROUPS * GROUP };
+    static const uint32_t zero[FILLED], bias[4] = {BIAS};
+    fx_rhi_pipeline fill = compute_pipeline(device, fill_hlsl, WORDS(fill_spv));
+    fx_rhi_buffer first = storage(device, 0, FILLED * 4, zero), moved = storage(device, 0, FILLED * 4, zero);
+    fx_rhi_buffer counter = storage(device, 0, 4, zero), spare = storage(device, 0, FILLED * 4, zero);
+    fx_rhi_buffer look = buffer_of(device, FX_RHI_UNIFORM_BUFFER, 0, sizeof bias, bias);
+    fx_rhi_begin(device);
+    fx_rhi_buffer used[] = {first, moved, counter, spare};
+    for (size_t i = 0; i < sizeof used / sizeof used[0]; i++) fx_rhi_cmd_barrier_buffer(device, used[i], FX_RHI_ACCESS_STORAGE);
+    fx_rhi_cmd_set_pipeline(device, fill);
+    fx_rhi_cmd_set_uniform_buffer(device, 0, look, 0, 0);
+    fx_rhi_cmd_set_storage_buffer(device, 0, first, 0, 0);
+    fx_rhi_cmd_set_storage_buffer(device, 1, spare, 0, 0);
+    fx_rhi_cmd_set_storage_buffer(device, 2, moved, 0, 0);
+    fx_rhi_cmd_dispatch(device, GROUPS, 1, 1);
+    fx_rhi_cmd_barrier_buffer(device, first, FX_RHI_ACCESS_STORAGE);
+    fx_rhi_cmd_set_storage_buffer(device, 0, moved, 0, 0);
+    fx_rhi_cmd_set_storage_buffer(device, 1, counter, 0, 0);
+    fx_rhi_cmd_dispatch(device, GROUPS, 1, 1);
+    for (size_t i = 0; i < sizeof used / sizeof used[0]; i++) fx_rhi_cmd_barrier_buffer(device, used[i], FX_RHI_ACCESS_READ);
+    FX_CHECK(submit(device) == FX_RHI_OK);
+    static uint32_t got[FILLED];
+    FX_CHECK(fx_rhi_read_buffer(device, moved, 0, got, sizeof got) == FX_RHI_OK);
+    bool right = true;
+    for (uint32_t i = 0; i < FILLED; i++) right = right && got[i] == i * 3 + BIAS;
+    FX_CHECK(right);
+    FX_CHECK(read_word(device, counter, 0) == FILLED);
+    for (size_t i = 0; i < sizeof used / sizeof used[0]; i++) fx_rhi_destroy_buffer(device, used[i]);
+    fx_rhi_destroy_buffer(device, look);
+    fx_rhi_destroy_pipeline(device, fill);
+}
+
 /* Part of a buffer bound from an offset: scale doubles the second half. */
 static void a_dispatch_reads_part_of_a_buffer(fx_rhi_device *device) {
     static uint32_t words[2 * GROUP];
@@ -883,6 +919,7 @@ static void on(fx_rhi_backend backend, const fx_rhi_gl_hooks *gl, bool software,
     }
     a_dispatch_fills_a_buffer(device);
     a_dispatch_reads_part_of_a_buffer(device);
+    a_buffer_bound_in_another_slot_is_written(device);
     the_core_refuses_compute_misused(device);
     a_dispatch_writes_and_reads_a_texture(device);
     a_draw_writes_storage(device);

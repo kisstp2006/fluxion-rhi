@@ -58,9 +58,15 @@ static void put_back(d3d11_device *d) {
     }
 }
 
-static void store(d3d11_device *d, uint32_t slot, ID3D11UnorderedAccessView *view, const void *of) {
+/* A buffer, or a texture's level, is in one storage slot at a time: a slot
+ * an earlier dispatch left it in is let go of, since every slot is set in one
+ * call and Direct3D 11 drops a resource that call names twice. A texture's
+ * other levels stay, for a dispatch that reads one level and writes the next. */
+static void store(d3d11_device *d, uint32_t slot, ID3D11UnorderedAccessView *view, const void *of, bool whole) {
     d3d11_dispatching *g = &d->dispatching;
     if (g->storage[slot] == view) return;
+    for (uint32_t other = 0; other < D3D11_STORAGE_SLOTS; other++)
+        if (other != slot && g->storage_of[other] == of && (whole || g->storage[other] == view)) g->storage[other] = NULL, g->storage_of[other] = NULL;
     g->storage[slot] = view, g->storage_of[slot] = of, g->storage_dirty = true;
 }
 
@@ -68,7 +74,7 @@ static fx_rhi_result set_storage_buffer(d3d11_device *d, fx_rhi_device *device, 
     d3d11_buffer *b = buffer_of(device, c->handle);
     ID3D11UnorderedAccessView *view;
     fx_rhi_result r = fx_rhi__d3d11_range_view(d, b, c->u.range.offset, c->u.range.size, &view);
-    if (!r) store(d, c->slot, view, b);
+    if (!r) store(d, c->slot, view, b, true);
     return r;
 }
 
@@ -76,7 +82,7 @@ static fx_rhi_result set_storage_texture(d3d11_device *d, fx_rhi_device *device,
     d3d11_texture *t = fx_rhi_texture_of(device, c->handle)->native;
     ID3D11UnorderedAccessView *view;
     fx_rhi_result r = fx_rhi__d3d11_storage_view(d, t, c->u.level.mip, &view);
-    if (!r) store(d, FX_RHI_MAX_STORAGE_BUFFERS + c->slot, view, t);
+    if (!r) store(d, FX_RHI_MAX_STORAGE_BUFFERS + c->slot, view, t, false);
     return r;
 }
 
