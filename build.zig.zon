@@ -38,8 +38,8 @@
         // The C# tests' shaders, compiled from Fluxion Shader's language; this
         // package's own tests alone fetch it.
         .fluxion_shader = .{
-            .url = "git+https://github.com/kisstp2006/fluxion-shader#ddb19ec40e084675784ef2a0880609392df28983",
-            .hash = "fluxion_shader-0.3.0-FqFMEtFLCwDzanGALRQsSu5n95vsMXllalPcL84OPycr",
+            .url = "git+https://github.com/kisstp2006/fluxion-shader#272ba09d24a0e343bb3b3258ad5478a064b0a904",
+            .hash = "fluxion_shader-0.3.0-FqFMEg1uCwBBtRi5I9TtBurfiOcxsx7bKpDezBdcCtH-",
             .lazy = true,
         },
     },

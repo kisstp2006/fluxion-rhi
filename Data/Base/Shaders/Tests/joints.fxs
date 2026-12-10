@@ -1,0 +1,27 @@
+// Fluxion Shader's bools, mat2s and mat3s in buffers on every backend that
+// dispatches: a struct of them filled on the CPU under std430, read, and
+// written back whole, a bool as a word that is 0 or not.
+struct Joint {
+    mat3 turn;
+    bool visible;
+    mat2 squash;
+    float weight;
+}
+
+readonly buffer Joint joints : 0;
+buffer vec4 moved : 1;
+buffer mat3 turns : 2;
+buffer mat2 squashes : 3;
+buffer bool hidden : 4;
+
+compute(4) {
+    uint index = global_id.x;
+    hidden[index] = !joints[index].visible;
+    moved[index] = vec4(0.0);
+    if (joints[index].visible) {
+        moved[index] = vec4(joints[index].turn * vec3(1.0, 2.0, 3.0), joints[index].weight);
+    }
+    turns[index] = joints[index].turn;
+    squashes[index] = joints[index].squash;
+    squashes[index] *= joints[index].squash;
+}

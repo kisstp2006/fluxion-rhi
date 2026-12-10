@@ -185,8 +185,8 @@ compiled already, as DXIL, since `d3dcompiler_47.dll` does not know them. The
 tests' shaders are in `Data/Base/Shaders/Tests`, their SPIR-V and DXIL built
 by `Tools/Shaders/compile-test-shaders.ps1`; the C# tests compile the `.fxs`
 ones there with Fluxion Shader and run them on each backend that has what
-they use - storage, the bindless table from a dispatch, a draw and meshlets -
-so the two keep to one contract.
+they use - storage, bools and small matrices in a buffer, the bindless table
+from a dispatch, a draw and meshlets - so the two keep to one contract.
 
 Direct3D compiles HLSL at run time with `d3dcompiler_47.dll`, which is slow.
 `fx_rhi_device_desc.shader_cache` keeps each stage's bytecode under a SHA-256

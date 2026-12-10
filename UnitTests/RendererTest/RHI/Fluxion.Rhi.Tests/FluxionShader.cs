@@ -18,6 +18,10 @@ static unsafe partial class Program
     const uint TableReads = 2;               // table.fxs writes a texel and a sample for each texture
     const uint ChosenMaterial = 1;           // table-draw.fxs's uniform: the material at this index
     const uint FloatsPerColour = 4;
+    const uint Joints = 4;                   // joints.fxs's threads, a joint each
+    const uint JointWords = 20;              // joints.fxs's Joint under std430: a mat3 at 0, a bool at 48, a mat2 at 56, a float at 72
+    const uint TurnWords = 12, SquashWords = 4; // a mat3's three columns 16 bytes apart, a mat2's two 8 apart
+    const int VisibleWord = 12, SquashWord = 14, WeightWord = 18;
 
     static readonly Dictionary<string, CompiledShader> compiledShaders = [];
 
@@ -143,6 +147,76 @@ static unsafe partial class Program
         device.Destroy(storage);
     }
 
+    /// <summary>A joint's mat3 element at a column and a row, and its mat2's: small whole numbers, exact in any product.</summary>
+    static float TurnAt(uint joint, int column, int row) => column * 3 + row + 1 + joint * 10;
+    static float SquashAt(uint joint, int column, int row) => column * 2 + row + 1 + joint;
+
+    /// <summary>
+    /// joints.fxs: a mat3, a bool and a mat2 in a struct filled on the CPU
+    /// under std430, read on the card and written back whole - a mat3 times a
+    /// vector, a mat2 times itself, a bool turned over - on every backend.
+    /// </summary>
+    static void CompiledBuffersHoldBoolsAndSmallMatrices(Device device, CommandList list)
+    {
+        Pipeline joints = CompiledComputePipeline(device, "joints");
+        Span<float> filled = stackalloc float[(int)(Joints * JointWords)];
+        Span<uint> visible = [1, 0, 1, 7]; // a bool is whether its word is 0
+        for (uint joint = 0; joint < Joints; joint++)
+        {
+            Span<float> words = filled.Slice((int)(joint * JointWords), (int)JointWords);
+            for (int column = 0; column < 3; column++)
+                for (int row = 0; row < 3; row++) words[column * 4 + row] = TurnAt(joint, column, row);
+            words[VisibleWord] = BitConverter.UInt32BitsToSingle(visible[(int)joint]);
+            for (int column = 0; column < 2; column++)
+                for (int row = 0; row < 2; row++) words[SquashWord + column * 2 + row] = SquashAt(joint, column, row);
+            words[WeightWord] = joint + 0.5f;
+        }
+        GpuBuffer source = Storage<float>(device, filled), moved = Storage(device, Joints * 4 * 4);
+        GpuBuffer turns = Storage(device, Joints * TurnWords * 4), squashes = Storage(device, Joints * SquashWords * 4), hidden = Storage(device, Joints * 4);
+        ReadOnlySpan<GpuBuffer> buffers = [source, moved, turns, squashes, hidden];
+        list.Clear();
+        foreach (GpuBuffer buffer in buffers) list.Barrier(buffer, Access.Storage);
+        list.SetPipeline(joints);
+        for (int slot = 0; slot < buffers.Length; slot++) list.SetStorageBuffer((uint)slot, buffers[slot]);
+        list.Dispatch(1);
+        foreach (GpuBuffer buffer in buffers) list.Barrier(buffer, Access.Read);
+        device.Submit(list);
+
+        var gotMoved = new float[Joints * 4];
+        var gotTurns = new float[Joints * TurnWords];
+        var gotSquashes = new float[Joints * SquashWords];
+        var gotHidden = new uint[Joints];
+        device.ReadBuffer(moved, 0, gotMoved.AsSpan());
+        device.ReadBuffer(turns, 0, gotTurns.AsSpan());
+        device.ReadBuffer(squashes, 0, gotSquashes.AsSpan());
+        device.ReadBuffer(hidden, 0, gotHidden.AsSpan());
+        bool rightMoved = true, rightTurns = true, rightSquashes = true, rightHidden = true;
+        for (uint joint = 0; joint < Joints; joint++)
+        {
+            bool shown = visible[(int)joint] != 0;
+            rightHidden &= gotHidden[joint] == (shown ? 0u : 1u);
+            for (int row = 0; row < 3; row++)
+            {
+                float expected = shown ? TurnAt(joint, 0, row) + 2 * TurnAt(joint, 1, row) + 3 * TurnAt(joint, 2, row) : 0;
+                rightMoved &= gotMoved[joint * 4 + row] == expected;
+                for (int column = 0; column < 3; column++) rightTurns &= gotTurns[joint * TurnWords + column * 4 + row] == TurnAt(joint, column, row);
+            }
+            rightMoved &= gotMoved[joint * 4 + 3] == (shown ? joint + 0.5f : 0);
+            for (int column = 0; column < 2; column++)
+                for (int row = 0; row < 2; row++)
+                {
+                    float product = SquashAt(joint, 0, row) * SquashAt(joint, column, 0) + SquashAt(joint, 1, row) * SquashAt(joint, column, 1);
+                    rightSquashes &= gotSquashes[joint * SquashWords + column * 2 + row] == product;
+                }
+        }
+        Check(rightMoved, "fluxion shader: a buffer's mat3 times a vector, where its bool says so");
+        Check(rightTurns, "fluxion shader: a mat3 written whole, its columns 16 bytes apart");
+        Check(rightSquashes, "fluxion shader: a mat2 written whole and times itself, its columns 8 bytes apart");
+        Check(rightHidden, "fluxion shader: a bool written as a word, 1 or 0");
+        foreach (GpuBuffer buffer in buffers) device.Destroy(buffer);
+        device.Destroy(joints);
+    }
+
     /// <summary>table.fxs: each texture of the table read at a texel, and another sampled through one of the table's samplers.</summary>
     static void ACompiledDispatchReadsTheTable(Device device, CommandList list)
     {
@@ -254,6 +328,7 @@ static unsafe partial class Program
     static void FluxionShaderOnThisCard(Device device, CommandList list)
     {
         CompiledStorageIsWhereTheContractSays(device, list);
+        CompiledBuffersHoldBoolsAndSmallMatrices(device, list);
         ACompiledDispatchReadsTheTable(device, list);
         ACompiledDrawReadsTheTableThroughAMaterial(device, list);
         CompiledMeshletsReadTheTable(device, list);
