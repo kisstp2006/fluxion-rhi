@@ -76,18 +76,30 @@ void fx_rhi_log_write(fx_rhi_log *log, const char *text, size_t length) {
     log->text[log->length] = 0;
 }
 
-static void write_unsigned(fx_rhi_log *log, unsigned long long value, unsigned base) {
+/* Enough of a character to make up written's length to width. */
+static void pad(fx_rhi_log *log, char with, unsigned width, size_t written) {
+    for (; written < width; written++) fx_rhi_log_write(log, &with, 1);
+}
+
+/* A number as printf writes it: at least width characters, made up with
+ * zeros after the sign or with spaces before it. */
+static void write_number(fx_rhi_log *log, bool negative, unsigned long long value, unsigned base, unsigned width, bool zeros) {
     char digits[24];
     size_t at = sizeof digits;
     do {
         digits[--at] = "0123456789abcdef"[value % base];
         value /= base;
     } while (value);
+    size_t length = sizeof digits - at + negative;
+    if (!zeros) pad(log, ' ', width, length);
+    if (negative) fx_rhi_log_write(log, "-", 1);
+    if (zeros) pad(log, '0', width, length);
     fx_rhi_log_write(log, digits + at, sizeof digits - at);
 }
 
 /* The few conversions the core and its backends use - %s %d %u %x %zu %llu
- * %lld and %% - with no C library behind them, which a browser build lacks. */
+ * %lld and %%, each with a width and the 0 flag, as in an HRESULT's %08lx -
+ * with no C library behind them, which a browser build lacks. */
 void fx_rhi_log_print(fx_rhi_log *log, const char *format, ...) {
     va_list args;
     va_start(args, format);
@@ -99,6 +111,10 @@ void fx_rhi_log_print(fx_rhi_log *log, const char *format, ...) {
             continue;
         }
         p++;
+        bool zeros = *p == '0';
+        if (zeros) p++;
+        unsigned width = 0;
+        while (*p >= '0' && *p <= '9') width = width * 10 + (unsigned)(*p++ - '0');
         int longs = 0, size = 0;
         while (*p == 'l') longs++, p++;
         if (*p == 'z') size = 1, p++;
@@ -106,13 +122,14 @@ void fx_rhi_log_print(fx_rhi_log *log, const char *format, ...) {
         case 's': {
             const char *s = va_arg(args, const char *);
             s = s ? s : "(null)";
-            fx_rhi_log_write(log, s, strlen(s));
+            size_t length = strlen(s);
+            pad(log, ' ', width, length);
+            fx_rhi_log_write(log, s, length);
             break;
         }
         case 'd': {
             long long v = longs >= 2 ? va_arg(args, long long) : longs ? va_arg(args, long) : va_arg(args, int);
-            if (v < 0) fx_rhi_log_write(log, "-", 1);
-            write_unsigned(log, v < 0 ? 0ull - (unsigned long long)v : (unsigned long long)v, 10);
+            write_number(log, v < 0, v < 0 ? 0ull - (unsigned long long)v : (unsigned long long)v, 10, width, zeros);
             break;
         }
         case 'u':
@@ -120,7 +137,7 @@ void fx_rhi_log_print(fx_rhi_log *log, const char *format, ...) {
             unsigned long long v = size ? va_arg(args, size_t)
                                  : longs >= 2 ? va_arg(args, unsigned long long)
                                  : longs ? va_arg(args, unsigned long) : va_arg(args, unsigned);
-            write_unsigned(log, v, *p == 'x' ? 16 : 10);
+            write_number(log, false, v, *p == 'x' ? 16 : 10, width, zeros);
             break;
         }
         case '%': fx_rhi_log_write(log, "%", 1); break;

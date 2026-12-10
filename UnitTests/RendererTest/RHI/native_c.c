@@ -699,6 +699,12 @@ static void the_log_prints_without_a_c_library(void) {
     FX_CHECK(strcmp(text, "a -12 34 ff 56 -7%") == 0);
     fx_rhi_log_print(&log, " and much more than will fit in it");
     FX_CHECK(log.length == sizeof text - 1 && text[sizeof text - 1] == 0);
+    /* A width, made up with zeros after the sign or spaces before it: an
+     * HRESULT is 0x%08lx. */
+    char padded[64];
+    fx_rhi_log widths = {padded, 0, sizeof padded};
+    fx_rhi_log_print(&widths, "0x%08lx 0x%08lx|%5d|%03d|%4s|%02x", 0x80070057ul, 0x57ul, -12, -7, "ab", 255u);
+    FX_CHECK(strcmp(padded, "0x80070057 0x00000057|  -12|-07|  ab|ff") == 0);
 }
 
 static void a_long_list_grows_once(void) {
