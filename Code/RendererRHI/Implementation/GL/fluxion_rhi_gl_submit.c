@@ -158,15 +158,27 @@ static void bind_texture(gl_device *gl, uint32_t slot, GLenum target, GLuint tex
 }
 
 /* The pipeline's attributes pointed at the buffers bound now, at the draw (a
- * vertex array keeps pointers, not slots); only slots whose buffer or offset
- * moved since, each buffer bound once for all its attributes. */
-static void flush_bindings(gl_device *gl, const gl_pipeline *p) {
-    if (!gl->bindings_dirty) return;
+ * vertex array keeps pointers, not slots) and, for the slots that step per
+ * vertex, base_vertex vertices further on, which is the base vertex that
+ * OpenGL ES and an instanced draw have not got. Only slots whose buffer or
+ * place moved since, each buffer bound once for all its attributes. */
+static fx_rhi_result flush_bindings(gl_device *gl, const gl_pipeline *p, int32_t base_vertex) {
+    if (!gl->bindings_dirty && base_vertex == gl->pointed_base_vertex) return FX_RHI_OK;
+    gl_binding wanted[GL_MAX_VERTEX_SLOTS];
+    for (uint32_t slot = 0; slot < p->buffer_count; slot++) {
+        wanted[slot] = gl->vertex_bindings[slot];
+        if (!base_vertex || p->buffers[slot].step != FX_RHI_PER_VERTEX) continue;
+        /* A base vertex reaching back before the buffer has no pointer to become. */
+        int64_t moved = (int64_t)wanted[slot].offset + (int64_t)base_vertex * p->buffers[slot].stride;
+        if (moved < 0 || moved > INT32_MAX) return FX_RHI_UNSUPPORTED;
+        wanted[slot].offset = (uint32_t)moved;
+    }
     gl->bindings_dirty = false;
+    gl->pointed_base_vertex = base_vertex;
 #if !FX_RHI_GL_ES
     if (p->by_slot) {
         for (uint32_t slot = 0; slot < p->buffer_count; slot++) {
-            gl_binding b = gl->vertex_bindings[slot];
+            gl_binding b = wanted[slot];
             if (gl->pointed_known[slot] && gl->pointed[slot].name == b.name && gl->pointed[slot].offset == b.offset) continue;
             gl->api.bindVertexBuffer(slot, b.name, (GLintptr)b.offset, (GLsizei)p->buffers[slot].stride);
             gl->pointed[slot] = b;
@@ -178,7 +190,7 @@ static void flush_bindings(gl_device *gl, const gl_pipeline *p) {
     uint32_t bound = UINT32_MAX;
     for (uint32_t i = 0; i < p->attribute_count; i++) {
         const fx_rhi_vertex_attribute *a = &p->attributes[i];
-        gl_binding b = gl->vertex_bindings[a->buffer];
+        gl_binding b = wanted[a->buffer];
         if (gl->pointed_known[a->buffer] && gl->pointed[a->buffer].name == b.name && gl->pointed[a->buffer].offset == b.offset) continue;
         if (bound != a->buffer) gl->api.bindBuffer(FX_GL_ARRAY_BUFFER, b.name), bound = a->buffer;
         const void *at = (const void *)(uintptr_t)(b.offset + a->offset);
@@ -191,7 +203,7 @@ static void flush_bindings(gl_device *gl, const gl_pipeline *p) {
         default: gl->api.vertexAttribPointer(a->location, (GLint)(a->format - FX_RHI_FLOAT + 1), FX_GL_FLOAT, 0, stride, at); break;
         }
     }
-    for (uint32_t slot = 0; slot < p->buffer_count; slot++) gl->pointed[slot] = gl->vertex_bindings[slot], gl->pointed_known[slot] = true;
+    for (uint32_t slot = 0; slot < p->buffer_count; slot++) gl->pointed[slot] = wanted[slot], gl->pointed_known[slot] = true;
 #if !FX_RHI_GL_ES
 index:
 #endif
@@ -199,6 +211,7 @@ index:
         gl->api.bindBuffer(FX_GL_ELEMENT_ARRAY_BUFFER, gl->index_name);
         gl->pointed_index = gl->index_name;
     }
+    return FX_RHI_OK;
 }
 
 static gl_texture *texture_at(fx_rhi_device *device, uint64_t handle) { return fx_rhi_texture_of(device, handle)->native; }
@@ -319,19 +332,22 @@ static fx_rhi_result end_pass(gl_device *gl) {
 static fx_rhi_result draw_indexed(gl_device *gl, const fx_rhi_command *c) {
     gl_pipeline *p = gl->pipeline;
     if (!p || !gl->has_index) return FX_RHI_INVALID_ARGUMENT;
-    flush_bindings(gl, p);
     const void *offset = (const void *)(uintptr_t)((size_t)c->u.draw.first * gl->index_size);
-    if (c->u.draw.base_vertex == 0) {
-        gl->api.drawElementsInstanced(p->topology, (GLsizei)c->u.draw.count, gl->index_kind, offset, (GLsizei)c->u.draw.instances);
-        return FX_RHI_OK;
-    }
+    int32_t base_vertex = c->u.draw.base_vertex;
 #if !FX_RHI_GL_ES
+    /* One instance has the API's own base vertex; the rest point the vertices further on. */
     if (c->u.draw.instances == 1) {
-        gl->api.drawElementsBaseVertex(p->topology, (GLsizei)c->u.draw.count, gl->index_kind, offset, c->u.draw.base_vertex);
+        fx_rhi_result flushed = flush_bindings(gl, p, 0);
+        if (flushed != FX_RHI_OK) return flushed;
+        if (base_vertex == 0) gl->api.drawElementsInstanced(p->topology, (GLsizei)c->u.draw.count, gl->index_kind, offset, 1);
+        else gl->api.drawElementsBaseVertex(p->topology, (GLsizei)c->u.draw.count, gl->index_kind, offset, base_vertex);
         return FX_RHI_OK;
     }
 #endif
-    return FX_RHI_UNSUPPORTED; /* glDrawElementsInstancedBaseVertex is 4.2's */
+    fx_rhi_result flushed = flush_bindings(gl, p, base_vertex);
+    if (flushed != FX_RHI_OK) return flushed;
+    gl->api.drawElementsInstanced(p->topology, (GLsizei)c->u.draw.count, gl->index_kind, offset, (GLsizei)c->u.draw.instances);
+    return FX_RHI_OK;
 }
 
 static fx_rhi_result run(gl_device *gl, fx_rhi_device *device, const fx_rhi_command *c, const fx_rhi_pass_desc *passes) {
@@ -387,7 +403,7 @@ static fx_rhi_result run(gl_device *gl, fx_rhi_device *device, const fx_rhi_comm
     }
     case FX_RHI_CMD_DRAW:
         if (!gl->pipeline) return FX_RHI_INVALID_ARGUMENT;
-        flush_bindings(gl, gl->pipeline);
+        if (flush_bindings(gl, gl->pipeline, 0) != FX_RHI_OK) return FX_RHI_UNSUPPORTED;
         gl->api.drawArraysInstanced(gl->pipeline->topology, (GLint)c->u.draw.first, (GLsizei)c->u.draw.count, (GLsizei)c->u.draw.instances);
         return FX_RHI_OK;
     case FX_RHI_CMD_DRAW_INDEXED: return draw_indexed(gl, c);

@@ -163,6 +163,9 @@ typedef struct gl_device {
     /* Where the bound vertex array points, slot by slot; name 0 is not known. */
     gl_binding pointed[GL_MAX_VERTEX_SLOTS];
     bool pointed_known[GL_MAX_VERTEX_SLOTS];
+    /* The base vertex the per-vertex slots of pointed[] are moved by: the base
+     * vertex a draw has where the API has none (OpenGL ES, or an instanced draw). */
+    int32_t pointed_base_vertex;
     GLuint pointed_index;
     GLuint pass_framebuffer;
     uint32_t pass_size[2];
