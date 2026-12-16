@@ -556,6 +556,27 @@ fn void pipelines_are_kept(rhi::DeviceDesc opened)
 	for (uint slot = 0; slot < kept.count; slot++) mem::free(kept.bytes[slot]);
 }
 
+// An HLSL stage compiled ahead with no device, into the cache a device reads,
+// once; off Windows there is no compiler to do it.
+fn void hlsl_is_compiled_ahead() @test
+{
+	MemoryCache kept;
+	rhi::ShaderCache cache = { .context = &kept, .load = &cache_load, .store = &cache_store };
+	ZString pixel = "float4 main() : SV_Target { return float4(1, 0, 0, 1); }";
+	fault refused = @catch(rhi::hlsl_precompile(&cache, "ps_5_0", pixel));
+	if (refused)
+	{
+		assert(refused == rhi::UNSUPPORTED);
+		return;
+	}
+	assert(kept.count == 1);
+	rhi::hlsl_precompile(&cache, "ps_5_0", pixel)!!;
+	assert(kept.count == 1);
+	assert(@catch(rhi::hlsl_precompile(&cache, "ps_5_0", "this is not hlsl")) == rhi::SHADER_FAILED);
+	assert(kept.count == 1);
+	for (uint slot = 0; slot < kept.count; slot++) mem::free(kept.bytes[slot]);
+}
+
 // ---- HDR surfaces ------------------------------------------------------------
 
 // sRGB always; each colour space the display takes now, set, cleared into and

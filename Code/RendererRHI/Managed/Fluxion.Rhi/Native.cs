@@ -58,6 +58,7 @@ internal static unsafe class Native
     [DllImport(Lib, ExactSpelling = true)] internal static extern uint fx_rhi_abi_version();
     [DllImport(Lib, ExactSpelling = true)] internal static extern Backend* fx_rhi_available(nuint* count);
     [DllImport(Lib, ExactSpelling = true)] internal static extern bool fx_rhi_vulkan_loader_available();
+    [DllImport(Lib, ExactSpelling = true)] internal static extern Result fx_rhi_hlsl_precompile(void* cache, HlslOptimization optimization, byte* target, byte* source);
 
     [DllImport(Lib, ExactSpelling = true)] internal static extern FormatInfo* fx_rhi_format_describe(Format format);
     [DllImport(Lib, ExactSpelling = true)] internal static extern bool fx_rhi_format_is_compressed(Format format);

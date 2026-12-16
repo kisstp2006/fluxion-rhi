@@ -32,6 +32,19 @@ public static unsafe class Rhi
 
     public static bool VulkanLoaderAvailable => Native.fx_rhi_vulkan_loader_available();
 
+    /// <summary>An HLSL stage compiled into <paramref name="cache"/> (a fx_rhi_shader_cache*) ahead of the device that
+    /// makes it: as Direct3D 11 and 12 compile <paramref name="source"/> for <paramref name="target"/> (one of
+    /// <see cref="HlslTarget"/>'s) with <paramref name="optimization"/>, kept under the key they look it up by; one there
+    /// already is left. It needs no device and several threads may call it at once, so a start with no cache compiles
+    /// what it will draw on every core; the cache's hooks are then called from those threads. Unsupported where there
+    /// is no HLSL compiler; ShaderFailed for a stage that does not compile, which the device says again, with the
+    /// compiler's words, when it makes the shader.</summary>
+    public static Result PrecompileHlsl(nint cache, string target, string source, HlslOptimization optimization = HlslOptimization.Full)
+    {
+        using var arena = new Utf8Arena();
+        return Native.fx_rhi_hlsl_precompile((void*)cache, optimization, arena.Add(target), arena.Add(source));
+    }
+
     public static ref readonly FormatInfo Describe(Format format) => ref *Native.fx_rhi_format_describe(format);
     public static bool IsCompressed(Format format) => Native.fx_rhi_format_is_compressed(format);
     /// <summary>Bytes in one row (of blocks) width texels wide.</summary>

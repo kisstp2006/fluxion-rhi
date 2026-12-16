@@ -42,6 +42,17 @@ bool fx_rhi_vulkan_loader_available(void) {
 #endif
 }
 
+fx_rhi_result fx_rhi_hlsl_precompile(const fx_rhi_shader_cache *cache, fx_rhi_hlsl_optimization optimization, const char *target,
+                                     const char *source) {
+    if (!cache || !target || !source) return FX_RHI_INVALID_ARGUMENT;
+#if defined(FX_RHI_WITH_D3D11)
+    return fx_rhi__hlsl_precompile(cache, optimization, target, source);
+#else
+    (void)optimization;
+    return FX_RHI_UNSUPPORTED;
+#endif
+}
+
 bool fx_rhi_opener_of(fx_rhi_backend which, fx_rhi_opener *out) {
     fx_rhi_opener o = {0};
     o.tag = which;

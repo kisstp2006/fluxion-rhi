@@ -477,7 +477,7 @@ static unsafe partial class Program
     {
         public readonly Dictionary<string, nint> Kept = new();
         public readonly Dictionary<string, nuint> Sizes = new();
-        public int PipelineHits, PipelineStores;
+        public int PipelineHits, PipelineStores, Stores;
     }
 
     static MemoryCache? cacheInUse;
@@ -490,11 +490,14 @@ static unsafe partial class Program
     {
         MemoryCache cache = cacheInUse!;
         string name = KeyOf(key);
-        if (!cache.Kept.TryGetValue(name, out nint kept)) return 0;
-        *bytes = (byte*)kept;
-        *size = cache.Sizes[name];
-        if (IsPipelines(*bytes, *size)) cache.PipelineHits++;
-        return 1;
+        lock (cache)
+        {
+            if (!cache.Kept.TryGetValue(name, out nint kept)) return 0;
+            *bytes = (byte*)kept;
+            *size = cache.Sizes[name];
+            if (IsPipelines(*bytes, *size)) cache.PipelineHits++;
+            return 1;
+        }
     }
 
     [UnmanagedCallersOnly]
@@ -502,12 +505,16 @@ static unsafe partial class Program
     {
         MemoryCache cache = cacheInUse!;
         string name = KeyOf(key);
-        if (cache.Kept.TryGetValue(name, out nint old)) NativeMemory.Free((void*)old);
-        void* copy = NativeMemory.Alloc(size);
-        Buffer.MemoryCopy(bytes, copy, (long)size, (long)size);
-        cache.Kept[name] = (nint)copy;
-        cache.Sizes[name] = size;
-        if (IsPipelines(bytes, size)) cache.PipelineStores++;
+        lock (cache)
+        {
+            if (cache.Kept.TryGetValue(name, out nint old)) NativeMemory.Free((void*)old);
+            void* copy = NativeMemory.Alloc(size);
+            Buffer.MemoryCopy(bytes, copy, (long)size, (long)size);
+            cache.Kept[name] = (nint)copy;
+            cache.Sizes[name] = size;
+            cache.Stores++;
+            if (IsPipelines(bytes, size)) cache.PipelineStores++;
+        }
     }
 
     /// <summary>A pipeline made, kept at close and found by the next device, from SPIR-V and DXIL.</summary>
@@ -570,6 +577,32 @@ static unsafe partial class Program
         device.SetColorSpace(surface, ColorSpace.Srgb);
         device.Destroy(surface);
         DestroyWindow(window);
+    }
+
+    /// <summary>Two HLSL stages compiled ahead at once, on two threads with no device, into the cache Direct3D 11
+    /// then reads: nothing is compiled again. Where there is no HLSL compiler there is nothing to do it.</summary>
+    static void HlslIsCompiledAhead()
+    {
+        const string vertex = "float4 main(uint id : SV_VertexID) : SV_Position { return float4(id, 0, 0, 1); }";
+        const string fragment = "float4 main() : SV_Target { return float4(1, 0, 0, 1); }";
+        var kept = cacheInUse = new MemoryCache();
+        var cache = new NativeCache { Load = &CacheLoad, Store = &CacheStore };
+        nint hooks = (nint)(&cache);
+        var results = new Result[2];
+        Parallel.Invoke(() => results[0] = Rhi.PrecompileHlsl(hooks, HlslTarget.Vertex, vertex),
+                        () => results[1] = Rhi.PrecompileHlsl(hooks, HlslTarget.Fragment, fragment));
+        if (results[0] == Result.Unsupported) return;
+        Check(results[0] == Result.Ok && results[1] == Result.Ok && kept.Stores == 2, "two stages compiled ahead at once");
+        Check(Rhi.PrecompileHlsl(hooks, HlslTarget.Fragment, fragment) == Result.Ok && kept.Stores == 2, "a stage compiled ahead once");
+        Check(Rhi.PrecompileHlsl(hooks, HlslTarget.Fragment, "this is not hlsl") == Result.ShaderFailed && kept.Stores == 2,
+              "a stage that does not compile keeps nothing");
+        using var device = Device.Open(new DeviceDesc { Backend = Backend.D3D11, Software = true, ShaderCache = hooks });
+        Check(device.ShaderCache == hooks, "a device says the cache it was opened with");
+        device.Destroy(device.CreateShader(new ShaderSources { HlslVertex = vertex, HlslFragment = fragment }));
+        Check(kept.Stores == 2, "Direct3D 11 found the stages compiled ahead");
+        Check(device.PrecompileHlsl(HlslTarget.Compute, "[numthreads(1, 1, 1)] void main() {}") == Result.Ok && kept.Stores == 3,
+              "a device compiles ahead into its own cache");
+        foreach (nint bytes in kept.Kept.Values) NativeMemory.Free((void*)bytes);
     }
 
     // ---- Each card -----------------------------------------------------------

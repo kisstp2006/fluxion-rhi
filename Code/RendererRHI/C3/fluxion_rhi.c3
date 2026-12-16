@@ -504,6 +504,7 @@ struct Info
 extern fn uint abi_version() @cname("fx_rhi_abi_version");
 extern fn Backend* fx_rhi_available(usz* count);
 extern fn bool vulkan_loader_available() @cname("fx_rhi_vulkan_loader_available");
+extern fn Result fx_rhi_hlsl_precompile(ShaderCache* cache, HlslOptimization optimization, ZString target, ZString source);
 extern fn Result fx_rhi_device_open(DeviceDesc* desc, Device* out);
 
 <* The backends this build can open, NONE among them. *>
@@ -513,6 +514,10 @@ fn Backend[] available()
 	Backend* all = fx_rhi_available(&count);
 	return all[:count];
 }
+
+<* An HLSL stage compiled into the cache ahead of the device that makes it, from any thread: see fx_rhi_hlsl_precompile. *>
+fn void? hlsl_precompile(ShaderCache* cache, ZString target, ZString source, HlslOptimization optimization = HlslOptimization.FULL)
+	=> check(fx_rhi_hlsl_precompile(cache, optimization, target, source));
 
 fn Device? open(DeviceDesc* desc)
 {

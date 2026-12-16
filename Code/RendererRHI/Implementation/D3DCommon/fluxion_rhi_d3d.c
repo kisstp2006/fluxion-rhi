@@ -268,6 +268,14 @@ bool fx_rhi_hlsl_is_dxbc(const void *bytes, size_t size) {
     return length == size;
 }
 
+/* source compiled for target as a device compiles it: fxc's own flags, or no
+ * optimising for a quick compile. */
+static fx_d3d_output compile_stage(const fx_d3d_compiler *compiler, const char *source, size_t size, const char *target,
+                                   fx_rhi_hlsl_optimization optimization) {
+    uint32_t flags = optimization == FX_RHI_HLSL_FAST_COMPILE ? FX_D3D_COMPILE_SKIP_OPTIMIZATION : 0;
+    return fx_d3d_compile(compiler, source, size, "fluxion-rhi.hlsl", NULL, "main", target, flags);
+}
+
 /* The compiler's words, without the NUL it ends them with. */
 static void log_blob(fx_rhi_log *log, void *blob) {
     if (!blob) return;
@@ -303,8 +311,7 @@ fx_rhi_result fx_rhi_hlsl_stage(fx_rhi_hlsl *hlsl, const char *source, const cha
         }
         hlsl->compiler_loaded = true;
     }
-    uint32_t flags = hlsl->optimization == FX_RHI_HLSL_FAST_COMPILE ? FX_D3D_COMPILE_SKIP_OPTIMIZATION : 0;
-    fx_d3d_output o = fx_d3d_compile(&hlsl->compiler, source, size, "fluxion-rhi.hlsl", NULL, "main", target, flags);
+    fx_d3d_output o = compile_stage(&hlsl->compiler, source, size, target, hlsl->optimization);
     if (FX_D3D_FAILED(o.result) || !o.code) {
         fx_rhi_log_print(log, "%s did not compile:\n", target);
         log_blob(log, o.messages);
@@ -319,6 +326,29 @@ fx_rhi_result fx_rhi_hlsl_stage(fx_rhi_hlsl *hlsl, const char *source, const cha
     *out = (fx_rhi_hlsl_code){fx_d3d_blob_data(o.code), fx_d3d_blob_size(o.code), o.code, NULL};
     if (cache && cache->store) cache->store(cache->context, key, out->bytes, out->size);
     return FX_RHI_OK;
+}
+
+/* Its own compiler each call, so threads share nothing but the cache; the
+ * system keeps one copy of the DLL however many load it. */
+fx_rhi_result fx_rhi__hlsl_precompile(const fx_rhi_shader_cache *cache, fx_rhi_hlsl_optimization optimization, const char *target, const char *source) {
+    size_t size = strlen(source);
+    uint8_t key[32];
+    fx_rhi_hlsl_key(source, size, target, optimization, key);
+    const void *bytes;
+    size_t length;
+    if (cache->load && cache->load(cache->context, key, &bytes, &length)) {
+        bool found = fx_rhi_hlsl_is_dxbc(bytes, length);
+        if (cache->release) cache->release(cache->context, bytes);
+        if (found) return FX_RHI_OK;
+    }
+    fx_d3d_compiler compiler;
+    if (FX_D3D_FAILED(fx_d3d_compiler_load(&compiler))) return FX_RHI_UNSUPPORTED;
+    fx_d3d_output o = compile_stage(&compiler, source, size, target, optimization);
+    fx_rhi_result r = FX_D3D_FAILED(o.result) || !o.code ? FX_RHI_SHADER_FAILED : FX_RHI_OK;
+    if (!r && cache->store) cache->store(cache->context, key, fx_d3d_blob_data(o.code), fx_d3d_blob_size(o.code));
+    fx_d3d_output_release(&o);
+    fx_d3d_compiler_unload(&compiler);
+    return r;
 }
 
 void fx_rhi_hlsl_release(fx_rhi_hlsl *hlsl, fx_rhi_hlsl_code *code) {

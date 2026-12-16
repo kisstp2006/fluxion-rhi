@@ -307,6 +307,12 @@ public struct SurfaceDesc
 
 public enum HlslOptimization { Full, FastCompile }
 
+/// <summary>What Direct3D 11 compiles each HLSL stage for, as <see cref="Rhi.PrecompileHlsl"/> takes it.</summary>
+public static class HlslTarget
+{
+    public const string Vertex = "vs_5_0", Fragment = "ps_5_0", Compute = "cs_5_0";
+}
+
 /// <summary>Which card where there are two: the fastest, or the one that uses least power.</summary>
 public enum Adapter { HighPerformance, LowPower }
 

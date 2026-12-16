@@ -634,6 +634,19 @@ FX_RHI_API uint32_t fx_rhi_abi_version(void);
 /* The backends this build can open, NONE among them. */
 FX_RHI_API const fx_rhi_backend *fx_rhi_available(size_t *count);
 FX_RHI_API bool fx_rhi_vulkan_loader_available(void);
+/* An HLSL stage compiled into cache ahead of the device that makes it: as
+ * Direct3D 11 and 12 compile source for target ("vs_5_0", "ps_5_0", "cs_5_0",
+ * as keep_source names it) with optimization, and kept under the key they
+ * look it up by, so the device finds it there; one there already is left. It
+ * needs no device and may be called from several threads at once, which
+ * d3dcompiler serves in parallel, so a start with no cache compiles what it
+ * will draw on every core rather than a stage at a time on the device's
+ * thread; the cache's hooks are then called from those threads too.
+ * UNSUPPORTED where there is no HLSL compiler (off Windows, or without
+ * d3dcompiler_47); SHADER_FAILED for a stage that does not compile, which the
+ * device says again, with the compiler's words, when it makes the shader. */
+FX_RHI_API fx_rhi_result fx_rhi_hlsl_precompile(const fx_rhi_shader_cache *cache, fx_rhi_hlsl_optimization optimization, const char *target,
+                                                const char *source);
 
 FX_RHI_API fx_rhi_result fx_rhi_device_open(const fx_rhi_device_desc *desc, fx_rhi_device **out);
 /* On a backend the caller brings; desc->backend is not looked at. */

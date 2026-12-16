@@ -9,10 +9,13 @@ public readonly record struct DeviceInfo(Backend Backend, string Renderer, strin
 public sealed unsafe class Device : IDisposable
 {
     private void* handle;
+    private readonly HlslOptimization hlslOptimization;
 
-    private Device(void* handle)
+    private Device(void* handle, nint shaderCache, HlslOptimization hlslOptimization)
     {
         this.handle = handle;
+        ShaderCache = shaderCache;
+        this.hlslOptimization = hlslOptimization;
         InfoNative info = Native.fx_rhi_device_info(handle);
         Info = new DeviceInfo(info.Backend, Native.Text(info.Renderer), Native.Text(info.Name));
     }
@@ -22,8 +25,18 @@ public sealed unsafe class Device : IDisposable
         void* handle;
         Result r = Native.fx_rhi_device_open(&desc, &handle);
         if (r != Result.Ok) throw new RhiException(r, "");
-        return new Device(handle);
+        return new Device(handle, desc.ShaderCache, desc.HlslOptimization);
     }
+
+    /// <summary>An HLSL stage compiled ahead into the shader cache this device was opened with, as the device would
+    /// compile it: see <see cref="Rhi.PrecompileHlsl"/>. Unlike the rest of a device it may be called from any thread,
+    /// as it uses only the cache and the options it was opened with; Unsupported where it was given no cache.</summary>
+    public Result PrecompileHlsl(string target, string source) =>
+        ShaderCache == 0 ? Result.Unsupported : Rhi.PrecompileHlsl(ShaderCache, target, source, hlslOptimization);
+
+    /// <summary>The fx_rhi_shader_cache* the device was opened with (<see cref="DeviceDesc.ShaderCache"/>), 0 for none:
+    /// for what compiles shaders for it, such as a DXIL compiler, to keep them in the same place.</summary>
+    public nint ShaderCache { get; }
 
     public static Device Open(Backend backend = Backend.Auto) => Open(new DeviceDesc { Backend = backend });
 

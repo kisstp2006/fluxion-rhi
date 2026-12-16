@@ -89,5 +89,7 @@ fx_rhi_result fx_rhi__d3d11_open(const fx_rhi_device_desc *desc, void **impl, co
 fx_rhi_result fx_rhi__d3d12_open(const fx_rhi_device_desc *desc, void **impl, const fx_rhi_backend_vtable **vtable);
 fx_rhi_result fx_rhi__vulkan_open(const fx_rhi_device_desc *desc, void **impl, const fx_rhi_backend_vtable **vtable);
 bool fx_rhi__vulkan_loader_available(void);
+/* fx_rhi_hlsl_precompile where the Direct3D backends are built. */
+fx_rhi_result fx_rhi__hlsl_precompile(const fx_rhi_shader_cache *cache, fx_rhi_hlsl_optimization optimization, const char *target, const char *source);
 
 #endif

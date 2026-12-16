@@ -294,6 +294,26 @@ static void hlsl_is_kept_and_found(bool software) {
     for (int i = 0; i < kept.count; i++) free(kept.bytes[i]);
 }
 
+/* Compiled ahead with no device, and found there by Direct3D 11: nothing is
+ * compiled again. */
+static void hlsl_compiled_ahead_is_found(bool software) {
+    memory_cache kept = {0};
+    fx_rhi_shader_cache cache = {.context = &kept, .load = cache_load, .store = cache_store};
+    FX_CHECK(fx_rhi_hlsl_precompile(&cache, FX_RHI_HLSL_FULL, "vs_5_0", hlsl_vertex) == FX_RHI_OK);
+    FX_CHECK(fx_rhi_hlsl_precompile(&cache, FX_RHI_HLSL_FULL, "ps_5_0", hlsl_fragment) == FX_RHI_OK);
+    FX_CHECK(kept.stores == 2 && kept.hits == 0);
+    fx_rhi_device_desc desc = {.backend = FX_RHI_D3D11, .software = software, .shader_cache = &cache};
+    fx_rhi_device *device;
+    if (fx_rhi_device_open(&desc, &device) == FX_RHI_OK) {
+        fx_rhi_shader_desc sd = {.hlsl = {.vertex = hlsl_vertex, .fragment = hlsl_fragment}};
+        fx_rhi_shader shader;
+        FX_CHECK(fx_rhi_create_shader(device, &sd, &shader) == FX_RHI_OK);
+        FX_CHECK(kept.stores == 2 && kept.hits == 2);
+        fx_rhi_device_close(device);
+    }
+    for (int i = 0; i < kept.count; i++) free(kept.bytes[i]);
+}
+
 #if defined(_WIN32)
 /* A window of its own, never shown, for a swap chain: cleared, presented,
  * resized. Borderless, so the client area is the size asked; the window is
@@ -359,6 +379,8 @@ int main(void) {
 #if defined(_WIN32)
     hlsl_is_kept_and_found(false);
     hlsl_is_kept_and_found(true);
+    hlsl_compiled_ahead_is_found(false);
+    hlsl_compiled_ahead_is_found(true);
 #endif
     return fx_test_result("fluxion_rhi on the GPU");
 }

@@ -1,7 +1,8 @@
 /* SPDX-License-Identifier: BSL-1.0 */
 /* The Direct3D backends without a GPU: the readback kernels, the format
- * table, the state numbers, the HLSL cache's key, and caps worked out from
- * what a runtime might say. What draws is in gpu_c.c. */
+ * table, the state numbers, the HLSL cache's key, stages compiled ahead with
+ * no device, and caps worked out from what a runtime might say. What draws is
+ * in gpu_c.c. */
 #include <string.h>
 
 #include "D3D11/fluxion_rhi_d3d11.h"
@@ -98,6 +99,100 @@ static void the_hlsl_key_follows_source_target_and_speed(void) {
     FX_CHECK(!fx_rhi_hlsl_is_dxbc(dxbc, sizeof dxbc));
 }
 
+/* A cache several threads may use at once, as compiling ahead on every core
+ * needs; what it holds stays until the test frees it. */
+enum { LOCKED_CACHE_ROOM = 8 };
+typedef struct locked_cache {
+    SRWLOCK lock;
+    uint8_t keys[LOCKED_CACHE_ROOM][32];
+    uint8_t *bytes[LOCKED_CACHE_ROOM];
+    size_t sizes[LOCKED_CACHE_ROOM];
+    int count, stores;
+} locked_cache;
+
+static bool locked_load(void *context, const uint8_t key[32], const void **bytes, size_t *size) {
+    locked_cache *c = context;
+    bool found = false;
+    AcquireSRWLockShared(&c->lock);
+    for (int i = 0; i < c->count && !found; i++)
+        if (!memcmp(c->keys[i], key, 32)) found = true, *bytes = c->bytes[i], *size = c->sizes[i];
+    ReleaseSRWLockShared(&c->lock);
+    return found;
+}
+
+static void locked_store(void *context, const uint8_t key[32], const void *bytes, size_t size) {
+    locked_cache *c = context;
+    AcquireSRWLockExclusive(&c->lock);
+    if (c->count < LOCKED_CACHE_ROOM && (c->bytes[c->count] = malloc(size))) {
+        memcpy(c->keys[c->count], key, 32);
+        memcpy(c->bytes[c->count], bytes, size);
+        c->sizes[c->count++] = size;
+    }
+    c->stores++;
+    ReleaseSRWLockExclusive(&c->lock);
+}
+
+static void locked_free(locked_cache *c) {
+    for (int i = 0; i < c->count; i++) free(c->bytes[i]);
+}
+
+static const char ahead_vertex[] = "float4 main(uint id : SV_VertexID) : SV_Position { return float4(id, 0, 0, 1); }";
+static const char ahead_pixel[] = "float4 main() : SV_Target { return float4(1, 0, 0, 1); }";
+static const char ahead_other_vertex[] = "float4 main(uint id : SV_VertexID) : SV_Position { return float4(0, id, 0, 1); }";
+static const char ahead_other_pixel[] = "float4 main() : SV_Target { return float4(0, 1, 0, 1); }";
+
+/* Compiled ahead with no device: kept once, under the key a device looks it
+ * up by, as DXBC; a quick compile is a stage of its own; what does not
+ * compile keeps nothing. */
+static void a_stage_compiled_ahead_is_kept_once_under_the_device_key(void) {
+    locked_cache kept = {.lock = SRWLOCK_INIT};
+    fx_rhi_shader_cache cache = {.context = &kept, .load = locked_load, .store = locked_store};
+    fx_rhi_result first = fx_rhi_hlsl_precompile(&cache, FX_RHI_HLSL_FULL, "vs_5_0", ahead_vertex);
+    if (first == FX_RHI_UNSUPPORTED) return; /* no d3dcompiler_47 on this machine */
+    FX_CHECK(first == FX_RHI_OK && kept.stores == 1);
+    FX_CHECK(fx_rhi_hlsl_precompile(&cache, FX_RHI_HLSL_FULL, "vs_5_0", ahead_vertex) == FX_RHI_OK && kept.stores == 1);
+    uint8_t key[32];
+    fx_rhi_hlsl_key(ahead_vertex, sizeof ahead_vertex - 1, "vs_5_0", FX_RHI_HLSL_FULL, key);
+    FX_CHECK(kept.count == 1 && !memcmp(kept.keys[0], key, 32) && fx_rhi_hlsl_is_dxbc(kept.bytes[0], kept.sizes[0]));
+    FX_CHECK(fx_rhi_hlsl_precompile(&cache, FX_RHI_HLSL_FAST_COMPILE, "vs_5_0", ahead_vertex) == FX_RHI_OK && kept.stores == 2);
+    FX_CHECK(fx_rhi_hlsl_precompile(&cache, FX_RHI_HLSL_FULL, "ps_5_0", "this is not hlsl") == FX_RHI_SHADER_FAILED && kept.stores == 2);
+    FX_CHECK(fx_rhi_hlsl_precompile(NULL, FX_RHI_HLSL_FULL, "ps_5_0", ahead_pixel) == FX_RHI_INVALID_ARGUMENT);
+    locked_free(&kept);
+}
+
+typedef struct ahead_job {
+    const fx_rhi_shader_cache *cache;
+    const char *target, *source;
+    fx_rhi_result result;
+} ahead_job;
+
+static DWORD WINAPI compile_ahead(void *argument) {
+    ahead_job *job = argument;
+    job->result = fx_rhi_hlsl_precompile(job->cache, FX_RHI_HLSL_FULL, job->target, job->source);
+    return 0;
+}
+
+static void several_threads_compile_ahead_into_one_cache(void) {
+    enum { JOBS = 4 };
+    locked_cache kept = {.lock = SRWLOCK_INIT};
+    fx_rhi_shader_cache cache = {.context = &kept, .load = locked_load, .store = locked_store};
+    ahead_job jobs[JOBS] = {
+        {&cache, "vs_5_0", ahead_vertex, FX_RHI_FAILED},
+        {&cache, "ps_5_0", ahead_pixel, FX_RHI_FAILED},
+        {&cache, "vs_5_0", ahead_other_vertex, FX_RHI_FAILED},
+        {&cache, "ps_5_0", ahead_other_pixel, FX_RHI_FAILED},
+    };
+    HANDLE threads[JOBS];
+    for (int i = 0; i < JOBS; i++) FX_REQUIRE((threads[i] = CreateThread(NULL, 0, compile_ahead, &jobs[i], 0, NULL)) != NULL);
+    WaitForMultipleObjects(JOBS, threads, TRUE, INFINITE);
+    for (int i = 0; i < JOBS; i++) CloseHandle(threads[i]);
+    if (jobs[0].result != FX_RHI_UNSUPPORTED) {
+        for (int i = 0; i < JOBS; i++) FX_CHECK(jobs[i].result == FX_RHI_OK);
+        FX_CHECK(kept.stores == JOBS && kept.count == JOBS);
+    }
+    locked_free(&kept);
+}
+
 static void caps_are_only_what_the_runtime_said(void) {
     enum { ALL = 0x7FFFFFFF };
     const UINT no_3d = ALL & ~(UINT)D3D11_FORMAT_SUPPORT_TEXTURE3D;
@@ -126,6 +221,8 @@ int main(void) {
     every_format_direct3d_has_has_a_row();
     state_numbers_are_the_sdks();
     the_hlsl_key_follows_source_target_and_speed();
+    a_stage_compiled_ahead_is_kept_once_under_the_device_key();
+    several_threads_compile_ahead_into_one_cache();
     caps_are_only_what_the_runtime_said();
     return fx_test_result("fluxion_rhi Direct3D rules");
 }

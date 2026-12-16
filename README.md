@@ -197,10 +197,16 @@ from a dispatch, a draw and meshlets - so the two keep to one contract.
 Direct3D compiles HLSL at run time with `d3dcompiler_47.dll`, which is slow.
 `fx_rhi_device_desc.shader_cache` keeps each stage's bytecode under a SHA-256
 of its source and target and takes it from there the next time, without
-loading the compiler; Direct3D 11 and 12 read each other's. Where
+loading the compiler; Direct3D 11 and 12 read each other's.
+`fx_rhi_hlsl_precompile` compiles a stage into that cache with no device, as a
+device would and under the same key, from any thread: a program that starts
+with no cache can compile what it will draw on every core at once, rather
+than a stage at a time on the device's thread. Where
 `FX_RHI_FEATURE_PIPELINE_CACHE` says so, Direct3D 12 (a pipeline library) and
 Vulkan (a pipeline cache) keep the driver's compiled pipelines there too,
 under a key of the card and the driver, read at open and written at close.
+From C#, `Device.ShaderCache` is the cache a device was opened with, for what
+compiles its shaders - Fluxion Shader's DXIL, say - to keep them there too.
 
 ## The backends
 

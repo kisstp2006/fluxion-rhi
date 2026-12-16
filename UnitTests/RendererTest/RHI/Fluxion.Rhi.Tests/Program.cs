@@ -113,6 +113,7 @@ static partial class Program
         Layouts();
         Formats();
         AFrame();
+        HlslIsCompiledAhead();
         BeyondDrawingOnEachCard();
         Console.WriteLine($"Fluxion.Rhi: {checks} checks passed");
         return 0;
