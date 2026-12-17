@@ -233,6 +233,7 @@ static fx_rhi_result begin_pass(d3d12_device *d, fx_rhi_device *device, const fx
             w = s->width, h = s->height;
         } else {
             t = texture_native(device, a->texture);
+            tg->states[i] = t->state;
             fx_rhi__d3d12_transition(d, t, D3D12_RESOURCE_STATE_RENDER_TARGET);
             tg->resources[i] = t->resource, tg->textures[i] = t;
             if (!a->mip_level && !a->layer && t->rtv_index >= 0) {
@@ -253,6 +254,7 @@ static fx_rhi_result begin_pass(d3d12_device *d, fx_rhi_device *device, const fx
     const fx_rhi_depth_attachment *depth = &pass->depth;
     if (depth->texture.bits) {
         d3d12_texture *t = texture_native(device, depth->texture);
+        tg->depth_state = t->state;
         fx_rhi__d3d12_transition(d, t, D3D12_RESOURCE_STATE_DEPTH_WRITE);
         tg->depth = t, tg->has_dsv = true;
         if (!depth->mip_level && !depth->layer && t->dsv_index >= 0) {
@@ -276,8 +278,9 @@ static fx_rhi_result begin_pass(d3d12_device *d, fx_rhi_device *device, const fx
     return FX_RHI_OK;
 }
 
-/* Resolves done, then every attachment back where it waits: a texture at
- * rest, a back buffer ready to present. */
+/* Resolves done, then every attachment back where it waits: a texture where
+ * it was before the pass (its rest, or where a barrier of this submit put an
+ * outside one), a back buffer ready to present. */
 void fx_rhi__d3d12_end_target(d3d12_device *d) {
     d3d12_target *tg = &d->target;
     if (!d->in_pass) return;
@@ -285,19 +288,27 @@ void fx_rhi__d3d12_end_target(d3d12_device *d) {
         d3d12_texture *t = tg->textures[i];
         const d3d12_resolve *v = &tg->resolves[i];
         if (v->resource) {
+            D3D12_RESOURCE_STATES was = v->texture ? v->texture->state : D3D12_RESOURCE_STATE_PRESENT;
             fx_rhi__d3d12_transition(d, t, D3D12_RESOURCE_STATE_RESOLVE_SOURCE);
             if (v->texture) fx_rhi__d3d12_transition(d, v->texture, D3D12_RESOURCE_STATE_RESOLVE_DEST);
             else fx_rhi__d3d12_barrier(d, v->resource, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RESOLVE_DEST);
             ID3D12GraphicsCommandList_ResolveSubresource(d->list, v->resource, 0, t->resource, 0, v->format);
-            if (v->texture) fx_rhi__d3d12_transition(d, v->texture, v->texture->rest);
+            if (v->texture) fx_rhi__d3d12_transition(d, v->texture, was);
             else fx_rhi__d3d12_barrier(d, v->resource, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_RESOLVE_DEST, D3D12_RESOURCE_STATE_PRESENT);
         }
-        if (t) fx_rhi__d3d12_transition(d, t, t->rest);
+        if (t) fx_rhi__d3d12_transition(d, t, tg->states[i]);
         else fx_rhi__d3d12_barrier(d, tg->resources[i], D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT);
     }
-    if (tg->depth) fx_rhi__d3d12_transition(d, tg->depth, tg->depth->rest);
+    if (tg->depth) fx_rhi__d3d12_transition(d, tg->depth, tg->depth_state);
     memset(tg, 0, sizeof *tg);
     d->in_pass = false;
+}
+
+/* Every outside texture back in the state it came in, wherever a barrier or
+ * a pass of this submit left it: the end of every submit on the direct
+ * queue, and of one given up. */
+void fx_rhi__d3d12_hand_back(d3d12_device *d) {
+    for (uint32_t i = 0; i < d->outside_count; i++) fx_rhi__d3d12_transition(d, d->outside[i], d->outside[i]->rest);
 }
 
 /* ---- Bindings ----------------------------------------------------------- */
@@ -381,7 +392,7 @@ static void uav_barrier(d3d12_device *d, ID3D12Resource *resource) {
 
 /* A storage resource moved between read and storage access; from storage to
  * storage, its writes seen by what comes after. A texture waits where its
- * access leaves it. */
+ * access leaves it: an outside one until its submit ends, its rest kept. */
 static void barrier(d3d12_device *d, fx_rhi_device *device, const fx_rhi_command *c) {
     uint32_t before = c->u.barrier.before, after = c->u.barrier.after;
     if (c->slot == FX_RHI_BARRIER_ALL) {
@@ -400,8 +411,9 @@ static void barrier(d3d12_device *d, fx_rhi_device *device, const fx_rhi_command
         uav_barrier(d, t->resource);
         return;
     }
-    t->rest = after == FX_RHI_ACCESS_STORAGE ? D3D12_RESOURCE_STATE_UNORDERED_ACCESS : D3D12_SAMPLED;
-    fx_rhi__d3d12_transition(d, t, t->rest);
+    D3D12_RESOURCE_STATES to = after == FX_RHI_ACCESS_STORAGE ? D3D12_RESOURCE_STATE_UNORDERED_ACCESS : D3D12_SAMPLED;
+    if (!t->outside) t->rest = to;
+    fx_rhi__d3d12_transition(d, t, to);
 }
 
 /* ---- Chains of levels --------------------------------------------------- */
@@ -476,13 +488,16 @@ static fx_rhi_result upscale(d3d12_device *d, fx_rhi_device *device, const fx_rh
         fx_rhi__ffx_forget(d->upscaler, output->history);
         output->history = NULL;
     }
+    /* Each back where it was: its rest, or where a barrier of this submit put an outside one. */
+    D3D12_RESOURCE_STATES was[FX_RHI__FFX_IMAGES];
+    for (uint32_t i = 0; i < FX_RHI__FFX_IMAGES; i++) was[i] = textures[i]->state;
     for (uint32_t i = 0; i < FX_RHI__FFX_IMAGES; i++)
         fx_rhi__d3d12_transition(d, textures[i], i == FX_RHI__FFX_OUTPUT ? D3D12_RESOURCE_STATE_UNORDERED_ACCESS : D3D12_SAMPLED);
     fx_rhi__ffx_device told = {d->device, NULL, NULL};
     r = fx_rhi__ffx_upscale(d->upscaler, &told, &output->history, d->list, u, images);
     fx_rhi__d3d12_open_list(d, d->list, true);
     say_again(d);
-    for (uint32_t i = 0; i < FX_RHI__FFX_IMAGES; i++) fx_rhi__d3d12_transition(d, textures[i], textures[i]->rest);
+    for (uint32_t i = 0; i < FX_RHI__FFX_IMAGES; i++) fx_rhi__d3d12_transition(d, textures[i], was[i]);
     return r;
 }
 
@@ -598,8 +613,9 @@ static fx_rhi_result record(d3d12_device *d, fx_rhi_device *device, const fx_rhi
     return r;
 }
 
-/* Into the open list; executed every D3D12_MAX_LISTS submits so a program
- * that never presents or reads back still gets its work done. */
+/* Into the open list, the outside textures handed back after it; executed
+ * every D3D12_MAX_LISTS submits so a program that never presents or reads
+ * back still gets its work done. */
 fx_rhi_result fx_rhi__d3d12_submit(void *impl, fx_rhi_device *device, const fx_rhi_command *commands, size_t count, const fx_rhi_pass_desc *passes) {
     d3d12_device *d = impl;
     fx_rhi_result r = d->recording ? FX_RHI_OK : fx_rhi__d3d12_begin_recording(d);
@@ -608,6 +624,7 @@ fx_rhi_result fx_rhi__d3d12_submit(void *impl, fx_rhi_device *device, const fx_r
         fx_rhi__d3d12_abandon(d);
         return r;
     }
+    fx_rhi__d3d12_hand_back(d);
     return ++d->lists >= D3D12_MAX_LISTS ? fx_rhi__d3d12_execute(d) : FX_RHI_OK;
 }
 

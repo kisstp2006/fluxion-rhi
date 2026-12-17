@@ -32,7 +32,9 @@ FX_RHI_API void fx_rhi_log_write(fx_rhi_log *log, const char *text, size_t lengt
 
 /* What the device keeps per handle; native is the backend's. access is what
  * the last list the device took left a storage resource open to; pending and
- * listed are the core's while it checks a list. */
+ * listed are the core's while it checks a list. An outside texture wraps an
+ * image made outside the device, handed back after every submit, so every
+ * list finds it in READ. */
 typedef struct fx_rhi_buffer_entry {
     void *native;
     fx_rhi_buffer_kind kind;
@@ -50,6 +52,7 @@ typedef struct fx_rhi_texture_entry {
     fx_rhi_format format;
     uint32_t usage;
     uint8_t access, pending;
+    bool outside;
     uint32_t listed;
 } fx_rhi_texture_entry;
 
@@ -160,6 +163,10 @@ typedef struct fx_rhi_backend_vtable {
     bool (*native)(void *impl, fx_rhi_native_device *out);
     int64_t (*native_format)(void *impl, fx_rhi_format format);
     uintptr_t (*texture_native)(void *impl, void *texture);
+    /* May be NULL: no images to wrap. A texture over an image made outside the
+     * device, its description resolved as create_texture's is; destroy_texture
+     * leaves the image and drops only what the wrap took. */
+    fx_rhi_result (*wrap_texture)(void *impl, const fx_rhi_outside_texture_desc *desc, void **native);
 } fx_rhi_backend_vtable;
 
 struct fx_rhi_opener {

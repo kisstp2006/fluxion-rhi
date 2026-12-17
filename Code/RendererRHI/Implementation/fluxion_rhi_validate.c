@@ -436,7 +436,10 @@ static FX_NOINLINE fx_rhi_result beyond_drawing(fx_rhi_device *device, size_t at
             if (!t) REFUSE_AT("barrier: the texture is not alive");
             if (!(t->usage & FX_RHI_USAGE_STORAGE)) REFUSE_AT("barrier: the texture was not made with FX_RHI_USAGE_STORAGE, so nothing writes it");
             c->u.barrier.before = texture_access(device, t);
-            moved = move_access(device, &t->access, &t->pending, &t->listed, (uint8_t)after);
+            /* An outside texture is handed back in READ after every submit:
+             * what a barrier opens it to holds for this list alone. */
+            if (t->outside) t->listed = device->list_number, t->pending = (uint8_t)after, moved = true;
+            else moved = move_access(device, &t->access, &t->pending, &t->listed, (uint8_t)after);
             let_go(&state->dispatches, c->handle, after, true);
         } else REFUSE_AT("barrier: on a buffer, a texture or everything");
         if (!moved) return fx_rhi__refuse(device, FX_RHI_OUT_OF_MEMORY, at, "barrier: out of memory");

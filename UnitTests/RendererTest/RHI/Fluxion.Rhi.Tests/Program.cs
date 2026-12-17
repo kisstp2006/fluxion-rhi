@@ -32,6 +32,7 @@ static partial class Program
         Check(Unsafe.SizeOf<SamplerDesc>() == 48 && Unsafe.SizeOf<SurfaceDesc>() == 48 && Unsafe.SizeOf<Timings>() == 264, "samplers, surfaces, timings");
         Check(Unsafe.SizeOf<DrawIndexedArguments>() == 20 && Unsafe.SizeOf<DispatchArguments>() == 12, "indirect arguments");
         Check(Unsafe.SizeOf<UpscaleDesc>() == 80, "an upscale's description");
+        Check(Unsafe.SizeOf<OutsideTextureDesc>() == 96, "an outside texture's description");
     }
 
     static void Formats()

@@ -102,6 +102,20 @@ public unsafe struct TextureDesc
     internal byte* Label;
 }
 
+/// <summary>What an image made outside the device is in between the device's submits: the state it arrives in, and the
+/// state every submit that touched it leaves it in, whatever barriers moved it to on the way.</summary>
+public enum OutsideState { RenderTarget, DepthWrite, Sampled }
+
+/// <summary>An image made outside the device, such as an XR runtime's swapchain image, for <see cref="Device.Wrap"/>.</summary>
+public struct OutsideTextureDesc
+{
+    /// <summary>An ID3D11Texture2D*, an ID3D12Resource* or a VkImage, made on the same device.</summary>
+    public nint Image;
+    /// <summary>D2 or D2Array, one level, no data; usage no more than the image was made with.</summary>
+    public TextureDesc Texture;
+    public OutsideState State;
+}
+
 public struct TextureInfo
 {
     public Dimension Dimension;

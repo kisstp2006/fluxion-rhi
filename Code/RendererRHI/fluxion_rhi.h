@@ -744,6 +744,40 @@ FX_RHI_API fx_rhi_result fx_rhi_texture_info_of(fx_rhi_device *device, fx_rhi_te
  * borrowed and good until the texture is destroyed; 0 for a handle that is not alive, and on every other backend. */
 FX_RHI_API uintptr_t fx_rhi_texture_native(fx_rhi_device *device, fx_rhi_texture texture);
 
+/* What an image made outside the device is in between the device's submits:
+ * the state it arrives in, and the state every submit that touched it leaves
+ * it in, whatever barriers moved it to on the way. A texture the device made
+ * rests in one of them too, so its image can be wrapped as well: SAMPLED with
+ * FX_RHI_USAGE_SAMPLED, RENDER_TARGET when multisampled, and DEPTH_WRITE a
+ * depth texture without FX_RHI_USAGE_SAMPLED. */
+typedef enum fx_rhi_outside_state {
+    FX_RHI_OUTSIDE_RENDER_TARGET = 0, /* D3D12 RENDER_TARGET; Vulkan COLOR_ATTACHMENT_OPTIMAL */
+    FX_RHI_OUTSIDE_DEPTH_WRITE,       /* D3D12 DEPTH_WRITE; Vulkan DEPTH_STENCIL_ATTACHMENT_OPTIMAL */
+    FX_RHI_OUTSIDE_SAMPLED,           /* D3D12 PIXEL|NON_PIXEL_SHADER_RESOURCE; Vulkan SHADER_READ_ONLY_OPTIMAL */
+} fx_rhi_outside_state;
+
+typedef struct fx_rhi_outside_texture_desc {
+    uintptr_t image;             /* ID3D11Texture2D*, ID3D12Resource*, VkImage, made on this device */
+    fx_rhi_texture_desc texture; /* D2 or D2_ARRAY, one level, no data; usage no more than the image was made with */
+    fx_rhi_outside_state state;
+} fx_rhi_outside_texture_desc;   /* 96 bytes */
+
+/* A texture over an image made outside the device, such as an XR runtime's
+ * swapchain image: drawn into, copied, sampled and written as the device's
+ * own, with views for the description's format and usage. The image is
+ * never the texture's: destroying the texture, or closing the device, leaves
+ * it, and on Direct3D drops only the reference the texture took. It is in
+ * the state the description says between submits: a barrier moves it for the
+ * rest of its submit, and every submit ends by handing it back. Since every
+ * submit hands it back, each list finds it in FX_RHI_ACCESS_READ. Refused
+ * with INVALID_ARGUMENT for no image, data, more than one level, a dimension
+ * other than D2 and D2_ARRAY, DEPTH_WRITE for a colour format or
+ * RENDER_TARGET for a depth one, and on Direct3D an image whose width,
+ * height, layers or samples are not the description's or that has more than
+ * one level; as fx_rhi_create_texture refuses the description; UNSUPPORTED
+ * on NONE, GL, GLES and WebGL, which have no images. */
+FX_RHI_API fx_rhi_result fx_rhi_wrap_texture(fx_rhi_device *device, const fx_rhi_outside_texture_desc *desc, fx_rhi_texture *out);
+
 FX_RHI_API fx_rhi_result fx_rhi_create_sampler(fx_rhi_device *device, const fx_rhi_sampler_desc *desc, fx_rhi_sampler *out);
 FX_RHI_API void fx_rhi_destroy_sampler(fx_rhi_device *device, fx_rhi_sampler sampler);
 /* Compiles and links; on failure the driver's log is the diagnostics. */

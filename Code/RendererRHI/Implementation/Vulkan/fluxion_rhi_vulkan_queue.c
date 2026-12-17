@@ -169,11 +169,13 @@ fx_rhi_result fx_rhi__vk_finish(vkr_device *d) {
 fx_rhi_result fx_rhi__vk_flush(vkr_device *d) { return d->recording ? fx_rhi__vk_finish(d) : FX_RHI_OK; }
 
 /* A submit that failed part-way: its pass ended (every texture back where it
- * waits) and what was recorded handed over, so every acquired image is
- * waited for and the next recording starts clean. */
+ * waits), its outside textures handed back, and what was recorded handed
+ * over, so every acquired image is waited for and the next recording starts
+ * clean. */
 void fx_rhi__vk_abandon(vkr_device *d) {
     if (!d->recording) return;
     fx_rhi__vk_end_pass(d);
+    fx_rhi__vk_hand_back(d);
     fx_rhi__vk_finish(d);
 }
 

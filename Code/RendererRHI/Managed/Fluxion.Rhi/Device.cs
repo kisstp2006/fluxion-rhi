@@ -191,6 +191,18 @@ public sealed unsafe class Device : IDisposable
         return info;
     }
 
+    /// <summary>A texture over an image made outside the device, such as an XR runtime's swapchain image: drawn into,
+    /// copied and sampled as the device's own, and handed back after every submit in the state it came in. Destroying
+    /// it, or the device, leaves the image.</summary>
+    public Texture Wrap(OutsideTextureDesc desc, string? label = null)
+    {
+        using var arena = new Utf8Arena();
+        desc.Texture.Label = arena.Add(label);
+        Texture out_;
+        Check(Interop.fx_rhi_wrap_texture(Live, &desc, &out_));
+        return out_;
+    }
+
     public void Destroy(Texture texture) => Interop.fx_rhi_destroy_texture(Live, texture);
 
     // --- Samplers, shaders and pipelines -------------------------------------

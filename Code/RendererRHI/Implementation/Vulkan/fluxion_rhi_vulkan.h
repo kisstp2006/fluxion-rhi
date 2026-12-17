@@ -118,7 +118,9 @@ typedef struct vkr_texture {
     VkFormat vk_format;
     VkImageAspectFlags aspect;
     bool volume, is_depth;
-    VkImageLayout rest;        /* where it waits between commands */
+    bool outside;              /* an image made outside the device: neither the image nor any memory is the texture's */
+    VkImageLayout rest;        /* where it waits between submits; an outside one's is where it came in, never moved */
+    VkImageLayout layout;      /* where it waits between commands: rest, or where a barrier of this submit put an outside one */
     vkr_target *targets;
     uint32_t target_count, target_capacity;
     fx_rhi__ffx_history *history; /* an upscale's output's frames before, once it has been one */
@@ -294,6 +296,8 @@ typedef struct vkr_device {
     vkr_compute compute;
     vkr_grave *graves;
     uint32_t grave_count, grave_capacity;
+    vkr_texture **outside;     /* the outside textures, handed back at the end of every submit */
+    uint32_t outside_count, outside_capacity;
 
     VkDescriptorSetLayout layouts[VKR_SETS];
     VkPipelineLayout layout;
@@ -392,6 +396,7 @@ void fx_rhi__vk_free_texture(vkr_device *d, vkr_texture *t);
 void fx_rhi__vk_free_pipeline(vkr_device *d, vkr_pipeline *p);
 void fx_rhi__vk_generate_mips(vkr_device *d, vkr_texture *t);
 void fx_rhi__vk_end_pass(vkr_device *d);
+void fx_rhi__vk_hand_back(vkr_device *d);
 /* The swap chain's image for the frame, acquired the first time a pass asks. */
 fx_rhi_result fx_rhi__vk_acquire(vkr_device *d, vkr_surface *s, VkSemaphore signal, bool *acquired);
 void fx_rhi__vk_save_pipeline_cache(vkr_device *d);
@@ -409,6 +414,7 @@ bool fx_rhi__vk_take_later(void *impl, void *pending, void *out, size_t size);
 void fx_rhi__vk_drop_later(void *impl, void *pending);
 fx_rhi_result fx_rhi__vk_create_texture(void *impl, const fx_rhi_texture_desc *desc, void **native);
 void fx_rhi__vk_destroy_texture(void *impl, void *native);
+fx_rhi_result fx_rhi__vk_wrap_texture(void *impl, const fx_rhi_outside_texture_desc *desc, void **native);
 fx_rhi_result fx_rhi__vk_write_texture(void *impl, void *native, const fx_rhi_texture_entry *entry, const fx_rhi_texture_region *region, const void *bytes,
                                        size_t row_pitch, size_t slice_pitch);
 fx_rhi_result fx_rhi__vk_read_texture(void *impl, void *native, const fx_rhi_texture_entry *entry, fx_rhi_subresource sub, void *out);

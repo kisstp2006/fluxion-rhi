@@ -306,6 +306,40 @@ fx_rhi_result fx_rhi__d3d11_create_texture(void *impl, const fx_rhi_texture_desc
     return FX_RHI_OK;
 }
 
+/* An image made outside the device, once it is found the shape described:
+ * the texture takes a reference of its own, which destroying it drops, and
+ * makes its views as a texture of its own would. */
+fx_rhi_result fx_rhi__d3d11_wrap_texture(void *impl, const fx_rhi_outside_texture_desc *desc, void **native) {
+    d3d11_device *d = impl;
+    const fx_rhi_texture_desc *shape = &desc->texture;
+    const fx_rhi_d3d_format *n = fx_rhi_d3d_format_of(shape->format);
+    if (!n) return FX_RHI_UNSUPPORTED;
+    ID3D11Resource *resource = (ID3D11Resource *)desc->image;
+    D3D11_RESOURCE_DIMENSION kind;
+    ID3D11Resource_GetType(resource, &kind);
+    if (kind != D3D11_RESOURCE_DIMENSION_TEXTURE2D) return FX_RHI_INVALID_ARGUMENT;
+    D3D11_TEXTURE2D_DESC td;
+    ID3D11Texture2D_GetDesc((ID3D11Texture2D *)resource, &td);
+    if (td.Width != shape->width || td.Height != shape->height || td.ArraySize != shape->depth_or_layers || td.SampleDesc.Count != shape->samples ||
+        td.MipLevels != 1)
+        return FX_RHI_INVALID_ARGUMENT;
+
+    d3d11_texture *t = calloc(1, sizeof *t);
+    if (!t) return FX_RHI_OUT_OF_MEMORY;
+    *t = (d3d11_texture){
+        .resource = resource, .dimension = shape->dimension, .width = shape->width, .height = shape->height,
+        .depth_or_layers = shape->depth_or_layers, .mip_levels = 1, .samples = shape->samples, .format = shape->format, .native = n,
+    };
+    ID3D11Resource_AddRef(resource);
+    HRESULT hr = (shape->usage & FX_RHI_USAGE_SAMPLED) && shape->samples == 1 ? make_srv(d, t) : S_OK;
+    if (FAILED(hr)) {
+        destroy(t);
+        return hr == E_OUTOFMEMORY ? FX_RHI_OUT_OF_MEMORY : FX_RHI_FAILED;
+    }
+    *native = t;
+    return FX_RHI_OK;
+}
+
 /* A view of one level of one layer, face or slice for a pass to draw into,
  * made the first time a pass names it and kept. */
 fx_rhi_result fx_rhi__d3d11_target_view(d3d11_device *d, d3d11_texture *t, uint32_t mip, uint32_t layer, ID3D11View **out) {

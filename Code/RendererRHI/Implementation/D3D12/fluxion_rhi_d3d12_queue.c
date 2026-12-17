@@ -150,11 +150,13 @@ void fx_rhi__d3d12_transition(d3d12_device *d, d3d12_texture *t, D3D12_RESOURCE_
     t->state = to;
 }
 
-/* A submit that failed part-way: its pass ended, what was recorded executed,
- * so the states kept here stay true and the list is closed for its Reset. */
+/* A submit that failed part-way: its pass ended, its outside textures handed
+ * back, what was recorded executed, so the states kept here stay true and the
+ * list is closed for its Reset. */
 void fx_rhi__d3d12_abandon(d3d12_device *d) {
     if (!d->recording) return;
     fx_rhi__d3d12_end_target(d);
+    fx_rhi__d3d12_hand_back(d);
     fx_rhi__d3d12_execute(d);
 }
 

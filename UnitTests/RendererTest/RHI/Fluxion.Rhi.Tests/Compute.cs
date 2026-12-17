@@ -620,6 +620,25 @@ static unsafe partial class Program
         Check(again.Native!.Value.AdapterLuid == luid, "the LUID opens the same card");
     }
 
+    /// <summary>A target's own image wrapped as a second texture: cleared through the wrapper, read back through the owner.</summary>
+    static void AWrappedImageIsDrawnInto(Device device, CommandList list)
+    {
+        Texture target = Target(device);
+        var shape = new TextureDesc { Width = Side, Height = Side, Format = Format.Rgba8Unorm, Usage = Usage.RenderTarget | Usage.Sampled };
+        Texture wrapped = device.Wrap(new OutsideTextureDesc { Image = device.NativeOf(target), Texture = shape, State = OutsideState.Sampled }, "wrapped");
+        PassDesc pass = PassDesc.To(wrapped);
+        pass.Colors[0].ClearColor = new Color4(1, 0, 1, 1);
+        list.Clear();
+        list.BeginPass(pass);
+        list.EndPass();
+        device.Submit(list);
+        device.Destroy(wrapped);
+        device.ReadTexture(target, pixels);
+        ReadOnlySpan<byte> centre = Pixel(Side / 2, Side / 2);
+        Check(centre[0] == White && centre[1] == 0 && centre[2] == White && centre[3] == White, "a wrapped image is drawn into");
+        device.Destroy(target);
+    }
+
     static void BeyondDrawingOnEachCard()
     {
         string[] names = ["compute", "graphics-storage", "indirect", "indirect-count", "mesh", "bindless", "async-compute", "pipeline-cache", "hdr"];
@@ -636,6 +655,7 @@ static unsafe partial class Program
                     if (Has(device, (Features)((uint)Features.Compute << bit))) Console.Write(" " + names[bit]);
                 Console.WriteLine();
                 TheDeviceNamesItsHandles(device, backend);
+                AWrappedImageIsDrawnInto(device, list);
                 if (!Has(device, Features.Compute))
                 {
                     device.Dispose();

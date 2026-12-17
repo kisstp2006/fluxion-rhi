@@ -296,6 +296,7 @@ static void close_device(void *impl) {
         d->vk.destroyDevice(d->device, NULL);
     }
     free(d->graves);
+    free(d->outside);
     if (d->instance) d->in.destroyInstance(d->instance, NULL);
     if (d->loader.library) fx_vk_close(&d->loader);
     free(d);
@@ -344,6 +345,7 @@ static const fx_rhi_backend_vtable vtable = {
     .native = native,
     .native_format = native_format,
     .texture_native = texture_native,
+    .wrap_texture = fx_rhi__vk_wrap_texture,
 };
 
 /* ---- Opening ------------------------------------------------------------ */

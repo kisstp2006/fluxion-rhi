@@ -173,6 +173,7 @@ typedef struct d3d12_texture {
     DXGI_FORMAT view;            /* what its views and copies say: colour, or depth's own */
     bool volume, arrayed;        /* arrayed: an array or a cube */
     bool readable;               /* a depth texture sampled too */
+    bool outside;                /* an image made outside the device: its rest is the state it came in, never moved */
     uint32_t srv_index;
     D3D12_CPU_DESCRIPTOR_HANDLE srv;
     int32_t rtv_index, dsv_index; /* -1: none */
@@ -229,6 +230,7 @@ typedef struct d3d12_target {
     bool has_dsv;
     D3D12_CPU_DESCRIPTOR_HANDLE dsv;
     d3d12_texture *depth;
+    D3D12_RESOURCE_STATES states[FX_RHI_MAX_COLOR_ATTACHMENTS], depth_state; /* where each texture was before, and goes back to */
     uint32_t width, height;
 } d3d12_target;
 
@@ -305,6 +307,8 @@ typedef struct d3d12_device {
     uint32_t grave_count, grave_capacity;
     d3d12_buffer **used;         /* bound by the submit being recorded */
     uint32_t used_count, used_capacity;
+    d3d12_texture **outside;     /* the outside textures, handed back at the end of every submit */
+    uint32_t outside_count, outside_capacity;
     uint32_t lists;
     bool recording, debug;
     char renderer[128];
@@ -409,6 +413,7 @@ fx_rhi_result fx_rhi__d3d12_land(d3d12_device *d, uint64_t size);
 
 /* Across the other files. */
 void fx_rhi__d3d12_end_target(d3d12_device *d);
+void fx_rhi__d3d12_hand_back(d3d12_device *d);
 void fx_rhi__d3d12_write_rtv(d3d12_device *d, const d3d12_texture *t, uint32_t mip, uint32_t layer, D3D12_CPU_DESCRIPTOR_HANDLE at);
 void fx_rhi__d3d12_write_dsv(d3d12_device *d, const d3d12_texture *t, uint32_t mip, uint32_t layer, D3D12_CPU_DESCRIPTOR_HANDLE at);
 void fx_rhi__d3d12_use(d3d12_device *d, d3d12_buffer *b);
@@ -439,6 +444,7 @@ bool fx_rhi__d3d12_take_later(void *impl, void *pending, void *out, size_t size)
 void fx_rhi__d3d12_drop_later(void *impl, void *pending);
 fx_rhi_result fx_rhi__d3d12_create_texture(void *impl, const fx_rhi_texture_desc *desc, void **native);
 void fx_rhi__d3d12_destroy_texture(void *impl, void *native);
+fx_rhi_result fx_rhi__d3d12_wrap_texture(void *impl, const fx_rhi_outside_texture_desc *desc, void **native);
 fx_rhi_result fx_rhi__d3d12_write_texture(void *impl, void *native, const fx_rhi_texture_entry *entry, const fx_rhi_texture_region *region,
                                           const void *bytes, size_t row_pitch, size_t slice_pitch);
 fx_rhi_result fx_rhi__d3d12_read_texture(void *impl, void *native, const fx_rhi_texture_entry *entry, fx_rhi_subresource sub, void *out);

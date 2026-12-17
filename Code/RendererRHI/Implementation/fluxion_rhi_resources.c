@@ -116,10 +116,11 @@ fx_rhi_result fx_rhi_update_buffer(fx_rhi_device *device, fx_rhi_buffer buffer, 
 
 static uint32_t max_u32(uint32_t a, uint32_t b) { return a > b ? a : b; }
 
-fx_rhi_result fx_rhi_create_texture(fx_rhi_device *device, const fx_rhi_texture_desc *in, fx_rhi_texture *out) {
-    out->bits = 0;
+/* A texture's description resolved in place, as a backend is handed it, or
+ * refused: a wrapped image's is checked as a made texture's. */
+static fx_rhi_result resolve_texture(fx_rhi_device *device, fx_rhi_texture_desc *resolved) {
     const fx_rhi_limits *limits = &device->caps.limits;
-    fx_rhi_texture_desc desc = *in;
+    fx_rhi_texture_desc desc = *resolved;
     if (!desc.usage) desc.usage = FX_RHI_USAGE_SAMPLED;
     if (!desc.samples) desc.samples = 1;
     if (!desc.depth_or_layers) desc.depth_or_layers = 1;
@@ -202,19 +203,49 @@ fx_rhi_result fx_rhi_create_texture(fx_rhi_device *device, const fx_rhi_texture_
         if (desc.data_size < needed) return FX_RHI_REFUSE(device, "create_texture: fewer bytes than the size and pitch need");
         desc.row_pitch = pitch;
     }
+    *resolved = desc;
+    return FX_RHI_OK;
+}
 
-    fx_rhi_texture_entry entry = {0};
-    fx_rhi_result r = device->vt->create_texture(device->impl, &desc, &entry.native);
-    if (r) return r;
-    entry.dimension = desc.dimension;
-    entry.width = desc.width;
-    entry.height = desc.height;
-    entry.depth_or_layers = desc.depth_or_layers;
-    entry.mip_levels = desc.mip_levels;
-    entry.samples = desc.samples;
-    entry.format = desc.format;
-    entry.usage = desc.usage;
+/* The backend's texture of a resolved description, kept under a handle. */
+static fx_rhi_result keep_texture(fx_rhi_device *device, const fx_rhi_texture_desc *desc, void *native, bool outside, fx_rhi_texture *out) {
+    fx_rhi_texture_entry entry = {.native = native, .dimension = desc->dimension, .width = desc->width, .height = desc->height,
+                                  .depth_or_layers = desc->depth_or_layers, .mip_levels = desc->mip_levels, .samples = desc->samples,
+                                  .format = desc->format, .usage = desc->usage, .outside = outside};
     return keep(device, &device->textures, &entry, device->vt->destroy_texture, &out->bits);
+}
+
+fx_rhi_result fx_rhi_create_texture(fx_rhi_device *device, const fx_rhi_texture_desc *in, fx_rhi_texture *out) {
+    out->bits = 0;
+    fx_rhi_texture_desc desc = *in;
+    fx_rhi_result r = resolve_texture(device, &desc);
+    if (r) return r;
+    void *native = NULL;
+    if ((r = device->vt->create_texture(device->impl, &desc, &native))) return r;
+    return keep_texture(device, &desc, native, false, out);
+}
+
+fx_rhi_result fx_rhi_wrap_texture(fx_rhi_device *device, const fx_rhi_outside_texture_desc *in, fx_rhi_texture *out) {
+    out->bits = 0;
+    fx_rhi_outside_texture_desc desc = *in;
+    fx_rhi_texture_desc *shape = &desc.texture;
+    if (!desc.image) return FX_RHI_REFUSE(device, "wrap_texture: no image");
+    if (shape->data) return FX_RHI_REFUSE(device, "wrap_texture: an outside image holds what it holds - it takes no data");
+    if (shape->mip_levels > 1) return FX_RHI_REFUSE(device, "wrap_texture: an outside image has one mip level");
+    if (shape->dimension != FX_RHI_D2 && shape->dimension != FX_RHI_D2_ARRAY) return FX_RHI_REFUSE(device, "wrap_texture: an outside image is D2 or D2_ARRAY");
+    if ((unsigned)desc.state > FX_RHI_OUTSIDE_SAMPLED) return FX_RHI_REFUSE(device, "wrap_texture: no such state");
+    fx_rhi_result r = resolve_texture(device, shape);
+    if (r) return r;
+    bool depth = fx_rhi_format_describe(shape->format)->depth;
+    if (desc.state == (depth ? FX_RHI_OUTSIDE_RENDER_TARGET : FX_RHI_OUTSIDE_DEPTH_WRITE))
+        return FX_RHI_REFUSE(device, "wrap_texture: a depth image rests in DEPTH_WRITE or SAMPLED, a colour one in RENDER_TARGET or SAMPLED");
+    if (!device->vt->wrap_texture) return FX_RHI_LACKS(device, "wrap_texture: this device has no images to wrap");
+    void *native = NULL;
+    r = device->vt->wrap_texture(device->impl, &desc, &native);
+    if (r == FX_RHI_INVALID_ARGUMENT)
+        return FX_RHI_REFUSE(device, "wrap_texture: the image is not the shape described - its width, height, layers, samples or levels differ");
+    if (r) return r;
+    return keep_texture(device, shape, native, true, out);
 }
 
 void fx_rhi_destroy_texture(fx_rhi_device *device, fx_rhi_texture texture) {

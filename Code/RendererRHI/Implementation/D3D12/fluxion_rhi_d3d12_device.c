@@ -210,6 +210,7 @@ static void close_device(void *impl) {
         if (d->graves[i].what) IUnknown_Release(d->graves[i].what);
     free(d->graves);
     free(d->used);
+    free(d->outside);
     for (uint32_t i = 0; i < D3D12_SLOTS; i++) {
         D3D12_RELEASE(d->slots[i].allocator);
         D3D12_RELEASE(d->slots[i].arena);
@@ -354,6 +355,7 @@ static const fx_rhi_backend_vtable vtable = {
     .native = native,
     .native_format = native_format,
     .texture_native = texture_native,
+    .wrap_texture = fx_rhi__d3d12_wrap_texture,
 };
 
 /* The card its LUID names, else the fastest where a machine has two, or WARP;

@@ -235,6 +235,7 @@ static const fx_rhi_backend_vtable vtable = {
     .native = native,
     .native_format = native_format,
     .texture_native = texture_native,
+    .wrap_texture = fx_rhi__d3d11_wrap_texture,
 };
 
 fx_rhi_result fx_rhi__d3d11_open(const fx_rhi_device_desc *desc, void **impl, const fx_rhi_backend_vtable **out) {

@@ -258,13 +258,24 @@ void fx_rhi__vk_free_texture(vkr_device *d, vkr_texture *t) {
     free(t->storage_views);
     if (t->read_view != t->view) d->vk.destroyImageView(d->device, t->read_view, NULL);
     if (t->view) d->vk.destroyImageView(d->device, t->view, NULL);
-    if (t->image) d->vk.destroyImage(d->device, t->image, NULL);
+    if (t->image && !t->outside) d->vk.destroyImage(d->device, t->image, NULL);
     if (t->memory) d->vk.freeMemory(d->device, t->memory, NULL);
     free(t->targets);
     free(t);
 }
 
-void fx_rhi__vk_destroy_texture(void *impl, void *native) { fx_rhi__vk_bury(impl, (vkr_grave){.kind = VKR_GRAVE_TEXTURE, .u.texture = native}); }
+/* Off the outside list at once, so no submit hands it back any more; its
+ * views go once the GPU is done with them. */
+void fx_rhi__vk_destroy_texture(void *impl, void *native) {
+    vkr_device *d = impl;
+    vkr_texture *t = native;
+    for (uint32_t i = 0; t->outside && i < d->outside_count; i++)
+        if (d->outside[i] == t) {
+            d->outside[i] = d->outside[--d->outside_count];
+            break;
+        }
+    fx_rhi__vk_bury(d, (vkr_grave){.kind = VKR_GRAVE_TEXTURE, .u.texture = t});
+}
 
 /* The part of a texture a level of the region covers: its layers, or the
  * whole of a volume's level. */
@@ -289,14 +300,14 @@ static fx_rhi_result write_region(vkr_device *d, vkr_texture *t, const fx_rhi_te
             for (uint32_t y = 0; y < rows; y++) memcpy(mapped + z * slice + y * row_bytes, bytes + z * slice_pitch + y * row_pitch, row_bytes);
     VkImageSubresourceRange range = level_range(t, g->mip, g->z, depth);
     vkr_barriers b = {0};
-    fx_rhi__vk_move(&b, t->image, range, t->rest, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, false);
+    fx_rhi__vk_move(&b, t->image, range, t->layout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, false);
     fx_rhi__vk_barrier(d, &b);
     VkBufferImageCopy copy = {
         at, 0, 0, {t->aspect, g->mip, range.baseArrayLayer, range.layerCount}, {(int32_t)g->x, (int32_t)g->y, t->volume ? (int32_t)g->z : 0},
         {g->width, g->height, t->volume ? depth : 1},
     };
     d->vk.cmdCopyBufferToImage(d->cmd, from, t->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
-    fx_rhi__vk_move(&b, t->image, range, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, t->rest, false);
+    fx_rhi__vk_move(&b, t->image, range, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, t->layout, false);
     fx_rhi__vk_barrier(d, &b);
     d->has_work = true;
     return FX_RHI_OK;
@@ -342,6 +353,7 @@ fx_rhi_result fx_rhi__vk_create_texture(void *impl, const fx_rhi_texture_desc *d
             return FX_RHI_OUT_OF_MEMORY;
         }
     }
+    t->layout = t->rest;
     VkImageCreateFlags flags = (desc->dimension == FX_RHI_CUBE ? VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT : 0) |
                                (volume && drawn ? VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT : 0);
     VkImageCreateInfo ii = {
@@ -388,6 +400,53 @@ fx_rhi_result fx_rhi__vk_create_texture(void *impl, const fx_rhi_texture_desc *d
     return FX_RHI_OK;
 }
 
+/* An image made outside the device, which Vulkan cannot be asked the shape
+ * of: views for the description as a texture of its own has, waiting where
+ * the description says, and listed for the hand-back each submit ends with;
+ * the list grows here, never in a submit. */
+fx_rhi_result fx_rhi__vk_wrap_texture(void *impl, const fx_rhi_outside_texture_desc *desc, void **native) {
+    static const VkImageLayout rests[] = {VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                                          VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    vkr_device *d = impl;
+    const fx_rhi_texture_desc *shape = &desc->texture;
+    VkFormat format = fx_rhi__vk_format(shape->format);
+    if (!format) return FX_RHI_UNSUPPORTED;
+    if (d->outside_count == d->outside_capacity) {
+        uint32_t capacity = d->outside_capacity ? d->outside_capacity * 2 : 4;
+        vkr_texture **grown = realloc(d->outside, capacity * sizeof *grown);
+        if (!grown) return FX_RHI_OUT_OF_MEMORY;
+        d->outside = grown, d->outside_capacity = capacity;
+    }
+
+    bool depth = fx_rhi_format_describe(shape->format)->depth, sampled = shape->usage & FX_RHI_USAGE_SAMPLED;
+    vkr_texture *t = calloc(1, sizeof *t);
+    if (!t) return FX_RHI_OUT_OF_MEMORY;
+    *t = (vkr_texture){
+        .image = (VkImage)desc->image, .dimension = shape->dimension, .width = shape->width, .height = shape->height, .depth = 1,
+        .layers = shape->depth_or_layers, .mip_levels = 1, .samples = shape->samples, .format = shape->format, .vk_format = format,
+        .aspect = aspect_of(shape->format), .is_depth = depth, .outside = true, .rest = rests[desc->state], .layout = rests[desc->state],
+    };
+    if ((shape->usage & FX_RHI_USAGE_STORAGE) && !(t->storage_views = calloc(1, sizeof *t->storage_views))) {
+        free(t);
+        return FX_RHI_OUT_OF_MEMORY;
+    }
+    VkImageViewType type = shape->dimension == FX_RHI_D2_ARRAY ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D;
+    fx_rhi_result r = make_view(d, t, type, vkr_range(t->aspect, 0, 1, 0, t->layers), &t->view);
+    t->read_view = t->view;
+    if (!r && depth && sampled && (t->aspect & VK_IMAGE_ASPECT_STENCIL_BIT)) {
+        VkImageView alone;
+        r = make_view(d, t, type, vkr_range(VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, t->layers), &alone);
+        if (!r) t->read_view = alone;
+    }
+    if (r) {
+        fx_rhi__vk_bury(d, (vkr_grave){.kind = VKR_GRAVE_TEXTURE, .u.texture = t});
+        return r;
+    }
+    d->outside[d->outside_count++] = t;
+    *native = t;
+    return FX_RHI_OK;
+}
+
 /* Copied into the kept landing buffer, handed over and waited for (a
  * readback waits by what it is), turned into RGBA8. */
 fx_rhi_result fx_rhi__vk_read_texture(void *impl, void *native, const fx_rhi_texture_entry *entry, fx_rhi_subresource sub, void *out) {
@@ -402,11 +461,11 @@ fx_rhi_result fx_rhi__vk_read_texture(void *impl, void *native, const fx_rhi_tex
     if ((r = fx_rhi__vk_land(d, size)) || (r = fx_rhi__vk_ensure(d))) return r;
     VkImageSubresourceRange range = level_range(t, sub.mip, sub.layer, 1);
     vkr_barriers b = {0};
-    fx_rhi__vk_move(&b, t->image, range, t->rest, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, false);
+    fx_rhi__vk_move(&b, t->image, range, t->layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, false);
     fx_rhi__vk_barrier(d, &b);
     VkBufferImageCopy copy = {0, 0, 0, {t->aspect, sub.mip, range.baseArrayLayer, 1}, {0, 0, t->volume ? (int32_t)sub.layer : 0}, {w, h, 1}};
     d->vk.cmdCopyImageToBuffer(d->cmd, t->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, d->landing.buffer, 1, &copy);
-    fx_rhi__vk_move(&b, t->image, range, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, t->rest, false);
+    fx_rhi__vk_move(&b, t->image, range, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, t->layout, false);
     fx_rhi__vk_barrier(d, &b);
     VkBufferMemoryBarrier to_host = {VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER, NULL, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT,
                                      VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, d->landing.buffer, 0, VK_WHOLE_SIZE};
@@ -422,8 +481,8 @@ fx_rhi_result fx_rhi__vk_read_texture(void *impl, void *native, const fx_rhi_tex
 void fx_rhi__vk_generate_mips(vkr_device *d, vkr_texture *t) {
     vkr_barriers b = {0};
     uint32_t n = t->mip_levels;
-    fx_rhi__vk_move(&b, t->image, vkr_range(t->aspect, 0, 1, 0, t->layers), t->rest, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, false);
-    fx_rhi__vk_move(&b, t->image, vkr_range(t->aspect, 1, n - 1, 0, t->layers), t->rest, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, true);
+    fx_rhi__vk_move(&b, t->image, vkr_range(t->aspect, 0, 1, 0, t->layers), t->layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, false);
+    fx_rhi__vk_move(&b, t->image, vkr_range(t->aspect, 1, n - 1, 0, t->layers), t->layout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, true);
     fx_rhi__vk_barrier(d, &b);
     for (uint32_t level = 1; level < n; level++) {
         VkImageBlit blit = {
@@ -439,8 +498,8 @@ void fx_rhi__vk_generate_mips(vkr_device *d, vkr_texture *t) {
                         false);
         fx_rhi__vk_barrier(d, &b);
     }
-    fx_rhi__vk_move(&b, t->image, vkr_range(t->aspect, 0, n - 1, 0, t->layers), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, t->rest, false);
-    fx_rhi__vk_move(&b, t->image, vkr_range(t->aspect, n - 1, 1, 0, t->layers), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, t->rest, false);
+    fx_rhi__vk_move(&b, t->image, vkr_range(t->aspect, 0, n - 1, 0, t->layers), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, t->layout, false);
+    fx_rhi__vk_move(&b, t->image, vkr_range(t->aspect, n - 1, 1, 0, t->layers), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, t->layout, false);
     fx_rhi__vk_barrier(d, &b);
 }
 
@@ -563,7 +622,7 @@ fx_rhi_result fx_rhi__vk_make_dummies(vkr_device *d) {
         vkr_barriers b = {0};
         fx_rhi__vk_move(&b, t->image, vkr_range(t->aspect, 0, 1, 0, 1), t->rest, VK_IMAGE_LAYOUT_GENERAL, true);
         fx_rhi__vk_barrier(d, &b);
-        t->rest = VK_IMAGE_LAYOUT_GENERAL;
+        t->rest = t->layout = VK_IMAGE_LAYOUT_GENERAL;
     }
     return r;
 }

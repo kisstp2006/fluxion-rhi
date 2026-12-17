@@ -374,6 +374,11 @@ static void release_texture(d3d12_device *d, d3d12_texture *t) {
     if (t->srv_index >= D3D12_FIRST_SRV) fx_rhi__d3d12_give(&d->srv_slots, t->srv_index);
     if (t->rtv_index >= 0) fx_rhi__d3d12_give(&d->rtv_slots, (uint32_t)t->rtv_index);
     if (t->dsv_index >= 0) fx_rhi__d3d12_give(&d->dsv_slots, (uint32_t)t->dsv_index);
+    for (uint32_t i = 0; t->outside && i < d->outside_count; i++)
+        if (d->outside[i] == t) {
+            d->outside[i] = d->outside[--d->outside_count];
+            break;
+        }
     fx_rhi__d3d12_bury(d, t->resource);
     free(t);
 }
@@ -457,6 +462,48 @@ fx_rhi_result fx_rhi__d3d12_create_texture(void *impl, const fx_rhi_texture_desc
         release_texture(d, t);
         return r;
     }
+    *native = t;
+    return FX_RHI_OK;
+}
+
+/* An image made outside the device, once it is found the shape described:
+ * the texture takes a reference of its own, which burying it drops, rests in
+ * the state the description says, and is listed for the hand-back each
+ * submit ends with; the list grows here, never in a submit. */
+fx_rhi_result fx_rhi__d3d12_wrap_texture(void *impl, const fx_rhi_outside_texture_desc *desc, void **native) {
+    static const D3D12_RESOURCE_STATES rests[] = {D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_SAMPLED};
+    d3d12_device *d = impl;
+    const fx_rhi_texture_desc *shape = &desc->texture;
+    const fx_rhi_d3d_format *n = fx_rhi_d3d_format_of(shape->format);
+    if (!n) return FX_RHI_UNSUPPORTED;
+    ID3D12Resource *resource = (ID3D12Resource *)desc->image;
+    D3D12_RESOURCE_DESC rd = ID3D12Resource_GetDesc(resource);
+    if (rd.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || rd.Width != shape->width || rd.Height != shape->height ||
+        rd.DepthOrArraySize != shape->depth_or_layers || rd.SampleDesc.Count != shape->samples || rd.MipLevels != 1)
+        return FX_RHI_INVALID_ARGUMENT;
+    if (d->outside_count == d->outside_capacity) {
+        uint32_t capacity = d->outside_capacity ? d->outside_capacity * 2 : 4;
+        d3d12_texture **grown = realloc(d->outside, capacity * sizeof *grown);
+        if (!grown) return FX_RHI_OUT_OF_MEMORY;
+        d->outside = grown, d->outside_capacity = capacity;
+    }
+
+    bool depth = fx_rhi_format_describe(shape->format)->depth;
+    d3d12_texture *t = calloc(1, sizeof *t);
+    if (!t) return FX_RHI_OUT_OF_MEMORY;
+    *t = (d3d12_texture){
+        .resource = resource, .dimension = shape->dimension, .width = shape->width, .height = shape->height, .layers = shape->depth_or_layers,
+        .mip_levels = 1, .samples = shape->samples, .format = shape->format, .view = depth ? n->srv : n->target,
+        .arrayed = shape->dimension == FX_RHI_D2_ARRAY, .readable = depth && (shape->usage & FX_RHI_USAGE_SAMPLED), .outside = true,
+        .rtv_index = -1, .dsv_index = -1, .state = rests[desc->state], .rest = rests[desc->state],
+    };
+    ID3D12Resource_AddRef(resource);
+    fx_rhi_result r = make_views(d, t, n, shape->usage, depth);
+    if (r) {
+        release_texture(d, t);
+        return r;
+    }
+    d->outside[d->outside_count++] = t;
     *native = t;
     return FX_RHI_OK;
 }

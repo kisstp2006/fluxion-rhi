@@ -141,13 +141,13 @@ static fx_rhi_result begin_pass(vkr_device *d, fx_rhi_device *device, const fx_r
             if ((r = fx_rhi__vk_target_view(d, t, a->mip_level, a->layer, &c->imageView))) return r;
             VkImageSubresourceRange range = t->volume ? vkr_range(t->aspect, a->mip_level, 1, 0, 1) : vkr_range(t->aspect, a->mip_level, 1, a->layer, 1);
             /* A volume's slice is part of a level whose other slices are kept. */
-            attach(d, &b, t->image, range, t->rest, c->imageLayout, discard && !t->volume);
+            attach(d, &b, t->image, range, t->layout, c->imageLayout, discard && !t->volume);
             d->pass_colors[i] = t->vk_format, samples = t->samples;
             w = fx_rhi_mip_extent(t->width, a->mip_level), h = fx_rhi_mip_extent(t->height, a->mip_level);
             if (a->resolve_texture.bits) {
                 vkr_texture *into = texture_native(device, a->resolve_texture.bits);
                 if ((r = fx_rhi__vk_target_view(d, into, 0, 0, &c->resolveImageView))) return r;
-                attach(d, &b, into->image, vkr_range(into->aspect, 0, 1, 0, 1), into->rest, c->imageLayout, true);
+                attach(d, &b, into->image, vkr_range(into->aspect, 0, 1, 0, 1), into->layout, c->imageLayout, true);
             } else if (a->resolve_surface.bits) {
                 /* A resolve converts no format. */
                 vkr_surface *s = surface_native(device, a->resolve_surface.bits);
@@ -169,7 +169,7 @@ static fx_rhi_result begin_pass(vkr_device *d, fx_rhi_device *device, const fx_r
         if ((r = fx_rhi__vk_target_view(d, t, a->mip_level, a->layer, &depth.imageView))) return r;
         depth.imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, depth.loadOp = loads[a->load], depth.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
         depth.clearValue.depthStencil = (VkClearDepthStencilValue){a->clear_depth, a->clear_stencil};
-        attach(d, &b, t->image, vkr_range(t->aspect, a->mip_level, 1, a->layer, 1), t->rest, depth.imageLayout, a->load != FX_RHI_LOAD_KEEP);
+        attach(d, &b, t->image, vkr_range(t->aspect, a->mip_level, 1, a->layer, 1), t->layout, depth.imageLayout, a->load != FX_RHI_LOAD_KEEP);
         stencil = t->aspect & VK_IMAGE_ASPECT_STENCIL_BIT;
         d->pass_depth = t->vk_format, samples = t->samples;
         if (!extent[0]) extent[0] = fx_rhi_mip_extent(t->width, a->mip_level), extent[1] = fx_rhi_mip_extent(t->height, a->mip_level);
@@ -202,6 +202,21 @@ void fx_rhi__vk_end_pass(vkr_device *d) {
     }
     fx_rhi__vk_barrier(d, &b);
     d->in_pass = false, d->moved_count = 0;
+}
+
+/* Every outside texture back where it came in, wherever a barrier of this
+ * submit left it: the end of every submit on the graphics queue, and of one
+ * given up. */
+void fx_rhi__vk_hand_back(vkr_device *d) {
+    vkr_barriers b = {0};
+    for (uint32_t i = 0; i < d->outside_count; i++) {
+        vkr_texture *t = d->outside[i];
+        if (t->layout == t->rest) continue;
+        if (b.count == VKR_MOVES) fx_rhi__vk_barrier(d, &b);
+        fx_rhi__vk_move(&b, t->image, vkr_range(t->aspect, 0, 1, 0, t->layers), t->layout, t->rest, false);
+        t->layout = t->rest;
+    }
+    fx_rhi__vk_barrier(d, &b);
 }
 
 /* ---- Bindings ----------------------------------------------------------- */
@@ -419,7 +434,8 @@ static fx_rhi_result run_indirect(vkr_device *d, fx_rhi_device *device, const fx
 /* Between reading and storage, on the queue being recorded: a storage write
  * seen by what reads or writes after, or a read done before shaders write.
  * A texture's layout moves with it, between where shaders read it and the
- * general layout; it waits in the new one. */
+ * general layout; it waits in the new one, an outside one until its submit
+ * ends. */
 static void barrier(vkr_device *d, fx_rhi_device *device, const fx_rhi_command *c) {
     const vkr_masks *m = &d->masks[d->list_queue];
     bool from_storage = c->slot == FX_RHI_BARRIER_ALL || c->u.barrier.before == FX_RHI_ACCESS_STORAGE, to_storage = c->u.barrier.after == FX_RHI_ACCESS_STORAGE;
@@ -433,10 +449,11 @@ static void barrier(vkr_device *d, fx_rhi_device *device, const fx_rhi_command *
     }
     vkr_texture *t = texture_native(device, c->handle);
     VkImageLayout to = to_storage ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-    VkImageMemoryBarrier move = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, NULL, src_access, dst_access, t->rest, to, VK_QUEUE_FAMILY_IGNORED,
+    VkImageMemoryBarrier move = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, NULL, src_access, dst_access, t->layout, to, VK_QUEUE_FAMILY_IGNORED,
                                  VK_QUEUE_FAMILY_IGNORED, t->image, vkr_range(t->aspect, 0, t->mip_levels, 0, t->layers)};
     d->vk.cmdPipelineBarrier(d->cmd, src, dst, 0, 0, NULL, 0, NULL, 1, &move);
-    t->rest = to;
+    t->layout = to;
+    if (!t->outside) t->rest = to;
 }
 
 /* ---- Upscaling ---------------------------------------------------------- */
@@ -456,7 +473,7 @@ static fx_rhi_result upscale(vkr_device *d, fx_rhi_device *device, const fx_rhi_
     for (uint32_t i = 0; i < FX_RHI__FFX_IMAGES; i++) {
         vkr_texture *t = textures[i];
         VkImageLayout wanted = i == FX_RHI__FFX_OUTPUT ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-        if (t->rest != wanted) return FX_RHI_UNSUPPORTED;
+        if (t->layout != wanted) return FX_RHI_UNSUPPORTED;
         images[i] = (fx_rhi__ffx_image){(void *)t->image, t->format, t->width, t->height};
     }
     vkr_texture *output = textures[FX_RHI__FFX_OUTPUT];
@@ -538,8 +555,9 @@ static fx_rhi_result run(vkr_device *d, fx_rhi_device *device, const fx_rhi_comm
     return FX_RHI_INVALID_ARGUMENT;
 }
 
-/* Onto the open recording; handed over every VKR_MAX_LISTS submits so a
- * program that never presents or reads back still gets its work done. */
+/* Onto the open recording, the outside textures handed back after it;
+ * handed over every VKR_MAX_LISTS submits so a program that never presents
+ * or reads back still gets its work done. */
 fx_rhi_result fx_rhi__vk_submit(void *impl, fx_rhi_device *device, const fx_rhi_command *commands, size_t count, const fx_rhi_pass_desc *passes) {
     vkr_device *d = impl;
     fx_rhi_result r = fx_rhi__vk_ensure(d);
@@ -553,6 +571,7 @@ fx_rhi_result fx_rhi__vk_submit(void *impl, fx_rhi_device *device, const fx_rhi_
         fx_rhi__vk_abandon(d);
         return r;
     }
+    fx_rhi__vk_hand_back(d);
     return ++d->lists >= VKR_MAX_LISTS ? fx_rhi__vk_finish(d) : FX_RHI_OK;
 }
 

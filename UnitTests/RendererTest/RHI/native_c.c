@@ -199,6 +199,29 @@ static void a_luid_needs_cards(void) {
     fx_rhi_device_close(none);
 }
 
+/* An outside image is refused for what no backend could wrap, then, on the
+ * device that draws nothing, for having no images to wrap. */
+static void nothing_wraps_an_outside_image(void) {
+    fx_rhi_device *device = nothing();
+    static const uint8_t bytes[4];
+    fx_rhi_outside_texture_desc desc = {.image = 1, .texture = {.width = 8, .height = 8, .format = FX_RHI_RGBA8_UNORM}, .state = FX_RHI_OUTSIDE_SAMPLED};
+    fx_rhi_texture t = {0};
+    fx_rhi_outside_texture_desc wrong = desc;
+    wrong.image = 0;
+    FX_CHECK(fx_rhi_wrap_texture(device, &wrong, &t) == FX_RHI_INVALID_ARGUMENT && says(device, "image"));
+    wrong = desc;
+    wrong.texture.mip_levels = 2;
+    FX_CHECK(fx_rhi_wrap_texture(device, &wrong, &t) == FX_RHI_INVALID_ARGUMENT);
+    wrong = desc;
+    wrong.texture.data = bytes, wrong.texture.data_size = sizeof bytes;
+    FX_CHECK(fx_rhi_wrap_texture(device, &wrong, &t) == FX_RHI_INVALID_ARGUMENT);
+    wrong = desc;
+    wrong.texture.dimension = FX_RHI_CUBE;
+    FX_CHECK(fx_rhi_wrap_texture(device, &wrong, &t) == FX_RHI_INVALID_ARGUMENT);
+    FX_CHECK(fx_rhi_wrap_texture(device, &desc, &t) == FX_RHI_UNSUPPORTED && t.bits == 0);
+    fx_rhi_device_close(device);
+}
+
 static void creation_refuses_what_no_backend_could_do(void) {
     fx_rhi_device *device = nothing();
     fx_rhi_buffer_desc empty = {0};
@@ -834,6 +857,7 @@ static void beyond_drawing_is_unsupported(void) {
 int main(void) {
     keeps_its_books();
     a_luid_needs_cards();
+    nothing_wraps_an_outside_image();
     creation_refuses_what_no_backend_could_do();
     a_surface_keeps_its_present_mode();
     a_uniform_range_is_aligned_and_inside();

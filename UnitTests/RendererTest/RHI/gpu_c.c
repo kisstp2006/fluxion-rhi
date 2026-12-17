@@ -1,8 +1,8 @@
 /* SPDX-License-Identifier: BSL-1.0 */
 /* Each backend this machine has, on its GPU: what a pass clears and draws, a
  * write, more written at once than the upload arenas hold, a resolve, a chain
- * of levels and the GPU's clock, read back. A backend that cannot open here
- * is passed over and said so. */
+ * of levels, the GPU's clock and images made outside the device, read back. A
+ * backend that cannot open here is passed over and said so. */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -10,6 +10,11 @@
 #include "fluxion_rhi.h"
 #include "fluxion_test.h"
 #include "rhi_gl_window.h"
+
+#if defined(_WIN32)
+# define COBJMACROS
+# include <d3d12sdklayers.h>
+#endif
 
 enum { SIDE = 64 };
 
@@ -82,6 +87,15 @@ static const uint32_t spirv_fragment[] = {
     0x00000009, 0x00000011, 0x000100fd, 0x00010038,
 };
 
+/* The pair in each language: a float2 position, and the colour of the uniform block Tint. */
+static const fx_rhi_shader_desc tint_stages = {.glsl = {.vertex = glsl_vertex, .fragment = glsl_fragment},
+                                               .hlsl = {.vertex = hlsl_vertex, .fragment = hlsl_fragment},
+                                               .spirv = {.vertex = spirv_vertex, .vertex_count = sizeof spirv_vertex / 4,
+                                                         .fragment = spirv_fragment, .fragment_count = sizeof spirv_fragment / 4}};
+static const fx_rhi_vertex_attribute position_attribute = {0, FX_RHI_FLOAT2, 0, 0};
+static const fx_rhi_vertex_buffer_layout position_layout = {8, FX_RHI_PER_VERTEX};
+static const char *const tint_block[] = {"Tint"};
+
 typedef struct rgba { uint8_t r, g, b, a; } rgba;
 static uint8_t pixels[SIDE * SIDE * 4];
 
@@ -128,17 +142,10 @@ static void a_pass_clears(fx_rhi_device *device) {
 /* A green triangle over the top-left quarter of a blue target, by viewport,
  * drawn plainly and by index: the picture's top row is read back first. */
 static void a_draw_lands_where_the_viewport_says(fx_rhi_device *device) {
-    fx_rhi_shader_desc sd = {.glsl = {.vertex = glsl_vertex, .fragment = glsl_fragment},
-                             .hlsl = {.vertex = hlsl_vertex, .fragment = hlsl_fragment},
-                             .spirv = {.vertex = spirv_vertex, .vertex_count = sizeof spirv_vertex / 4,
-                                       .fragment = spirv_fragment, .fragment_count = sizeof spirv_fragment / 4}};
     fx_rhi_shader shader;
-    FX_REQUIRE(fx_rhi_create_shader(device, &sd, &shader) == FX_RHI_OK);
-    static const fx_rhi_vertex_attribute attribute = {0, FX_RHI_FLOAT2, 0, 0};
-    static const fx_rhi_vertex_buffer_layout layout = {8, FX_RHI_PER_VERTEX};
-    static const char *const blocks[] = {"Tint"};
-    fx_rhi_pipeline_desc pd = {.shader = shader, .attributes = &attribute, .attribute_count = 1, .buffers = &layout, .buffer_count = 1,
-                               .uniform_blocks = blocks, .uniform_block_count = 1, .color_formats = {FX_RHI_RGBA8_UNORM}};
+    FX_REQUIRE(fx_rhi_create_shader(device, &tint_stages, &shader) == FX_RHI_OK);
+    fx_rhi_pipeline_desc pd = {.shader = shader, .attributes = &position_attribute, .attribute_count = 1, .buffers = &position_layout, .buffer_count = 1,
+                               .uniform_blocks = tint_block, .uniform_block_count = 1, .color_formats = {FX_RHI_RGBA8_UNORM}};
     fx_rhi_pipeline pipeline;
     FX_REQUIRE(fx_rhi_create_pipeline(device, &pd, &pipeline) == FX_RHI_OK);
     static const float corners[] = {9, 9, -1, -1, 3, -1, -1, 3}; /* one vertex not drawn, then one big triangle */
@@ -420,6 +427,267 @@ static void formats_have_native_names(fx_rhi_device *device, fx_rhi_backend back
     FX_CHECK(fx_rhi_native_format(device, FX_RHI_DEPTH32_FLOAT) == (vulkan ? 126 : 40));
 }
 
+/* ---- Images made outside the device ------------------------------------- */
+
+/* The device's own image stands in for one an XR runtime made: each test
+ * wraps the image of a texture it made, as a second texture. */
+
+static fx_rhi_texture made(fx_rhi_device *device, const fx_rhi_texture_desc *desc) {
+    fx_rhi_texture t = {0};
+    FX_REQUIRE(fx_rhi_create_texture(device, desc, &t) == FX_RHI_OK);
+    return t;
+}
+
+static fx_rhi_texture wrap(fx_rhi_device *device, fx_rhi_texture own, fx_rhi_texture_desc shape, fx_rhi_outside_state state) {
+    fx_rhi_outside_texture_desc desc = {.image = fx_rhi_texture_native(device, own), .texture = shape, .state = state};
+    fx_rhi_texture t = {0};
+    fx_rhi_result r = fx_rhi_wrap_texture(device, &desc, &t);
+    if (r != FX_RHI_OK) fprintf(stderr, "wrap: %s\n", fx_rhi_device_diagnostics(device));
+    FX_REQUIRE(r == FX_RHI_OK);
+    return t;
+}
+
+/* A green triangle over the target's centre and short of its corners, at
+ * depth zero, into an RGBA8 target of so many samples and, with depth, a
+ * DEPTH32_FLOAT one tested LESS. */
+typedef struct triangle {
+    fx_rhi_shader shader;
+    fx_rhi_pipeline pipeline;
+    fx_rhi_buffer vertices, tint;
+} triangle;
+
+static triangle triangle_for(fx_rhi_device *device, uint32_t samples, bool depth) {
+    static const float corners[] = {-0.5f, -0.5f, 0.5f, -0.5f, 0, 0.5f};
+    static const float green[4] = {0, 1, 0, 1};
+    triangle t;
+    FX_REQUIRE(fx_rhi_create_shader(device, &tint_stages, &t.shader) == FX_RHI_OK);
+    fx_rhi_pipeline_desc pd = {.shader = t.shader, .attributes = &position_attribute, .attribute_count = 1, .buffers = &position_layout,
+                               .buffer_count = 1, .uniform_blocks = tint_block, .uniform_block_count = 1,
+                               .color_formats = {FX_RHI_RGBA8_UNORM}, .samples = samples};
+    if (depth) {
+        pd.depth = (fx_rhi_depth_state){.test = true, .write = true, .compare = FX_RHI_LESS};
+        pd.depth_format = FX_RHI_DEPTH32_FLOAT;
+    }
+    FX_REQUIRE(fx_rhi_create_pipeline(device, &pd, &t.pipeline) == FX_RHI_OK);
+    fx_rhi_buffer_desc vertices = {.size = sizeof corners, .data = corners, .data_size = sizeof corners};
+    fx_rhi_buffer_desc tint = {.kind = FX_RHI_UNIFORM_BUFFER, .size = sizeof green, .data = green, .data_size = sizeof green};
+    FX_REQUIRE(fx_rhi_create_buffer(device, &vertices, &t.vertices) == FX_RHI_OK);
+    FX_REQUIRE(fx_rhi_create_buffer(device, &tint, &t.tint) == FX_RHI_OK);
+    return t;
+}
+
+static void draw_triangle(fx_rhi_device *device, const triangle *t) {
+    fx_rhi_cmd_set_pipeline(device, t->pipeline);
+    fx_rhi_cmd_set_viewport(device, fx_rhi_viewport_of(SIDE, SIDE));
+    fx_rhi_cmd_set_vertex_buffer(device, 0, t->vertices, 0);
+    fx_rhi_cmd_set_uniform_buffer(device, 0, t->tint, 0, 0);
+    fx_rhi_cmd_draw(device, 3, 1, 0);
+}
+
+static void drop_triangle(fx_rhi_device *device, const triangle *t) {
+    fx_rhi_destroy_buffer(device, t->vertices);
+    fx_rhi_destroy_buffer(device, t->tint);
+    fx_rhi_destroy_pipeline(device, t->pipeline);
+    fx_rhi_destroy_shader(device, t->shader);
+}
+
+static bool submitted(fx_rhi_device *device) {
+    fx_rhi_result r = fx_rhi_submit(device);
+    if (r != FX_RHI_OK) fprintf(stderr, "submit: %s\n", fx_rhi_device_diagnostics(device));
+    return r == FX_RHI_OK;
+}
+
+#if defined(_WIN32)
+/* Direct3D 12's debug layer, where it is there: its messages cleared now,
+ * and the errors and corruptions among them said and counted later. */
+static const GUID iid_info_queue = {0x0742a90b, 0xc387, 0x483f, {0xb9, 0x46, 0x30, 0xa7, 0xe4, 0xe6, 0x14, 0x58}};
+
+static ID3D12InfoQueue *messages_of(fx_rhi_device *device) {
+    fx_rhi_native_device native;
+    ID3D12InfoQueue *messages = NULL;
+    if (fx_rhi_device_backend(device) != FX_RHI_D3D12 || !fx_rhi_device_native(device, &native)) return NULL;
+    if (FAILED(ID3D12Device_QueryInterface((ID3D12Device *)native.device, &iid_info_queue, (void **)&messages))) {
+        printf("gpu: no Direct3D 12 debug layer here, its messages passed over\n");
+        return NULL;
+    }
+    ID3D12InfoQueue_ClearStoredMessages(messages);
+    return messages;
+}
+
+static int errors_among(ID3D12InfoQueue *messages) {
+    int errors = 0;
+    UINT64 count = ID3D12InfoQueue_GetNumStoredMessages(messages);
+    for (UINT64 index = 0; index < count; index++) {
+        SIZE_T length = 0;
+        if (FAILED(ID3D12InfoQueue_GetMessage(messages, index, NULL, &length))) continue;
+        D3D12_MESSAGE *message = malloc(length);
+        if (message && SUCCEEDED(ID3D12InfoQueue_GetMessage(messages, index, message, &length)) &&
+            (message->Severity == D3D12_MESSAGE_SEVERITY_ERROR || message->Severity == D3D12_MESSAGE_SEVERITY_CORRUPTION)) {
+            fprintf(stderr, "d3d12: %s\n", message->pDescription);
+            errors++;
+        }
+        free(message);
+    }
+    ID3D12InfoQueue_Release(messages);
+    return errors;
+}
+#endif
+
+/* Cleared through the wrapper, read back through it and through the owner;
+ * the owner, the wrapper gone, is its own again. */
+static void a_wrapped_image_is_drawn_into(fx_rhi_device *device) {
+    fx_rhi_texture_desc shape = {.width = SIDE, .height = SIDE, .format = FX_RHI_RGBA8_UNORM,
+                                 .usage = FX_RHI_USAGE_SAMPLED | FX_RHI_USAGE_RENDER_TARGET};
+    fx_rhi_texture own = made(device, &shape), wrapped = wrap(device, own, shape, FX_RHI_OUTSIDE_SAMPLED);
+    fx_rhi_pass_desc pass = clear_to(wrapped, 1, 128 / 255.0f, 0);
+    fx_rhi_begin(device);
+    fx_rhi_cmd_begin_pass(device, &pass);
+    fx_rhi_cmd_end_pass(device);
+    FX_CHECK(submitted(device));
+    FX_REQUIRE(read(device, wrapped, 0));
+    FX_CHECK(is(at(0, 0, SIDE), 255, 128, 0) && is(at(SIDE - 1, SIDE - 1, SIDE), 255, 128, 0));
+    FX_REQUIRE(read(device, own, 0));
+    FX_CHECK(is(at(0, 0, SIDE), 255, 128, 0) && is(at(SIDE - 1, SIDE - 1, SIDE), 255, 128, 0));
+    fx_rhi_destroy_texture(device, wrapped);
+    pass = clear_to(own, 0, 0, 1);
+    fx_rhi_begin(device);
+    fx_rhi_cmd_begin_pass(device, &pass);
+    fx_rhi_cmd_end_pass(device);
+    FX_CHECK(submitted(device));
+    FX_REQUIRE(read(device, own, 0));
+    FX_CHECK(is(at(SIDE / 2, SIDE / 2, SIDE), 0, 0, 255));
+    fx_rhi_destroy_texture(device, own);
+}
+
+/* A multisampled target that arrives and is handed back as a render target:
+ * cleared in one submit, drawn into over what it kept in the next, resolved
+ * after each. */
+static void a_wrapped_target_hands_back(fx_rhi_device *device) {
+    if (!(fx_rhi_device_caps(device)->formats[FX_RHI_RGBA8_UNORM].sample_counts & 4)) return;
+    fx_rhi_texture_desc shape = {.width = SIDE, .height = SIDE, .format = FX_RHI_RGBA8_UNORM, .samples = 4, .usage = FX_RHI_USAGE_RENDER_TARGET};
+    fx_rhi_texture own = made(device, &shape), wrapped = wrap(device, own, shape, FX_RHI_OUTSIDE_RENDER_TARGET), resolved = target(device, 1, 1);
+    triangle drawn = triangle_for(device, 4, false);
+    fx_rhi_pass_desc pass = clear_to(wrapped, 0, 0, 1);
+    pass.colors[0].resolve_texture = resolved;
+    fx_rhi_begin(device);
+    fx_rhi_cmd_begin_pass(device, &pass);
+    fx_rhi_cmd_end_pass(device);
+    FX_CHECK(submitted(device));
+    pass.colors[0].load = FX_RHI_LOAD_KEEP;
+    fx_rhi_begin(device);
+    fx_rhi_cmd_begin_pass(device, &pass);
+    draw_triangle(device, &drawn);
+    fx_rhi_cmd_end_pass(device);
+    FX_CHECK(submitted(device));
+    FX_REQUIRE(read(device, resolved, 0));
+    FX_CHECK(is(at(SIDE / 2, SIDE / 2, SIDE), 0, 255, 0) && is(at(0, 0, SIDE), 0, 0, 255));
+    drop_triangle(device, &drawn);
+    fx_rhi_destroy_texture(device, wrapped);
+    fx_rhi_destroy_texture(device, own);
+    fx_rhi_destroy_texture(device, resolved);
+}
+
+/* A depth image that arrives and is handed back for depth writes keeps the
+ * depth one submit cleared it to into the next: the triangle, at zero, is
+ * hidden behind a depth of zero and seen in front of a quarter. */
+static void a_wrapped_depth_keeps_its_depth(fx_rhi_device *device) {
+    fx_rhi_texture_desc shape = {.width = SIDE, .height = SIDE, .format = FX_RHI_DEPTH32_FLOAT, .usage = FX_RHI_USAGE_RENDER_TARGET};
+    fx_rhi_texture own = made(device, &shape), wrapped = wrap(device, own, shape, FX_RHI_OUTSIDE_DEPTH_WRITE), colour = target(device, 1, 1);
+    triangle drawn = triangle_for(device, 1, true);
+    fx_rhi_pass_desc pass = clear_to(colour, 0, 0, 1);
+    pass.depth = fx_rhi_depth_to(wrapped);
+    pass.depth.clear_depth = 0;
+    fx_rhi_begin(device);
+    fx_rhi_cmd_begin_pass(device, &pass);
+    fx_rhi_cmd_end_pass(device);
+    FX_CHECK(submitted(device));
+    pass.depth.load = FX_RHI_LOAD_KEEP;
+    fx_rhi_begin(device);
+    fx_rhi_cmd_begin_pass(device, &pass);
+    draw_triangle(device, &drawn);
+    fx_rhi_cmd_end_pass(device);
+    FX_CHECK(submitted(device));
+    FX_REQUIRE(read(device, colour, 0));
+    FX_CHECK(is(at(SIDE / 2, SIDE / 2, SIDE), 0, 0, 255));
+    pass.depth.load = FX_RHI_LOAD_CLEAR;
+    pass.depth.clear_depth = 0.25f;
+    fx_rhi_begin(device);
+    fx_rhi_cmd_begin_pass(device, &pass);
+    draw_triangle(device, &drawn);
+    fx_rhi_cmd_end_pass(device);
+    FX_CHECK(submitted(device));
+    FX_REQUIRE(read(device, colour, 0));
+    FX_CHECK(is(at(SIDE / 2, SIDE / 2, SIDE), 0, 255, 0) && is(at(0, 0, SIDE), 0, 0, 255));
+    drop_triangle(device, &drawn);
+    fx_rhi_destroy_texture(device, wrapped);
+    fx_rhi_destroy_texture(device, own);
+    fx_rhi_destroy_texture(device, colour);
+}
+
+/* A submit of nothing but a barrier that opens a wrapped image to storage
+ * still hands it back as it came: its owner clears it next, and Direct3D
+ * 12's debug layer finds nothing wrong. */
+static void a_barrier_hands_back(fx_rhi_device *device) {
+    const fx_rhi_caps *caps = fx_rhi_device_caps(device);
+    if (!(caps->features & FX_RHI_FEATURE_COMPUTE) || !(caps->formats[FX_RHI_RGBA8_UNORM].flags & FX_RHI_FORMAT_STORAGE)) return;
+    fx_rhi_texture_desc shape = {.width = SIDE, .height = SIDE, .format = FX_RHI_RGBA8_UNORM,
+                                 .usage = FX_RHI_USAGE_SAMPLED | FX_RHI_USAGE_STORAGE | FX_RHI_USAGE_RENDER_TARGET};
+    fx_rhi_texture own = made(device, &shape);
+    shape.usage = FX_RHI_USAGE_SAMPLED | FX_RHI_USAGE_STORAGE;
+    fx_rhi_texture wrapped = wrap(device, own, shape, FX_RHI_OUTSIDE_SAMPLED);
+#if defined(_WIN32)
+    ID3D12InfoQueue *messages = messages_of(device);
+#endif
+    fx_rhi_begin(device);
+    fx_rhi_cmd_barrier_texture(device, wrapped, FX_RHI_ACCESS_STORAGE);
+    FX_CHECK(submitted(device));
+    fx_rhi_pass_desc pass = clear_to(own, 1, 0, 0);
+    fx_rhi_begin(device);
+    fx_rhi_cmd_begin_pass(device, &pass);
+    fx_rhi_cmd_end_pass(device);
+    FX_CHECK(submitted(device));
+    FX_REQUIRE(read(device, own, 0));
+    FX_CHECK(is(at(SIDE / 2, SIDE / 2, SIDE), 255, 0, 0));
+#if defined(_WIN32)
+    if (messages) FX_CHECK(errors_among(messages) == 0);
+#endif
+    fx_rhi_destroy_texture(device, wrapped);
+    fx_rhi_destroy_texture(device, own);
+}
+
+/* On Direct3D, which can ask an image its shape, an image described as
+ * another shape is refused. */
+static void a_wrong_shape_is_refused(fx_rhi_device *device) {
+    fx_rhi_texture_desc shape = {.width = SIDE, .height = SIDE, .format = FX_RHI_RGBA8_UNORM,
+                                 .usage = FX_RHI_USAGE_SAMPLED | FX_RHI_USAGE_RENDER_TARGET};
+    fx_rhi_texture own = made(device, &shape), wrapped = {0};
+    shape.width = SIDE / 2;
+    fx_rhi_outside_texture_desc desc = {.image = fx_rhi_texture_native(device, own), .texture = shape, .state = FX_RHI_OUTSIDE_SAMPLED};
+    FX_CHECK(fx_rhi_wrap_texture(device, &desc, &wrapped) == FX_RHI_INVALID_ARGUMENT && wrapped.bits == 0);
+    fx_rhi_destroy_texture(device, own);
+}
+
+/* A device closed while it wraps an image, the image's owner alive too:
+ * closing leaves the image, and on Direct3D drops only the wrapper's own
+ * reference, so the one taken before wrapping is the last. */
+static void closing_leaves_the_image(fx_rhi_backend backend, bool software) {
+    fx_rhi_device_desc desc = {.backend = backend, .debug = true, .software = software};
+    fx_rhi_device *device;
+    FX_REQUIRE(fx_rhi_device_open(&desc, &device) == FX_RHI_OK);
+    fx_rhi_texture_desc shape = {.width = SIDE, .height = SIDE, .format = FX_RHI_RGBA8_UNORM,
+                                 .usage = FX_RHI_USAGE_SAMPLED | FX_RHI_USAGE_RENDER_TARGET};
+    fx_rhi_texture own = made(device, &shape);
+    uintptr_t image = fx_rhi_texture_native(device, own);
+#if defined(_WIN32)
+    if (backend != FX_RHI_VULKAN) IUnknown_AddRef((IUnknown *)image);
+#endif
+    wrap(device, own, shape, FX_RHI_OUTSIDE_SAMPLED);
+    fx_rhi_device_close(device);
+#if defined(_WIN32)
+    if (backend != FX_RHI_VULKAN) FX_CHECK(IUnknown_Release((IUnknown *)image) == 0);
+#endif
+}
+
 /* The LUID of the card a device opened by preference runs on; false where there is none to say. */
 static bool luid_of(fx_rhi_backend backend, fx_rhi_adapter adapter, uint64_t *luid) {
     fx_rhi_device_desc desc = {.backend = backend, .debug = true, .adapter = adapter};
@@ -585,11 +853,17 @@ static void on(fx_rhi_backend backend, const fx_rhi_gl_hooks *gl, bool software)
     if (has_native_handles(backend)) {
         the_device_names_its_handles(device, backend);
         formats_have_native_names(device, backend);
+        a_wrapped_image_is_drawn_into(device);
+        a_wrapped_target_hands_back(device);
+        a_wrapped_depth_keeps_its_depth(device);
+        a_barrier_hands_back(device);
+        if (backend != FX_RHI_VULKAN) a_wrong_shape_is_refused(device);
     }
 #if defined(_WIN32)
     if (backend != FX_RHI_GL) a_surface_presents_and_resizes(device);
 #endif
     fx_rhi_device_close(device);
+    if (has_native_handles(backend)) closing_leaves_the_image(backend, software);
     if (has_native_handles(backend) && !software) {
         the_luid_opens_the_card(backend);
         the_luid_wins(backend);

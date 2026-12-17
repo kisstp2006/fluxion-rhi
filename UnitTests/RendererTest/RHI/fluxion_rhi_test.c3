@@ -14,7 +14,7 @@ fn void layouts_match_the_c_core() @test
 	assert(rhi::PassDesc::size == 552);
 	assert(rhi::Caps::size == 208);
 	assert(rhi::PipelineDesc::size == 176);
-	assert(rhi::TextureDesc::size == 80);
+	assert(rhi::TextureDesc::size == 80 && rhi::OutsideTextureDesc::size == 96);
 	assert(rhi::DeviceDesc::size == 56 && rhi::VulkanHooks::size == 32 && rhi::NativeDevice::size == 48);
 	assert(rhi::BufferDesc::size == 48);
 	assert(rhi::ShaderDesc::size == 288);
