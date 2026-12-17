@@ -40,7 +40,7 @@ fx_rhi_result fx_rhi__d3d12_begin_recording(d3d12_device *d) {
     d->ring_srv_used = d->ring_sampler_used = 0;
     d->lists = 0;
     d->said_pso = NULL;
-    slot->arena_used = 0;
+    slot->arena_used = 0, slot->own = false;
     fx_rhi__d3d12_open_list(d, d->graphics_list, true);
     return FX_RHI_OK;
 }
@@ -179,10 +179,22 @@ fx_rhi_result fx_rhi__d3d12_mapped_upload(d3d12_device *d, uint64_t size, ID3D12
 
 /* Memory a copy in the open list reads: the slot's arena, which starts over
  * when the slot records again (the GPU is done with it by then), grown when
- * it is short; past ARENA_MOST, a buffer of its own released once read. */
+ * it is short; past ARENA_MOST, a buffer of its own released once read. One
+ * at its most and full, or a buffer of its own staged already, hands the list
+ * over and goes on in the next slot's, which waits for the GPU: so however
+ * much is uploaded between two submits, no more than the slots' arenas and an
+ * upload each are staged at once. Never in a pass: uploads are recorded
+ * between submits. */
 fx_rhi_result fx_rhi__d3d12_staging(d3d12_device *d, uint64_t size, uint64_t alignment, d3d12_staging *out) {
     d3d12_slot *slot = &d->slots[d->at];
     uint64_t offset = (slot->arena_used + alignment - 1) / alignment * alignment;
+    if (slot->own || (offset + size > slot->arena_size && slot->arena_size == ARENA_MOST && slot->arena_used)) {
+        fx_rhi_result r = fx_rhi__d3d12_execute(d);
+        if (!r) r = fx_rhi__d3d12_begin_recording(d);
+        if (r) return r;
+        slot = &d->slots[d->at];
+        offset = 0;
+    }
     if (offset + size > slot->arena_size) {
         if (size > ARENA_MOST) {
             ID3D12Resource *own;
@@ -190,6 +202,7 @@ fx_rhi_result fx_rhi__d3d12_staging(d3d12_device *d, uint64_t size, uint64_t ali
             fx_rhi_result r = fx_rhi__d3d12_mapped_upload(d, size, &own, &mapped);
             if (r) return r;
             fx_rhi__d3d12_bury(d, own);
+            slot->own = true;
             *out = (d3d12_staging){own, 0, mapped};
             return FX_RHI_OK;
         }

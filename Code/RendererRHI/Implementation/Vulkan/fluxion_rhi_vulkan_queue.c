@@ -124,7 +124,7 @@ fx_rhi_result fx_rhi__vk_record(vkr_device *d) {
     fx_rhi_result r = fx_rhi__vk_wait_for(d, s->serial);
     if (r) return r;
     for (uint32_t i = 0; i < s->pool_count; i++) d->vk.resetDescriptorPool(d->device, s->pools[i], 0);
-    s->pool_at = 0, s->arena_used = 0;
+    s->pool_at = 0, s->arena_used = 0, s->own = false;
     fx_rhi__vk_poll(d);
     fx_rhi__vk_collect(d);
     d->cmd = s->cmd, d->slot = s;
@@ -220,28 +220,31 @@ void fx_rhi__vk_free_version(vkr_device *d, const vkr_version *v) {
 }
 
 /* Memory a copy in the open recording reads: the slot's arena, which starts
- * over when the slot records again, grown when short. One at its most and
- * full hands the recording over and goes on in the next slot's; an upload
- * bigger than that has a buffer of its own, freed once read. Never in a
- * pass: uploads are recorded between submits. */
+ * over when the slot records again, grown when short; an upload bigger than
+ * its most has a buffer of its own, freed once read. One at its most and
+ * full, or a buffer of its own staged already, hands the recording over and
+ * goes on in the next slot's: so no more than the slots' arenas and an
+ * upload each are staged at once. Never in a pass: uploads are recorded
+ * between submits. */
 fx_rhi_result fx_rhi__vk_staging(vkr_device *d, VkDeviceSize size, VkBuffer *buffer, VkDeviceSize *offset, uint8_t **mapped) {
     fx_rhi_result r = fx_rhi__vk_ensure(d);
     if (r) return r;
+    vkr_slot *s = &d->slots[d->at];
+    VkDeviceSize at = (s->arena_used + 15) & ~(VkDeviceSize)15;
+    if (s->own || (at + size > s->arena_size && s->arena_size == VKR_ARENA_MOST && s->arena_used)) {
+        if ((r = fx_rhi__vk_finish(d)) || (r = fx_rhi__vk_record(d))) return r;
+        s = &d->slots[d->at];
+        at = 0;
+    }
     if (size > VKR_ARENA_MOST) {
         vkr_version own;
         if ((r = fx_rhi__vk_buffer(d, size, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 0,
                                    &own)))
             return r;
         fx_rhi__vk_bury(d, (vkr_grave){.kind = VKR_GRAVE_VERSION, .u.version = own});
+        s->own = true;
         *buffer = own.buffer, *offset = 0, *mapped = own.mapped;
         return FX_RHI_OK;
-    }
-    vkr_slot *s = &d->slots[d->at];
-    VkDeviceSize at = (s->arena_used + 15) & ~(VkDeviceSize)15;
-    if (at + size > s->arena_size && s->arena_size == VKR_ARENA_MOST && s->arena_used) {
-        if ((r = fx_rhi__vk_finish(d)) || (r = fx_rhi__vk_record(d))) return r;
-        s = &d->slots[d->at];
-        at = 0;
     }
     if (at + size > s->arena_size) {
         VkDeviceSize grown = s->arena_size ? s->arena_size * 2 : VKR_ARENA;

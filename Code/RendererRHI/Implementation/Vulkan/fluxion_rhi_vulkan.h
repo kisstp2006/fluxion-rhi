@@ -94,7 +94,7 @@ typedef struct vkr_buffer {
     vkr_version current;
     vkr_version *spare;
     uint32_t spare_count, spare_capacity;
-    uint8_t *shadow;           /* its bytes on the CPU */
+    uint8_t *shadow;           /* its bytes on the CPU; a storage one has none */
     size_t written;            /* how far anything was written: a version copies no further */
     size_t size;
     VkBufferUsageFlags usage;
@@ -178,9 +178,10 @@ typedef struct vkr_surface {
 } vkr_surface;
 
 /* One recording on its way: its command buffer, the fence it signals, its
- * serial (0: none), its descriptor pools, its acquires' semaphores, and the
- * upload arena its copies read from. A compute slot has the command buffer,
- * serial and pools alone: its queue's timeline says when it is done. */
+ * serial (0: none), its descriptor pools, its acquires' semaphores, the
+ * upload arena its copies read from, and whether one of them reads a staging
+ * buffer of its own. A compute slot has the command buffer, serial and pools
+ * alone: its queue's timeline says when it is done. */
 typedef struct vkr_slot {
     VkCommandBuffer cmd;
     VkFence fence;
@@ -190,6 +191,7 @@ typedef struct vkr_slot {
     VkSemaphore acquires[VKR_SURFACES];
     vkr_version arena;
     uint64_t arena_size, arena_used;
+    bool own;
 } vkr_slot;
 
 /* The queue that dispatches beside drawing: its ring and its timeline,

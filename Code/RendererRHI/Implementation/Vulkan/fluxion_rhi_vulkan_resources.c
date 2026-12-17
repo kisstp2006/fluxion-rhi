@@ -9,16 +9,16 @@ static const VkMemoryPropertyFlags host = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | 
 
 /* ---- Buffers ------------------------------------------------------------ */
 
-/* Through the open recording, after whatever read it (or wrote it, from a
- * shader) and before whatever reads or writes it next. The compute queue
- * waits for the recording before it uses the buffer. */
-static fx_rhi_result copy_local(vkr_device *d, vkr_buffer *b, size_t offset, size_t size) {
+/* Bytes copied in through the open recording, after whatever read it (or
+ * wrote it, from a shader) and before whatever reads or writes it next. The
+ * compute queue waits for the recording before it uses the buffer. */
+static fx_rhi_result copy_local(vkr_device *d, vkr_buffer *b, size_t offset, const void *bytes, size_t size) {
     VkBuffer from;
     VkDeviceSize at;
     uint8_t *mapped;
     fx_rhi_result r = fx_rhi__vk_staging(d, size, &from, &at, &mapped);
     if (r) return r;
-    fx_vk_copy_to_mapped(mapped, b->shadow + offset, size);
+    fx_vk_copy_to_mapped(mapped, bytes, size);
     const vkr_masks *m = &d->masks[VKR_GRAPHICS];
     VkAccessFlags written = b->storage ? VK_ACCESS_SHADER_WRITE_BIT : 0;
     VkBufferMemoryBarrier around = {VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER, NULL, written, VK_ACCESS_TRANSFER_WRITE_BIT, VK_QUEUE_FAMILY_IGNORED,
@@ -97,12 +97,14 @@ fx_rhi_result fx_rhi__vk_create_buffer(void *impl, const fx_rhi_buffer_desc *des
     size_t align = desc->kind == FX_RHI_UNIFORM_BUFFER ? 16 : 4, size = desc->size ? (desc->size + align - 1) & ~(align - 1) : align;
     vkr_buffer *b = calloc(1, sizeof *b);
     if (!b) return FX_RHI_OUT_OF_MEMORY;
-    if (!(b->shadow = calloc(1, size))) return free(b), FX_RHI_OUT_OF_MEMORY;
+    /* A storage buffer's bytes are the GPU's, read back from it, and it is
+     * never renamed: it keeps no copy. */
+    if (!storage && !(b->shadow = calloc(1, size))) return free(b), FX_RHI_OUT_OF_MEMORY;
     b->size = size, b->storage = storage;
     b->usage = usages[desc->kind] | (storage ? VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT : 0) |
                (desc->usage & FX_RHI_BUFFER_INDIRECT ? VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT : 0) | (hosted ? 0 : VK_BUFFER_USAGE_TRANSFER_DST_BIT);
     size_t initial = desc->data ? (desc->data_size < size ? desc->data_size : size) : 0;
-    if (initial) memcpy(b->shadow, desc->data, initial);
+    if (initial && b->shadow) memcpy(b->shadow, desc->data, initial);
     b->written = initial;
     fx_rhi_result r;
     if (hosted || (d->unified && !storage)) {
@@ -111,7 +113,7 @@ fx_rhi_result fx_rhi__vk_create_buffer(void *impl, const fx_rhi_buffer_desc *des
     } else {
         r = fx_rhi__vk_buffer(d, size, b->usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0, &b->current);
         b->local = true;
-        if (!r && initial) r = copy_local(d, b, 0, initial);
+        if (!r && initial) r = copy_local(d, b, 0, desc->data, initial);
     }
     if (r) {
         release_buffer(d, b);
@@ -126,10 +128,10 @@ void fx_rhi__vk_destroy_buffer(void *impl, void *native) { release_buffer(impl, 
 fx_rhi_result fx_rhi__vk_update_buffer(void *impl, void *native, size_t offset, const void *bytes, size_t size) {
     vkr_device *d = impl;
     vkr_buffer *b = native;
-    memcpy(b->shadow + offset, bytes, size);
+    if (b->shadow) memcpy(b->shadow + offset, bytes, size);
     if (offset + size > b->written) b->written = offset + size;
     if (!b->local) return write_version(d, b, offset, size);
-    return b->storage || ++b->rewrites < VKR_RESTLESS ? copy_local(d, b, offset, size) : unsettle(d, b);
+    return b->storage || ++b->rewrites < VKR_RESTLESS ? copy_local(d, b, offset, bytes, size) : unsettle(d, b);
 }
 
 /* Bytes only the CPU wrote are its own copy's; what shaders write is copied

@@ -1,7 +1,8 @@
 /* SPDX-License-Identifier: BSL-1.0 */
 /* Each backend this machine has, on its GPU: what a pass clears and draws, a
- * write, a resolve, a chain of levels and the GPU's clock, read back. A
- * backend that cannot open here is passed over and said so. */
+ * write, more written at once than the upload arenas hold, a resolve, a chain
+ * of levels and the GPU's clock, read back. A backend that cannot open here
+ * is passed over and said so. */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -194,6 +195,35 @@ static void a_write_reads_back_as_given(fx_rhi_device *device) {
     }
 }
 
+/* More written between two submits than the slots' upload arenas hold, and a
+ * picture larger than an arena, which is staged on its own: each lands as
+ * given, however the uploads were handed over on the way. */
+static void many_writes_land_as_given(fx_rhi_device *device) {
+    enum { SMALL = 512, SMALLS = 72, LARGE = 2304 };
+    fx_rhi_texture textures[SMALLS + 1];
+    uint8_t *bytes = malloc((size_t)LARGE * LARGE * 4);
+    FX_REQUIRE(bytes != NULL);
+    for (int i = 0; i <= SMALLS; i++) {
+        size_t side = i < SMALLS ? SMALL : LARGE;
+        fx_rhi_texture_desc desc = {.width = (uint32_t)side, .height = (uint32_t)side, .format = FX_RHI_RGBA8_UNORM,
+                                    .usage = FX_RHI_USAGE_SAMPLED | FX_RHI_USAGE_RENDER_TARGET};
+        FX_REQUIRE(fx_rhi_create_texture(device, &desc, &textures[i]) == FX_RHI_OK);
+        for (size_t at = 0; at < side * side; at++)
+            bytes[at * 4] = (uint8_t)i, bytes[at * 4 + 1] = (uint8_t)(at >> 8), bytes[at * 4 + 2] = (uint8_t)at, bytes[at * 4 + 3] = 255;
+        FX_REQUIRE(fx_rhi_write_texture(device, textures[i], NULL, bytes, side * side * 4, 0, 0) == FX_RHI_OK);
+    }
+    for (int i = 0; i <= SMALLS; i++) {
+        size_t side = i < SMALLS ? SMALL : LARGE;
+        FX_REQUIRE(fx_rhi_read_texture(device, textures[i], NULL, bytes, side * side * 4) == FX_RHI_OK);
+        bool same = true;
+        for (size_t at = 0; at < side * side && same; at++)
+            same = bytes[at * 4] == (uint8_t)i && bytes[at * 4 + 1] == (uint8_t)(at >> 8) && bytes[at * 4 + 2] == (uint8_t)at && bytes[at * 4 + 3] == 255;
+        FX_CHECK(same);
+        fx_rhi_destroy_texture(device, textures[i]);
+    }
+    free(bytes);
+}
+
 static void a_multisampled_pass_resolves(fx_rhi_device *device) {
     if (!(fx_rhi_device_caps(device)->formats[FX_RHI_RGBA8_UNORM].sample_counts & 4)) return;
     fx_rhi_texture many = target(device, 4, 1), one = target(device, 1, 1);
@@ -353,6 +383,7 @@ static void on(fx_rhi_backend backend, const fx_rhi_gl_hooks *gl, bool software)
     a_pass_clears(device);
     a_draw_lands_where_the_viewport_says(device);
     a_write_reads_back_as_given(device);
+    many_writes_land_as_given(device);
     a_multisampled_pass_resolves(device);
     a_chain_of_levels_is_made(device);
     the_gpu_clock_marks(device);

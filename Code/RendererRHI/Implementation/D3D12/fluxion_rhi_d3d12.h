@@ -151,7 +151,7 @@ typedef struct d3d12_buffer {
     d3d12_version current;       /* a local buffer's is the local resource */
     d3d12_version *spare;
     uint32_t spare_count, spare_capacity;
-    uint8_t *shadow;             /* its bytes on the CPU, which a new version starts as */
+    uint8_t *shadow;             /* its bytes on the CPU, which a new version starts as; a storage one has none */
     size_t written;              /* how far anything was written: a version copies no further */
     uint32_t size;
     ID3D12Resource *local;       /* in the card's memory, or NULL */
@@ -233,13 +233,15 @@ typedef struct d3d12_target {
 } d3d12_target;
 
 /* One recording on its way: its allocator, the fence value its execute
- * signalled (0: none), and the upload arena its copies read from. */
+ * signalled (0: none), the upload arena its copies read from, and whether one
+ * of them reads a staging buffer of its own. */
 typedef struct d3d12_slot {
     ID3D12CommandAllocator *allocator;
     uint64_t value;
     ID3D12Resource *arena;
     uint8_t *arena_mapped;
     uint64_t arena_size, arena_used;
+    bool own;
 } d3d12_slot;
 
 /* What waits for both queues to be past it: an object to release, or (what

@@ -51,15 +51,15 @@ static fx_rhi_result new_version(d3d12_device *d, uint32_t size, d3d12_version *
     return FX_RHI_OK;
 }
 
-/* Through the open list: a buffer a draw in it reads was promoted to what
- * the draw reads it as, one it does not has decayed to COMMON; a tracked
- * one is where its state says. */
-static fx_rhi_result copy_local(d3d12_device *d, d3d12_buffer *b, size_t offset, size_t size) {
+/* Bytes copied in through the open list: a buffer a draw in it reads was
+ * promoted to what the draw reads it as, one it does not has decayed to
+ * COMMON; a tracked one is where its state says. */
+static fx_rhi_result copy_local(d3d12_device *d, d3d12_buffer *b, size_t offset, const void *bytes, size_t size) {
     fx_rhi_result r = d->recording ? FX_RHI_OK : fx_rhi__d3d12_begin_recording(d);
     d3d12_staging s;
     if (!r) r = fx_rhi__d3d12_staging(d, size, 4, &s);
     if (r) return r;
-    memcpy(s.mapped, b->shadow + offset, size);
+    memcpy(s.mapped, bytes, size);
     uint64_t next = d3d12_next(d, D3D12_GRAPHICS);
     if (b->tracked) {
         fx_rhi__d3d12_move_buffer(d, b, D3D12_RESOURCE_STATE_COPY_DEST);
@@ -148,11 +148,13 @@ fx_rhi_result fx_rhi__d3d12_create_buffer(void *impl, const fx_rhi_buffer_desc *
     size_t size = (desc->size + block - 1) / block * block;
     d3d12_buffer *b = calloc(1, sizeof *b);
     if (!b) return FX_RHI_OUT_OF_MEMORY;
-    if (!(b->shadow = calloc(1, size ? size : 1))) return free(b), FX_RHI_OUT_OF_MEMORY;
+    /* A storage buffer's bytes are the GPU's, read back from it, and it is
+     * never renamed: it keeps no copy. */
+    if (!storage && !(b->shadow = calloc(1, size ? size : 1))) return free(b), FX_RHI_OUT_OF_MEMORY;
     b->size = (uint32_t)size, b->reading = reading_of_kind[desc->kind];
     b->storage = storage, b->tracked = !upload && (desc->usage & (FX_RHI_BUFFER_STORAGE | FX_RHI_BUFFER_INDIRECT));
     size_t initial = desc->data ? (desc->data_size < size ? desc->data_size : size) : 0;
-    if (initial) memcpy(b->shadow, desc->data, initial);
+    if (initial && b->shadow) memcpy(b->shadow, desc->data, initial);
     b->written = initial;
     fx_rhi_result r;
     if (upload) {
@@ -163,7 +165,7 @@ fx_rhi_result fx_rhi__d3d12_create_buffer(void *impl, const fx_rhi_buffer_desc *
         r = fx_rhi__d3d12_committed_buffer(d, D3D12_HEAP_TYPE_DEFAULT, size, flags, D3D12_RESOURCE_STATE_COMMON, &b->local);
         if (!r) {
             b->current = (d3d12_version){b->local, NULL, ID3D12Resource_GetGPUVirtualAddress(b->local), {0, 0}};
-            if (initial) r = copy_local(d, b, 0, initial);
+            if (initial) r = copy_local(d, b, 0, desc->data, initial);
         }
     }
     if (r) {
@@ -203,11 +205,11 @@ fx_rhi_result fx_rhi__d3d12_storage_view(d3d12_device *d, d3d12_buffer *b, uint3
 fx_rhi_result fx_rhi__d3d12_update_buffer(void *impl, void *native, size_t offset, const void *bytes, size_t size) {
     d3d12_device *d = impl;
     d3d12_buffer *b = native;
-    memcpy(b->shadow + offset, bytes, size);
+    if (b->shadow) memcpy(b->shadow + offset, bytes, size);
     if (offset + size > b->written) b->written = offset + size;
     if (!b->local) return write_version(d, b, offset, size);
     /* A tracked buffer stays on the card: its states are said there. */
-    return ++b->rewrites < D3D12_RESTLESS || b->tracked ? copy_local(d, b, offset, size) : unsettle(d, b);
+    return ++b->rewrites < D3D12_RESTLESS || b->tracked ? copy_local(d, b, offset, bytes, size) : unsettle(d, b);
 }
 
 /* Only shaders write a storage buffer: any other is as the CPU wrote it. One
