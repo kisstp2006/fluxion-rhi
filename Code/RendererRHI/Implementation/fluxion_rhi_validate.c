@@ -543,6 +543,7 @@ fx_rhi_result fx_rhi__validate(fx_rhi_device *device, fx_rhi_queue queue) {
             const fx_rhi_texture_entry *t = fx_rhi__pool_get(&device->textures, c->handle);
             if (!t) REFUSE_AT("set_texture: the texture is not alive");
             if (!(t->usage & FX_RHI_USAGE_SAMPLED)) REFUSE_AT("set_texture: the texture was not made with FX_RHI_USAGE_SAMPLED");
+            if (fx_rhi__never_sampled(t)) REFUSE_AT("set_texture: an outside texture handed back as a render target or for depth writes is never sampled");
             if (!fx_rhi__pool_get(&device->samplers, c->sampler)) REFUSE_AT("set_texture: the sampler is not alive");
             bound *side = in_pass ? &state.drawing : &state.dispatches;
             if (t->usage & FX_RHI_USAGE_STORAGE) {

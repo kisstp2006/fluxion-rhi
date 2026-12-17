@@ -746,10 +746,13 @@ FX_RHI_API uintptr_t fx_rhi_texture_native(fx_rhi_device *device, fx_rhi_texture
 
 /* What an image made outside the device is in between the device's submits:
  * the state it arrives in, and the state every submit that touched it leaves
- * it in, whatever barriers moved it to on the way. A texture the device made
- * rests in one of them too, so its image can be wrapped as well: SAMPLED with
- * FX_RHI_USAGE_SAMPLED, RENDER_TARGET when multisampled, and DEPTH_WRITE a
- * depth texture without FX_RHI_USAGE_SAMPLED. */
+ * it in, whatever barriers moved it to on the way. One handed back as
+ * RENDER_TARGET or DEPTH_WRITE is drawn into, copied into and copied from,
+ * never sampled; one handed back SAMPLED is sampled as the device's own. A
+ * texture the device made rests in one of them too, so its image can be
+ * wrapped as well: SAMPLED with FX_RHI_USAGE_SAMPLED, RENDER_TARGET when
+ * multisampled, and DEPTH_WRITE a depth texture without
+ * FX_RHI_USAGE_SAMPLED. */
 typedef enum fx_rhi_outside_state {
     FX_RHI_OUTSIDE_RENDER_TARGET = 0, /* D3D12 RENDER_TARGET; Vulkan COLOR_ATTACHMENT_OPTIMAL */
     FX_RHI_OUTSIDE_DEPTH_WRITE,       /* D3D12 DEPTH_WRITE; Vulkan DEPTH_STENCIL_ATTACHMENT_OPTIMAL */
@@ -763,19 +766,22 @@ typedef struct fx_rhi_outside_texture_desc {
 } fx_rhi_outside_texture_desc;   /* 96 bytes */
 
 /* A texture over an image made outside the device, such as an XR runtime's
- * swapchain image: drawn into, copied, sampled and written as the device's
- * own, with views for the description's format and usage. The image is
- * never the texture's: destroying the texture, or closing the device, leaves
- * it, and on Direct3D drops only the reference the texture took. It is in
- * the state the description says between submits: a barrier moves it for the
- * rest of its submit, and every submit ends by handing it back. Since every
- * submit hands it back, each list finds it in FX_RHI_ACCESS_READ. Refused
- * with INVALID_ARGUMENT for no image, data, more than one level, a dimension
- * other than D2 and D2_ARRAY, DEPTH_WRITE for a colour format or
- * RENDER_TARGET for a depth one, and on Direct3D an image whose width,
- * height, layers or samples are not the description's or that has more than
- * one level; as fx_rhi_create_texture refuses the description; UNSUPPORTED
- * on NONE, GL, GLES and WebGL, which have no images. */
+ * swapchain image: drawn into, copied and written as the device's own, with
+ * views for the description's format and usage, and sampled only when it is
+ * handed back SAMPLED: fx_rhi_cmd_set_texture (refusing its list) and
+ * fx_rhi_bindless_texture refuse one handed back as RENDER_TARGET or
+ * DEPTH_WRITE with INVALID_ARGUMENT. The image is never the texture's:
+ * destroying the texture, or closing the device, leaves it, and on Direct3D
+ * drops only the reference the texture took. It is in the state the
+ * description says between submits: a barrier moves it for the rest of its
+ * submit, and every submit ends by handing it back. Since every submit hands
+ * it back, each list finds it in FX_RHI_ACCESS_READ. Refused with
+ * INVALID_ARGUMENT for no image, data, more than one level, a dimension other
+ * than D2 and D2_ARRAY, DEPTH_WRITE for a colour format or RENDER_TARGET for
+ * a depth one, and on Direct3D an image whose width, height, layers or
+ * samples are not the description's or that has more than one level; as
+ * fx_rhi_create_texture refuses the description; UNSUPPORTED on NONE, GL,
+ * GLES and WebGL, which have no images. */
 FX_RHI_API fx_rhi_result fx_rhi_wrap_texture(fx_rhi_device *device, const fx_rhi_outside_texture_desc *desc, fx_rhi_texture *out);
 
 FX_RHI_API fx_rhi_result fx_rhi_create_sampler(fx_rhi_device *device, const fx_rhi_sampler_desc *desc, fx_rhi_sampler *out);
@@ -790,7 +796,9 @@ FX_RHI_API void fx_rhi_destroy_pipeline(fx_rhi_device *device, fx_rhi_pipeline p
 FX_RHI_API fx_rhi_result fx_rhi_create_bindless(fx_rhi_device *device, const fx_rhi_bindless_desc *desc, fx_rhi_bindless *out);
 FX_RHI_API void fx_rhi_destroy_bindless(fx_rhi_device *device, fx_rhi_bindless table);
 /* Put a sampled texture (or none) at an index; a texture destroyed later
- * must not be read through it. */
+ * must not be read through it. Refused with INVALID_ARGUMENT for a texture
+ * not made with FX_RHI_USAGE_SAMPLED and an outside texture handed back as
+ * RENDER_TARGET or DEPTH_WRITE, which is never sampled. */
 FX_RHI_API fx_rhi_result fx_rhi_bindless_texture(fx_rhi_device *device, fx_rhi_bindless table, uint32_t index, fx_rhi_texture texture);
 FX_RHI_API fx_rhi_result fx_rhi_bindless_sampler(fx_rhi_device *device, fx_rhi_bindless table, uint32_t index, fx_rhi_sampler sampler);
 

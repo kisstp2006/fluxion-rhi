@@ -207,11 +207,14 @@ static fx_rhi_result resolve_texture(fx_rhi_device *device, fx_rhi_texture_desc 
     return FX_RHI_OK;
 }
 
-/* The backend's texture of a resolved description, kept under a handle. */
-static fx_rhi_result keep_texture(fx_rhi_device *device, const fx_rhi_texture_desc *desc, void *native, bool outside, fx_rhi_texture *out) {
+/* The backend's texture of a resolved description, kept under a handle;
+ * outside is the description of the image it wraps, NULL for its own. */
+static fx_rhi_result keep_texture(fx_rhi_device *device, const fx_rhi_texture_desc *desc, void *native, const fx_rhi_outside_texture_desc *outside,
+                                  fx_rhi_texture *out) {
     fx_rhi_texture_entry entry = {.native = native, .dimension = desc->dimension, .width = desc->width, .height = desc->height,
                                   .depth_or_layers = desc->depth_or_layers, .mip_levels = desc->mip_levels, .samples = desc->samples,
-                                  .format = desc->format, .usage = desc->usage, .outside = outside};
+                                  .format = desc->format, .usage = desc->usage, .outside = outside != NULL,
+                                  .outside_state = outside ? (uint8_t)outside->state : 0};
     return keep(device, &device->textures, &entry, device->vt->destroy_texture, &out->bits);
 }
 
@@ -222,7 +225,7 @@ fx_rhi_result fx_rhi_create_texture(fx_rhi_device *device, const fx_rhi_texture_
     if (r) return r;
     void *native = NULL;
     if ((r = device->vt->create_texture(device->impl, &desc, &native))) return r;
-    return keep_texture(device, &desc, native, false, out);
+    return keep_texture(device, &desc, native, NULL, out);
 }
 
 fx_rhi_result fx_rhi_wrap_texture(fx_rhi_device *device, const fx_rhi_outside_texture_desc *in, fx_rhi_texture *out) {
@@ -245,7 +248,7 @@ fx_rhi_result fx_rhi_wrap_texture(fx_rhi_device *device, const fx_rhi_outside_te
     if (r == FX_RHI_INVALID_ARGUMENT)
         return FX_RHI_REFUSE(device, "wrap_texture: the image is not the shape described - its width, height, layers, samples or levels differ");
     if (r) return r;
-    return keep_texture(device, shape, native, true, out);
+    return keep_texture(device, shape, native, &desc, out);
 }
 
 void fx_rhi_destroy_texture(fx_rhi_device *device, fx_rhi_texture texture) {
@@ -471,6 +474,8 @@ fx_rhi_result fx_rhi_bindless_texture(fx_rhi_device *device, fx_rhi_bindless tab
     if (texture.bits) {
         if (!(t = fx_rhi__pool_get(&device->textures, texture.bits))) return FX_RHI_INVALID_HANDLE;
         if (!(t->usage & FX_RHI_USAGE_SAMPLED)) return FX_RHI_REFUSE(device, "bindless_texture: the texture was not made with FX_RHI_USAGE_SAMPLED");
+        if (fx_rhi__never_sampled(t))
+            return FX_RHI_REFUSE(device, "bindless_texture: an outside texture handed back as a render target or for depth writes is never sampled");
     }
     return device->vt->bindless_texture(device->impl, entry->native, index, t ? t->native : NULL);
 }

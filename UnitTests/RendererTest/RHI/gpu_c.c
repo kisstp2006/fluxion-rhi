@@ -281,6 +281,7 @@ static void the_gpu_clock_marks(fx_rhi_device *device) {
     fx_rhi_destroy_texture(device, t);
 }
 
+#if defined(_WIN32)
 /* A shader cache in memory: what a second device finds is not compiled again. */
 typedef struct memory_cache {
     uint8_t keys[4][32];
@@ -350,6 +351,7 @@ static void hlsl_compiled_ahead_is_found(bool software) {
     }
     for (int i = 0; i < kept.count; i++) free(kept.bytes[i]);
 }
+#endif
 
 #if defined(_WIN32)
 /* A window of its own, never shown, for a swap chain: cleared, presented,
@@ -655,6 +657,74 @@ static void a_barrier_hands_back(fx_rhi_device *device) {
     fx_rhi_destroy_texture(device, own);
 }
 
+/* One array texture attached twice in a pass, a layer each, cleared to two
+ * colours: each layer keeps its own, and the texture ends the pass where it
+ * rests. Its image, wrapped as resting there too, is read through the
+ * wrapper, so on Direct3D 12 a texture left as a render target is a debug
+ * layer error. */
+static void a_texture_attached_twice_ends_at_rest(fx_rhi_device *device) {
+    enum { LAYERS = 2 };
+    fx_rhi_texture_desc shape = {.dimension = FX_RHI_D2_ARRAY, .width = SIDE, .height = SIDE, .depth_or_layers = LAYERS,
+                                 .format = FX_RHI_RGBA8_UNORM, .usage = FX_RHI_USAGE_SAMPLED | FX_RHI_USAGE_RENDER_TARGET};
+    fx_rhi_texture own = made(device, &shape), wrapped = wrap(device, own, shape, FX_RHI_OUTSIDE_SAMPLED);
+#if defined(_WIN32)
+    ID3D12InfoQueue *messages = messages_of(device);
+#endif
+    fx_rhi_pass_desc pass = clear_to(own, 1, 0, 0);
+    pass.colors[1] = clear_to(own, 0, 0, 1).colors[0];
+    pass.colors[1].layer = 1;
+    pass.color_count = LAYERS;
+    fx_rhi_begin(device);
+    fx_rhi_cmd_begin_pass(device, &pass);
+    fx_rhi_cmd_end_pass(device);
+    FX_CHECK(submitted(device));
+    for (uint32_t layer = 0; layer < LAYERS; layer++) {
+        fx_rhi_subresource sub = {0, layer};
+        fx_rhi_result result = fx_rhi_read_texture(device, wrapped, &sub, pixels, sizeof pixels);
+        if (result != FX_RHI_OK) fprintf(stderr, "read: %s\n", fx_rhi_device_diagnostics(device));
+        FX_REQUIRE(result == FX_RHI_OK);
+        FX_CHECK(layer ? is(at(SIDE / 2, SIDE / 2, SIDE), 0, 0, 255) : is(at(SIDE / 2, SIDE / 2, SIDE), 255, 0, 0));
+    }
+#if defined(_WIN32)
+    if (messages) FX_CHECK(errors_among(messages) == 0);
+#endif
+    fx_rhi_destroy_texture(device, wrapped);
+    fx_rhi_destroy_texture(device, own);
+}
+
+/* An image that arrives as a render target is drawn into, never sampled:
+ * binding it for sampling is refused, in a list and in a bindless table,
+ * and one that arrives sampled binds. The refusals come before anything is
+ * recorded, so the image, the device's own and resting sampled, never meets
+ * the state its wrapper says. */
+static void an_outside_target_is_never_sampled(fx_rhi_device *device) {
+    fx_rhi_texture_desc shape = {.width = SIDE, .height = SIDE, .format = FX_RHI_RGBA8_UNORM,
+                                 .usage = FX_RHI_USAGE_SAMPLED | FX_RHI_USAGE_RENDER_TARGET};
+    fx_rhi_texture own = made(device, &shape), canvas = target(device, 1, 1);
+    fx_rhi_texture drawn = wrap(device, own, shape, FX_RHI_OUTSIDE_RENDER_TARGET), sampled = wrap(device, own, shape, FX_RHI_OUTSIDE_SAMPLED);
+    fx_rhi_sampler sampler = {0};
+    FX_REQUIRE(fx_rhi_create_sampler(device, &(fx_rhi_sampler_desc){0}, &sampler) == FX_RHI_OK);
+    fx_rhi_pass_desc pass = clear_to(canvas, 0, 0, 1);
+    fx_rhi_begin(device);
+    fx_rhi_cmd_begin_pass(device, &pass);
+    fx_rhi_cmd_set_texture(device, 0, drawn, sampler);
+    fx_rhi_cmd_end_pass(device);
+    FX_CHECK(fx_rhi_submit(device) == FX_RHI_INVALID_ARGUMENT && strstr(fx_rhi_device_diagnostics(device), "outside texture"));
+    if (fx_rhi_device_caps(device)->features & FX_RHI_FEATURE_BINDLESS) {
+        fx_rhi_bindless table = {0};
+        FX_REQUIRE(fx_rhi_create_bindless(device, &(fx_rhi_bindless_desc){.textures = 1, .samplers = 1}, &table) == FX_RHI_OK);
+        FX_CHECK(fx_rhi_bindless_texture(device, table, 0, drawn) == FX_RHI_INVALID_ARGUMENT);
+        FX_CHECK(strstr(fx_rhi_device_diagnostics(device), "outside texture"));
+        FX_CHECK(fx_rhi_bindless_texture(device, table, 0, sampled) == FX_RHI_OK);
+        fx_rhi_destroy_bindless(device, table);
+    }
+    fx_rhi_destroy_sampler(device, sampler);
+    fx_rhi_destroy_texture(device, sampled);
+    fx_rhi_destroy_texture(device, drawn);
+    fx_rhi_destroy_texture(device, canvas);
+    fx_rhi_destroy_texture(device, own);
+}
+
 /* On Direct3D, which can ask an image its shape, an image described as
  * another shape is refused. */
 static void a_wrong_shape_is_refused(fx_rhi_device *device) {
@@ -677,8 +747,8 @@ static void closing_leaves_the_image(fx_rhi_backend backend, bool software) {
     fx_rhi_texture_desc shape = {.width = SIDE, .height = SIDE, .format = FX_RHI_RGBA8_UNORM,
                                  .usage = FX_RHI_USAGE_SAMPLED | FX_RHI_USAGE_RENDER_TARGET};
     fx_rhi_texture own = made(device, &shape);
-    uintptr_t image = fx_rhi_texture_native(device, own);
 #if defined(_WIN32)
+    uintptr_t image = fx_rhi_texture_native(device, own);
     if (backend != FX_RHI_VULKAN) IUnknown_AddRef((IUnknown *)image);
 #endif
     wrap(device, own, shape, FX_RHI_OUTSIDE_SAMPLED);
@@ -857,6 +927,8 @@ static void on(fx_rhi_backend backend, const fx_rhi_gl_hooks *gl, bool software)
         a_wrapped_target_hands_back(device);
         a_wrapped_depth_keeps_its_depth(device);
         a_barrier_hands_back(device);
+        a_texture_attached_twice_ends_at_rest(device);
+        an_outside_target_is_never_sampled(device);
         if (backend != FX_RHI_VULKAN) a_wrong_shape_is_refused(device);
     }
 #if defined(_WIN32)

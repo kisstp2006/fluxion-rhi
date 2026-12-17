@@ -280,11 +280,12 @@ static fx_rhi_result begin_pass(d3d12_device *d, fx_rhi_device *device, const fx
 
 /* Resolves done, then every attachment back where it waits: a texture where
  * it was before the pass (its rest, or where a barrier of this submit put an
- * outside one), a back buffer ready to present. */
+ * outside one), a back buffer ready to present. The last attachment goes
+ * first, so a texture attached twice ends where the pass found it. */
 void fx_rhi__d3d12_end_target(d3d12_device *d) {
     d3d12_target *tg = &d->target;
     if (!d->in_pass) return;
-    for (uint32_t i = 0; i < tg->count; i++) {
+    for (uint32_t i = tg->count; i-- > 0;) {
         d3d12_texture *t = tg->textures[i];
         const d3d12_resolve *v = &tg->resolves[i];
         if (v->resource) {

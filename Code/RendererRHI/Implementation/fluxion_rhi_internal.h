@@ -77,6 +77,12 @@ static inline void fx_rhi__clear_log(fx_rhi_device *device) {
     device->log_text[0] = 0;
 }
 
+/* An outside texture handed back as a render target or for depth writes:
+ * drawn into and copied, never sampled. */
+static inline bool fx_rhi__never_sampled(const fx_rhi_texture_entry *texture) {
+    return texture->outside && texture->outside_state != FX_RHI_OUTSIDE_SAMPLED;
+}
+
 /* The list's checks, before the backend sees it, for a queue; then, once it
  * has taken the list, the access its barriers left resources in. */
 fx_rhi_result fx_rhi__validate(fx_rhi_device *device, fx_rhi_queue queue);

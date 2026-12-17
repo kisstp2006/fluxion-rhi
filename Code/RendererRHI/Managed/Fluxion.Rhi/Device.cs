@@ -191,9 +191,9 @@ public sealed unsafe class Device : IDisposable
         return info;
     }
 
-    /// <summary>A texture over an image made outside the device, such as an XR runtime's swapchain image: drawn into,
-    /// copied and sampled as the device's own, and handed back after every submit in the state it came in. Destroying
-    /// it, or the device, leaves the image.</summary>
+    /// <summary>A texture over an image made outside the device, such as an XR runtime's swapchain image: drawn into
+    /// and copied as the device's own, sampled only when it is handed back <see cref="OutsideState.Sampled"/>, and handed
+    /// back after every submit in the state it came in. Destroying it, or the device, leaves the image.</summary>
     public Texture Wrap(OutsideTextureDesc desc, string? label = null)
     {
         using var arena = new Utf8Arena();

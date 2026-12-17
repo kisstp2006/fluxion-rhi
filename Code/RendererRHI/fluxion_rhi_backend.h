@@ -34,7 +34,8 @@ FX_RHI_API void fx_rhi_log_write(fx_rhi_log *log, const char *text, size_t lengt
  * the last list the device took left a storage resource open to; pending and
  * listed are the core's while it checks a list. An outside texture wraps an
  * image made outside the device, handed back after every submit, so every
- * list finds it in READ. */
+ * list finds it in READ; outside_state is the fx_rhi_outside_state it is
+ * handed back in, and one that is not SAMPLED is never sampled. */
 typedef struct fx_rhi_buffer_entry {
     void *native;
     fx_rhi_buffer_kind kind;
@@ -53,6 +54,7 @@ typedef struct fx_rhi_texture_entry {
     uint32_t usage;
     uint8_t access, pending;
     bool outside;
+    uint8_t outside_state;
     uint32_t listed;
 } fx_rhi_texture_entry;
 

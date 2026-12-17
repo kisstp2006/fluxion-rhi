@@ -103,7 +103,8 @@ public unsafe struct TextureDesc
 }
 
 /// <summary>What an image made outside the device is in between the device's submits: the state it arrives in, and the
-/// state every submit that touched it leaves it in, whatever barriers moved it to on the way.</summary>
+/// state every submit that touched it leaves it in, whatever barriers moved it to on the way. One not
+/// <see cref="OutsideState.Sampled"/> is drawn into and copied, never sampled.</summary>
 public enum OutsideState { RenderTarget, DepthWrite, Sampled }
 
 /// <summary>An image made outside the device, such as an XR runtime's swapchain image, for <see cref="Device.Wrap"/>.</summary>

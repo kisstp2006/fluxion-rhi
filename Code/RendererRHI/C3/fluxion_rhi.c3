@@ -577,7 +577,7 @@ extern fn long Device.native_format(self, Format format) @cname("fx_rhi_native_f
 <* The texture's own image: an ID3D11Texture2D* or 3D, an ID3D12Resource* or a VkImage; 0 where there is none. *>
 extern fn uptr Device.texture_native(self, Texture texture) @cname("fx_rhi_texture_native");
 
-<* What an image made outside the device is in between the device's submits: the state it arrives in, and the state every submit that touched it leaves it in. *>
+<* What an image made outside the device is in between the device's submits: the state it arrives in, and the state every submit that touched it leaves it in. One not SAMPLED is drawn into and copied, never sampled. *>
 constset OutsideState : inline CInt { RENDER_TARGET = 0, DEPTH_WRITE = 1, SAMPLED = 2 }
 
 struct OutsideTextureDesc
@@ -589,7 +589,7 @@ struct OutsideTextureDesc
 
 extern fn Result fx_rhi_wrap_texture(Device device, OutsideTextureDesc* desc, Texture* out);
 
-<* A texture over an image made outside the device, such as an XR runtime's swapchain image, used as the device's own and handed back after every submit; destroying it leaves the image. *>
+<* A texture over an image made outside the device, such as an XR runtime's swapchain image, used as the device's own, sampled only when handed back SAMPLED, and handed back after every submit; destroying it leaves the image. *>
 fn Texture? Device.wrap_texture(self, OutsideTextureDesc* desc)
 {
 	Texture out;
