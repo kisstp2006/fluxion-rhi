@@ -47,6 +47,9 @@ const webgl_sources: []const []const u8 = &.{
 /// What Direct3D 11 and 12 share.
 const d3dcommon_source = "D3DCommon/fluxion_rhi_d3d.c";
 
+/// AMD's upscaler, for the Direct3D 12 and Vulkan backends on Windows.
+const upscale_source = "Upscale/fluxion_rhi_ffx.c";
+
 /// The Direct3D 11 backend, on Windows.
 const d3d11_sources: []const []const u8 = &.{
     "D3D11/fluxion_rhi_d3d11_device.c",
@@ -99,6 +102,11 @@ pub fn build(b: *std.Build) void {
     const native = b.step("native", "Build the C core as a static and a shared library, with its headers");
     native.dependOn(&b.addInstallArtifact(static, .{}).step);
     if (!wasm) native.dependOn(&b.addInstallArtifact(shared, .{}).step);
+    // AMD's upscaler, as AMD builds and signs it, beside the shared library where a folder of it is given.
+    if (b.option([]const u8, "ffx", "A folder with AMD's amd_fidelityfx_dx12.dll and amd_fidelityfx_vk.dll, installed beside the library")) |ffx| {
+        for ([_][]const u8{ "amd_fidelityfx_dx12.dll", "amd_fidelityfx_vk.dll" }) |name|
+            native.dependOn(&b.addInstallBinFile(.{ .cwd_relative = b.pathJoin(&.{ ffx, name }) }, name).step);
+    }
     b.getInstallStep().dependOn(native);
 
     // zig build test: the C API from C, on the backend that needs no GPU.
@@ -307,6 +315,8 @@ fn coreLibrary(
         m.addCSourceFiles(.{ .root = b.path(impl_dir), .files = vulkan_sources, .flags = flags.items });
         m.addCSourceFile(.{ .file = b.dependency("fluxion_vulkan", .{}).path("Code/RendererVulkan/Implementation/fluxion_vulkan.c"), .flags = c_flags });
     }
+    if ((backends.d3d or backends.vulkan) and target.result.os.tag == .windows)
+        m.addCSourceFiles(.{ .root = b.path(impl_dir), .files = &.{upscale_source}, .flags = flags.items });
     // The loader the GL tables, the Direct3D DLLs and Vulkan are opened through, inside.
     if (backends.gl or backends.d3d or backends.vulkan) {
         m.addCSourceFile(.{ .file = b.dependency("fluxion_dyn", .{}).path("Code/Foundation/System/Implementation/fluxion_dyn.c"), .flags = c_flags });

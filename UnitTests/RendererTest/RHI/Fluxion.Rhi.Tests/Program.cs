@@ -25,11 +25,12 @@ static partial class Program
 
     static void Layouts()
     {
-        Check(Rhi.AbiVersion == 3, "the ABI version");
+        Check(Rhi.AbiVersion == 4, "the ABI version");
         Check(Unsafe.SizeOf<Command>() == 48 && Unsafe.SizeOf<ColorAttachment>() == 64 && Unsafe.SizeOf<PassDesc>() == 552, "commands and passes");
         Check(Unsafe.SizeOf<Caps>() == 208 && Unsafe.SizeOf<TextureDesc>() == 80 && Unsafe.SizeOf<DeviceDesc>() == 40, "caps and descriptions");
         Check(Unsafe.SizeOf<SamplerDesc>() == 48 && Unsafe.SizeOf<SurfaceDesc>() == 48 && Unsafe.SizeOf<Timings>() == 264, "samplers, surfaces, timings");
         Check(Unsafe.SizeOf<DrawIndexedArguments>() == 20 && Unsafe.SizeOf<DispatchArguments>() == 12, "indirect arguments");
+        Check(Unsafe.SizeOf<UpscaleDesc>() == 80, "an upscale's description");
     }
 
     static void Formats()
@@ -88,6 +89,16 @@ static partial class Program
         list.Draw(4);
         list.EndPass();
         Check(Fails(() => device.Submit(list)) == Result.InvalidArgument && device.Diagnostics.Contains("command 2"), "a draw with nothing bound");
+
+        // An upscale where the device has no upscaler, refused and named, from a list and one at a time.
+        Check((device.Caps.Features & Features.Upscale) == 0, "no upscaler where nothing draws");
+        var upscale = new UpscaleDesc { Color = target, Depth = target, Motion = target, Output = target, RenderWidth = 8, RenderHeight = 8 };
+        list.Clear();
+        list.Upscale(upscale);
+        Check(Fails(() => device.Submit(list)) == Result.Unsupported && device.Diagnostics.Contains("no upscaler"), "an upscale without an upscaler");
+        device.Begin();
+        device.CmdUpscale(upscale);
+        Check(Fails(() => device.Submit()) == Result.Unsupported, "an upscale without an upscaler, one at a time");
 
         // One at a time, too.
         device.Begin();

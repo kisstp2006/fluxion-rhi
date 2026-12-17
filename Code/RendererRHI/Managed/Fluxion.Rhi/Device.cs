@@ -392,4 +392,9 @@ public sealed unsafe class Device : IDisposable
     public void CmdBarrier(GpuBuffer buffer, Access after) => Native.fx_rhi_cmd_barrier_buffer(Live, buffer, after);
     public void CmdBarrier(Texture texture, Access after) => Native.fx_rhi_cmd_barrier_texture(Live, texture, after);
     public void CmdBarrierAll() => Native.fx_rhi_cmd_barrier_all(Live);
+
+    public void CmdUpscale(in UpscaleDesc upscale)
+    {
+        fixed (UpscaleDesc* u = &upscale) Native.fx_rhi_cmd_upscale(Live, u);
+    }
 }

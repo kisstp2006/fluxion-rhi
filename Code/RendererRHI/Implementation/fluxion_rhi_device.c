@@ -148,6 +148,7 @@ void fx_rhi_device_close(fx_rhi_device *device) {
     device->vt->close(device->impl);
     free(device->list.commands);
     free(device->passes);
+    free(device->upscales);
     free(device->moved);
     free(device);
 }

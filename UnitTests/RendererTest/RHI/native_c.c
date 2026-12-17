@@ -617,6 +617,69 @@ static void generate_mips_outside_a_pass(void) {
     fx_rhi_device_close(device);
 }
 
+/* An upscaler, and the compute that writes its output: what a Direct3D 12 or
+ * Vulkan device beside AMD's library says. */
+static void upscaling_caps(fx_rhi_caps *caps) {
+    caps->features |= FX_RHI_FEATURE_UPSCALE | FX_RHI_FEATURE_COMPUTE;
+    caps->formats[FX_RHI_RGBA16_FLOAT].flags |= FX_RHI_FORMAT_STORAGE;
+}
+
+static void an_upscale_is_checked_and_copied(void) {
+    fx_rhi_device *plain = nothing();
+    FX_CHECK(!(fx_rhi_device_caps(plain)->features & FX_RHI_FEATURE_UPSCALE));
+    fx_rhi_upscale_desc lacked = {.render_width = 8, .render_height = 8};
+    fx_rhi_begin(plain);
+    fx_rhi_cmd_upscale(plain, &lacked);
+    FX_CHECK(fx_rhi_submit(plain) == FX_RHI_UNSUPPORTED && says(plain, "no upscaler"));
+    fx_rhi_device_close(plain);
+
+    fx_rhi_device *device = tweaked(upscaling_caps);
+    enum { DRAWN = 8, SHOWN = 16 };
+    fx_rhi_upscale_desc u = {
+        .color = texture(device, TEX(.width = DRAWN, .height = DRAWN, .format = FX_RHI_RGBA16_FLOAT, .usage = BOTH)),
+        .depth = texture(device, TEX(.width = DRAWN, .height = DRAWN, .format = FX_RHI_DEPTH32_FLOAT, .usage = BOTH)),
+        .motion = texture(device, TEX(.width = DRAWN, .height = DRAWN, .format = FX_RHI_RG16_FLOAT, .usage = BOTH)),
+        .output = texture(device, TEX(.width = SHOWN, .height = SHOWN, .format = FX_RHI_RGBA16_FLOAT, .usage = FX_RHI_USAGE_SAMPLED | FX_RHI_USAGE_STORAGE)),
+        .render_width = DRAWN, .render_height = DRAWN, .frame_seconds = 1.0f / 60, .near_plane = 0.1f, .vertical_fov = 1,
+        .flags = FX_RHI_UPSCALE_HDR | FX_RHI_UPSCALE_DEPTH_REVERSED | FX_RHI_UPSCALE_DEPTH_INFINITE,
+    };
+    fx_rhi_begin(device);
+    fx_rhi_cmd_upscale(device, &u);
+    FX_CHECK(fx_rhi_submit(device) == FX_RHI_INVALID_ARGUMENT && says(device, "barrier to STORAGE"));
+
+    /* The list keeps its own copy: a description changed after it is recorded changes nothing. */
+    fx_rhi_upscale_desc later = u;
+    fx_rhi_begin(device);
+    fx_rhi_cmd_barrier_texture(device, u.output, FX_RHI_ACCESS_STORAGE);
+    fx_rhi_cmd_upscale(device, &later);
+    later.render_width = 0;
+    FX_CHECK(fx_rhi_submit(device) == FX_RHI_OK);
+
+    fx_rhi_upscale_desc wrong = u;
+    wrong.render_width = SHOWN;
+    fx_rhi_begin(device);
+    fx_rhi_cmd_upscale(device, &wrong);
+    FX_CHECK(fx_rhi_submit(device) == FX_RHI_INVALID_ARGUMENT && says(device, "as large as the drawn frame"));
+    wrong = u;
+    wrong.motion = u.color;
+    wrong.depth = u.motion;
+    fx_rhi_begin(device);
+    fx_rhi_cmd_upscale(device, &wrong);
+    FX_CHECK(fx_rhi_submit(device) == FX_RHI_INVALID_ARGUMENT && says(device, "depth is DEPTH32_FLOAT"));
+    wrong = u;
+    wrong.output = u.color;
+    fx_rhi_begin(device);
+    fx_rhi_cmd_upscale(device, &wrong);
+    FX_CHECK(fx_rhi_submit(device) == FX_RHI_INVALID_ARGUMENT && says(device, "FX_RHI_USAGE_STORAGE"));
+    fx_rhi_pass_desc pass = to_texture(u.color);
+    fx_rhi_begin(device);
+    fx_rhi_cmd_begin_pass(device, &pass);
+    fx_rhi_cmd_upscale(device, &u);
+    fx_rhi_cmd_end_pass(device);
+    FX_CHECK(fx_rhi_submit(device) == FX_RHI_INVALID_ARGUMENT && says(device, "inside a pass"));
+    fx_rhi_device_close(device);
+}
+
 static void fewer_colour_attachments(void) {
     fx_rhi_device *device = tweaked(modest_caps);
     fx_rhi_pass_desc pass = to_texture(texture(device, TEX(.width = 8, .height = 8, .usage = RT)));
@@ -772,6 +835,7 @@ int main(void) {
     multisampled_passes_resolve();
     generate_mips_outside_a_pass();
     fewer_colour_attachments();
+    an_upscale_is_checked_and_copied();
     choosing_a_backend();
     formats_know_their_sizes();
     the_log_prints_without_a_c_library();

@@ -39,27 +39,47 @@ static void push_pass(fx_rhi_device *device, const fx_rhi_pass_desc *pass) {
     device->passes[device->pass_count++] = *pass;
 }
 
+/* So is an upscale's description. */
+static void push_upscale(fx_rhi_device *device, const fx_rhi_upscale_desc *desc) {
+    if (device->upscale_count == device->upscale_capacity) {
+        uint32_t capacity = device->upscale_capacity ? device->upscale_capacity * 2 : 2;
+        fx_rhi_upscale_desc *upscales = realloc(device->upscales, capacity * sizeof *upscales);
+        if (!upscales) {
+            device->out_of_memory = true;
+            return;
+        }
+        device->upscales = upscales;
+        device->upscale_capacity = capacity;
+    }
+    fx_rhi__push(device, FX_RHI_CMD_UPSCALE, device->upscale_count);
+    device->upscales[device->upscale_count++] = *desc;
+}
+
+const fx_rhi_upscale_desc *fx_rhi_upscale_of(fx_rhi_device *device, uint32_t slot) { return slot < device->upscale_count ? &device->upscales[slot] : NULL; }
+
 void fx_rhi_begin(fx_rhi_device *device) {
     device->list.count = 0;
-    device->pass_count = 0;
+    device->pass_count = device->upscale_count = 0;
     device->out_of_memory = false;
 }
 
-/* Copied in runs between the passes, the room made once. */
+/* Copied in runs between the passes and upscales, the room made once. */
 void fx_rhi_record(fx_rhi_device *device, const fx_rhi_command *commands, size_t count) {
     if (!reserve(device, count)) return;
     for (size_t i = 0; i < count;) {
         size_t run = i;
-        while (run < count && commands[run].kind != FX_RHI_CMD_BEGIN_PASS) run++;
+        while (run < count && commands[run].kind != FX_RHI_CMD_BEGIN_PASS && commands[run].kind != FX_RHI_CMD_UPSCALE) run++;
         memcpy(device->list.commands + device->list.count, commands + i, (run - i) * sizeof *commands);
         device->list.count += run - i;
-        if (run < count) push_pass(device, commands[run].u.pass);
+        if (run < count && commands[run].kind == FX_RHI_CMD_BEGIN_PASS) push_pass(device, commands[run].u.pass);
+        else if (run < count) push_upscale(device, commands[run].u.upscale);
         i = run + 1;
     }
 }
 
 /* The exported calls, for other languages: the inline ones, out of line. */
 void fx_rhi_cmd_begin_pass(fx_rhi_device *device, const fx_rhi_pass_desc *pass) { push_pass(device, pass); }
+void fx_rhi_cmd_upscale(fx_rhi_device *device, const fx_rhi_upscale_desc *desc) { push_upscale(device, desc); }
 void (fx_rhi_cmd_end_pass)(fx_rhi_device *device) { fx_rhi__cmd_end_pass(device); }
 void (fx_rhi_cmd_set_pipeline)(fx_rhi_device *device, fx_rhi_pipeline pipeline) { fx_rhi__cmd_set_pipeline(device, pipeline); }
 void (fx_rhi_cmd_set_viewport)(fx_rhi_device *device, fx_rhi_viewport viewport) { fx_rhi__cmd_set_viewport(device, viewport); }

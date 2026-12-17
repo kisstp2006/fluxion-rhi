@@ -143,6 +143,19 @@ place of vertices. `fx_rhi_set_color_space` remakes a surface in scRGB or
 HDR10 where `fx_rhi_surface_color_spaces` says the display takes it, and
 `fx_rhi_surface_format` names the format its pipelines draw in.
 
+`fx_rhi_cmd_upscale` makes a frame drawn smaller into a larger one from it
+and the frames before, by AMD FidelityFX Super Resolution 3.1: colour, depth
+and motion in `READ`, the output in `STORAGE`, and the projection's jitter,
+the motion's scale and the camera's planes beside them. The frames before
+are the output texture's own, made the first time and again when the flags
+change or the drawn size grows past them, and gone with the texture. AMD's
+`amd_fidelityfx_dx12.dll` and `amd_fidelityfx_vk.dll`, as AMD builds and
+signs them, are opened from the folder this library is in; where they are
+not, there is no upscaler. AMD's Vulkan library takes what a device lists as
+turned on, so a Vulkan device turns on the half floats, 16-bit integers and
+storage, subgroup sizes, and the old names of the memory requirements and
+dedicated allocations wherever it lists them.
+
 ## The shader contract
 
 There is no cross-compiler here. A shader is source in each backend's own
@@ -254,6 +267,7 @@ least power where there are two.
 | `ASYNC_COMPUTE`: a compute queue and fences | No | Yes | A compute family's queue, or a second queue of the graphics family |
 | `PIPELINE_CACHE` | No | A pipeline library | A pipeline cache |
 | `HDR`: scRGB and HDR10 surfaces | Where the display takes them | Where the display takes them | With `VK_EXT_swapchain_colorspace`, where the display takes them |
+| `UPSCALE`: AMD FSR 3.1 | No | With `amd_fidelityfx_dx12.dll` beside this library, on Windows | With `amd_fidelityfx_vk.dll` beside this library, on Windows |
 
 ## Speed
 
@@ -336,6 +350,7 @@ function added reads 46.5 µs, so most of that is where the code lands.
 zig build test                    # the C API on none, the GL and WebGL rules, Direct3D on WARP
 zig build test-gpu                # every backend this machine has, on its GPU, and beyond drawing on each card
 zig build native                  # fluxion_rhi (shared) and fluxion_rhi_static
+zig build native -Dffx=<folder>   # and AMD's two FSR DLLs from <folder> beside the shared one
 zig build native -Dtarget=wasm32-freestanding
 zig build test-c3 -Dc3c=<c3c>     # the C3 module, on none and on each card
 zig build test-managed            # the C# layer (.NET 10), on none and on each card
@@ -353,4 +368,6 @@ Zig library.
 
 ## Licence
 
-Boost Software License 1.0. See [LICENSE](LICENSE).
+Boost Software License 1.0. See [LICENSE](LICENSE). AMD FidelityFX SDK 1.1.4, whose
+DLLs `-Dffx` installs and the C# layer copies, is MIT licensed by AMD; it is
+not part of this repository.

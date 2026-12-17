@@ -439,6 +439,48 @@ static void barrier(vkr_device *d, fx_rhi_device *device, const fx_rhi_command *
     t->rest = to;
 }
 
+/* ---- Upscaling ---------------------------------------------------------- */
+
+/* AMD's library records into the open recording with pipelines and sets of
+ * its own, colour, depth and motion where shaders read them and the output
+ * in the general layout, as they wait; it leaves them there again. What was
+ * written before is made visible to it, and what it writes to what comes
+ * after; then every pipeline and set is bound again. A history made for other
+ * sizes or flags goes once the GPU is done with what was submitted. */
+static fx_rhi_result upscale(vkr_device *d, fx_rhi_device *device, const fx_rhi_command *c) {
+    const fx_rhi_upscale_desc *u = fx_rhi_upscale_of(device, c->slot);
+    if (!u || !d->upscaler || d->list_queue != VKR_GRAPHICS) return FX_RHI_UNSUPPORTED;
+    vkr_texture *textures[FX_RHI__FFX_IMAGES] = {texture_native(device, u->color.bits), texture_native(device, u->depth.bits),
+                                                 texture_native(device, u->motion.bits), texture_native(device, u->output.bits)};
+    fx_rhi__ffx_image images[FX_RHI__FFX_IMAGES];
+    for (uint32_t i = 0; i < FX_RHI__FFX_IMAGES; i++) {
+        vkr_texture *t = textures[i];
+        VkImageLayout wanted = i == FX_RHI__FFX_OUTPUT ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        if (t->rest != wanted) return FX_RHI_UNSUPPORTED;
+        images[i] = (fx_rhi__ffx_image){(void *)t->image, t->format, t->width, t->height};
+    }
+    vkr_texture *output = textures[FX_RHI__FFX_OUTPUT];
+    if (!fx_rhi__ffx_fits(output->history, u, images)) {
+        fx_rhi__vk_wait_idle(d);
+        fx_rhi__ffx_forget(d->upscaler, output->history);
+        output->history = NULL;
+    }
+    const VkAccessFlags written = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+    fx_rhi__vk_memory_barrier(d, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, written, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                              VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+    fx_rhi__ffx_device told = {(void *)d->device, (void *)d->physical, (void (*(*)(void *, const char *))(void))d->in.getDeviceProcAddr};
+    fx_rhi_result r = fx_rhi__ffx_upscale(d->upscaler, &told, &output->history, (void *)d->cmd, u, images);
+    fx_rhi__vk_memory_barrier(d, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                              VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
+    for (uint32_t which = 0; which < 2; which++) {
+        vkr_side *side = &d->sides[which];
+        d->bound[which] = VK_NULL_HANDLE;
+        side->pipeline_dirty = side->pipeline != NULL;
+        side->dirty = VKR_ALL_SETS;
+    }
+    return r;
+}
+
 /* ---- Submit ------------------------------------------------------------- */
 
 static fx_rhi_result run(vkr_device *d, fx_rhi_device *device, const fx_rhi_command *c, const fx_rhi_pass_desc *passes) {
@@ -481,6 +523,7 @@ static fx_rhi_result run(vkr_device *d, fx_rhi_device *device, const fx_rhi_comm
     case FX_RHI_CMD_DISPATCH_INDIRECT: return run_indirect(d, device, c, sizeof(fx_rhi_dispatch_arguments));
     case FX_RHI_CMD_BARRIER: barrier(d, device, c); return FX_RHI_OK;
     case FX_RHI_CMD_GENERATE_MIPS: fx_rhi__vk_generate_mips(d, texture_native(device, c->handle)); return FX_RHI_OK;
+    case FX_RHI_CMD_UPSCALE: return upscale(d, device, c);
     case FX_RHI_CMD_TIMESTAMP: {
         /* The marks are the graphics queue's: its clock is the one they read. */
         if (!d->queries || d->list_queue != VKR_GRAPHICS) return FX_RHI_OK;

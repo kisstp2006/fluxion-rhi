@@ -53,6 +53,8 @@ struct fx_rhi_device {
 
     fx_rhi_pass_desc *passes;
     uint32_t pass_count, pass_capacity;
+    fx_rhi_upscale_desc *upscales; /* each recorded upscale's copy, which an UPSCALE command's slot indexes */
+    uint32_t upscale_count, upscale_capacity;
     bool out_of_memory;
 
     /* The storage resources a list being checked moves, and its number:

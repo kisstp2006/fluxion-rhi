@@ -364,6 +364,11 @@ fx_rhi_result fx_rhi__d3d12_write_texture(void *impl, void *native, const fx_rhi
 }
 
 static void release_texture(d3d12_device *d, d3d12_texture *t) {
+    /* The upscaler's frames before are its own resources, let go at once: the GPU is made to finish with them first. */
+    if (t->history) {
+        fx_rhi__d3d12_wait_idle(d);
+        fx_rhi__ffx_forget(d->upscaler, t->history);
+    }
     if (t->srv_index >= D3D12_FIRST_SRV) fx_rhi__d3d12_give(&d->srv_slots, t->srv_index);
     if (t->rtv_index >= 0) fx_rhi__d3d12_give(&d->rtv_slots, (uint32_t)t->rtv_index);
     if (t->dsv_index >= 0) fx_rhi__d3d12_give(&d->dsv_slots, (uint32_t)t->dsv_index);

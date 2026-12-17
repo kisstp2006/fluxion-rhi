@@ -151,4 +151,5 @@ internal static unsafe class Native
     [DllImport(Lib, ExactSpelling = true), SuppressGCTransition] internal static extern void fx_rhi_cmd_barrier_buffer(void* device, GpuBuffer buffer, Access after);
     [DllImport(Lib, ExactSpelling = true), SuppressGCTransition] internal static extern void fx_rhi_cmd_barrier_texture(void* device, Texture texture, Access after);
     [DllImport(Lib, ExactSpelling = true), SuppressGCTransition] internal static extern void fx_rhi_cmd_barrier_all(void* device);
+    [DllImport(Lib, ExactSpelling = true), SuppressGCTransition] internal static extern void fx_rhi_cmd_upscale(void* device, UpscaleDesc* desc);
 }

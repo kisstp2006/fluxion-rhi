@@ -40,7 +40,8 @@ static void compute_caps(d3d12_device *d) {
     c->features = FX_RHI_FEATURE_SAMPLER_BORDER | FX_RHI_FEATURE_SAMPLER_LOD_BIAS | (d->query_heap ? FX_RHI_FEATURE_TIMESTAMPS : 0) |
                   FX_RHI_FEATURE_COMPUTE | FX_RHI_FEATURE_GRAPHICS_STORAGE | FX_RHI_FEATURE_INDIRECT | FX_RHI_FEATURE_INDIRECT_COUNT |
                   FX_RHI_FEATURE_HDR | (tiered ? FX_RHI_FEATURE_BINDLESS : 0) | (d->list6 ? FX_RHI_FEATURE_MESH_SHADERS : 0) |
-                  (d->compute.queue ? FX_RHI_FEATURE_ASYNC_COMPUTE : 0) | (d->keeps_pipelines ? FX_RHI_FEATURE_PIPELINE_CACHE : 0);
+                  (d->compute.queue ? FX_RHI_FEATURE_ASYNC_COMPUTE : 0) | (d->keeps_pipelines ? FX_RHI_FEATURE_PIPELINE_CACHE : 0) |
+                  (d->upscaler ? FX_RHI_FEATURE_UPSCALE : 0);
     for (uint32_t f = 1; f < FX_RHI_FORMAT_COUNT; f++) {
         const fx_rhi_d3d_format *n = fx_rhi_d3d_format_of((fx_rhi_format)f);
         if (!n) continue;
@@ -194,6 +195,7 @@ static void close_device(void *impl) {
     d3d12_device *d = impl;
     if (d->queue && d->fence) fx_rhi__d3d12_wait_idle(d);
     fx_rhi__d3d12_save_library(d);
+    fx_rhi__ffx_close(d->upscaler);
     D3D12_RELEASE(d->library1);
     D3D12_RELEASE(d->library);
     free(d->library_bytes); /* the library read it for its life */
@@ -443,6 +445,7 @@ fx_rhi_result fx_rhi__d3d12_open(const fx_rhi_device_desc *desc, void **impl, co
     make_compute_queue(d);
     fx_rhi__d3d12_open_library(d, desc->shader_cache);
     make_clock(d);
+    d->upscaler = fx_rhi__ffx_open(FX_RHI__FFX_D3D12);
     compute_caps(d);
     *impl = d;
     *out = &vtable;

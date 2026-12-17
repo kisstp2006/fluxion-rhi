@@ -74,7 +74,7 @@
 extern "C" {
 #endif
 
-#define FX_RHI_ABI_VERSION 3
+#define FX_RHI_ABI_VERSION 4
 #define FX_RHI_MAX_COLOR_ATTACHMENTS 8
 #define FX_RHI_MAX_VERTEX_BUFFERS 32
 #define FX_RHI_MAX_TEXTURE_SLOTS 16
@@ -603,6 +603,9 @@ enum {
     FX_RHI_FEATURE_PIPELINE_CACHE = 4096,
     /* Surfaces in SCRGB or HDR10, where the display takes them. */
     FX_RHI_FEATURE_HDR = 8192,
+    /* fx_rhi_cmd_upscale: Direct3D 12 and Vulkan on Windows, with AMD's
+     * library beside this one. */
+    FX_RHI_FEATURE_UPSCALE = 16384,
 };
 
 typedef struct fx_rhi_caps {
@@ -756,6 +759,7 @@ typedef enum fx_rhi_command_kind {
     FX_RHI_CMD_DRAW_MESH,
     FX_RHI_CMD_DRAW_MESH_INDIRECT,
     FX_RHI_CMD_BARRIER,
+    FX_RHI_CMD_UPSCALE,
 } fx_rhi_command_kind;
 
 /* What a resource shaders write is open to: READ by draws, dispatches,
@@ -786,11 +790,12 @@ typedef struct fx_rhi_dispatch_arguments { uint32_t x, y, z; } fx_rhi_dispatch_a
  *            a barrier's FX_RHI_BARRIER_*
  *   handle   the pipeline, buffer, texture or bindless table
  *   sampler  set_texture's sampler
- * A recorded begin_pass keeps a copy of *pass. Outside a pass, pipelines and
- * bindings are a dispatch's, to the end of the list; inside, a draw's, to the
- * end of the pass. A barrier lets go of the dispatch slots holding its
- * resource for what it is no longer open to: storage slots when it moves to
- * READ, texture slots when it moves to STORAGE. */
+ * A recorded begin_pass keeps a copy of *pass, and an upscale of *upscale.
+ * Outside a pass, pipelines and bindings are a dispatch's, to the end of the
+ * list; inside, a draw's, to the end of the pass. A barrier lets go of the
+ * dispatch slots holding its resource for what it is no longer open to:
+ * storage slots when it moves to READ, texture slots when it moves to
+ * STORAGE. */
 typedef struct fx_rhi_command {
     uint32_t kind;
     uint32_t slot;
@@ -808,6 +813,7 @@ typedef struct fx_rhi_command {
         fx_rhi_viewport viewport;
         fx_rhi_rect scissor;
         const fx_rhi_pass_desc *pass;
+        const struct fx_rhi_upscale_desc *upscale;
         uint64_t reserved[3];
     } u;
 } fx_rhi_command;
@@ -838,6 +844,47 @@ FX_RHI_API void fx_rhi_cmd_set_texture(fx_rhi_device *device, uint32_t slot, fx_
 FX_RHI_API void fx_rhi_cmd_draw(fx_rhi_device *device, uint32_t vertex_count, uint32_t instance_count, uint32_t first_vertex);
 FX_RHI_API void fx_rhi_cmd_draw_indexed(fx_rhi_device *device, uint32_t index_count, uint32_t instance_count, uint32_t first_index, int32_t base_vertex);
 FX_RHI_API void fx_rhi_cmd_generate_mips(fx_rhi_device *device, fx_rhi_texture texture);
+
+/* ---- Upscaling ---------------------------------------------------------- */
+
+/* A frame drawn smaller made into a larger one from it and the frames before,
+ * by AMD FidelityFX Super Resolution 3.1 (MIT): amd_fidelityfx_dx12.dll or
+ * amd_fidelityfx_vk.dll, as AMD builds and signs them, in the folder of the
+ * module this library is in. Where caps.features has FX_RHI_FEATURE_UPSCALE.
+ * The frames before are the output's: each texture written keeps its own,
+ * made the first time and again when the flags change or a size grows past
+ * the one it was made for, and gone with the texture.
+ *
+ * Outside a pass, on the graphics queue. Colour, depth and motion are
+ * sampled textures in READ, as large as the drawn frame or larger; the
+ * output is a storage texture in STORAGE, at least as large as the drawn
+ * frame. The upscaler binds its own pipelines and tables: what a later
+ * draw or dispatch uses is bound again by the backend. */
+enum {
+    FX_RHI_UPSCALE_HDR = 1,            /* colour is linear light past one */
+    FX_RHI_UPSCALE_DEPTH_REVERSED = 2, /* the near plane's depth is one */
+    FX_RHI_UPSCALE_DEPTH_INFINITE = 4, /* and there is no far plane */
+    FX_RHI_UPSCALE_RESET = 8,          /* the frames before are dropped: a cut */
+};
+
+typedef struct fx_rhi_upscale_desc {
+    fx_rhi_texture color, depth, motion, output;
+    /* Where the frame was drawn in color, depth and motion, from their corner. */
+    uint32_t render_width, render_height;
+    /* The projection's offset this frame, in the drawn frame's pixels: x to
+     * the right, y down. */
+    float jitter_x, jitter_y;
+    /* What motion's first two channels are multiplied by to be, in the drawn
+     * frame's pixels, the way from where a pixel is to where it was a frame
+     * before: x to the right, y down. */
+    float motion_scale_x, motion_scale_y;
+    float sharpness; /* 0 (none) to 1 */
+    float frame_seconds;
+    float near_plane, far_plane, vertical_fov; /* metres, and radians */
+    uint32_t flags; /* FX_RHI_UPSCALE_* */
+} fx_rhi_upscale_desc;
+
+FX_RHI_API void fx_rhi_cmd_upscale(fx_rhi_device *device, const fx_rhi_upscale_desc *desc);
 FX_RHI_API void fx_rhi_cmd_timestamp(fx_rhi_device *device, uint32_t mark);
 FX_RHI_API void fx_rhi_cmd_set_storage_buffer(fx_rhi_device *device, uint32_t slot, fx_rhi_buffer buffer, uint32_t offset, uint32_t size);
 FX_RHI_API void fx_rhi_cmd_set_storage_texture(fx_rhi_device *device, uint32_t slot, fx_rhi_texture texture, uint32_t mip);

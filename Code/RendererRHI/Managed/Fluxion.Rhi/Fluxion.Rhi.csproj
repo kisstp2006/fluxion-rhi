@@ -6,8 +6,8 @@
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
     <PackageId>Fluxion.Rhi</PackageId>
-    <Version>0.6.0</Version>
-    <Description>C# layer over the Fluxion RHI C core: one way to draw over OpenGL, OpenGL ES, Direct3D 11 and 12 and Vulkan, with frames recorded in batches and handed over in one call, and compute, indirect and mesh draws, bindless tables, a compute queue and HDR where the card has them.</Description>
+    <Version>0.7.0</Version>
+    <Description>C# layer over the Fluxion RHI C core: one way to draw over OpenGL, OpenGL ES, Direct3D 11 and 12 and Vulkan, with frames recorded in batches and handed over in one call, and compute, indirect and mesh draws, bindless tables, a compute queue, HDR and AMD's upscaling where the card has them.</Description>
     <!-- Where the shared library is: `zig build native` puts it in zig-out/bin (Windows) or zig-out/lib. -->
     <FluxionRhiNativeDir Condition="'$(FluxionRhiNativeDir)' == '' and '$(OS)' == 'Windows_NT'">$(MSBuildThisFileDirectory)../../../../zig-out/bin</FluxionRhiNativeDir>
     <FluxionRhiNativeDir Condition="'$(FluxionRhiNativeDir)' == ''">$(MSBuildThisFileDirectory)../../../../zig-out/lib</FluxionRhiNativeDir>
@@ -15,5 +15,7 @@
   <ItemGroup>
     <None Include="$(FluxionRhiNativeDir)/*fluxion_rhi.so;$(FluxionRhiNativeDir)/*fluxion_rhi.dylib;$(FluxionRhiNativeDir)/*fluxion_rhi.dll"
           Link="%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+    <!-- AMD's upscaler, where `zig build native -Dffx=...` put it beside the library. -->
+    <None Include="$(FluxionRhiNativeDir)/amd_fidelityfx_*.dll" Link="%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
   </ItemGroup>
 </Project>

@@ -62,18 +62,11 @@ static void reset_bindings(d3d12_device *d) {
     }
 }
 
-/* The ring ran out mid-submit: what is recorded executed, a new recording
- * told everything bound so far again. Only the open list has a ring. */
-static fx_rhi_result restart(d3d12_device *d) {
-    fx_rhi_result r = fx_rhi__d3d12_execute(d);
-    if (!r) r = fx_rhi__d3d12_begin_recording(d);
-    if (r) return r;
-    for (uint32_t i = 0; i < d->used_count; i++) {
-        d3d12_buffer *b = d->used[i];
-        b->current.busy[D3D12_GRAPHICS] = d3d12_next(d, D3D12_GRAPHICS);
-        if (b->tracked) fx_rhi__d3d12_move_buffer(d, b, fx_rhi__d3d12_wanted(d, b));
-    }
+/* Everything bound so far said again, to a list that has not been told it or
+ * has had its root signatures, tables or pipeline state changed under it. */
+static void say_again(d3d12_device *d) {
     if (d->in_pass) bind_target(d);
+    d->said_pso = NULL;
     d->said_topology = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
     memset(d->said_views, 0xFF, sizeof d->said_views);
     d->bindings_dirty = true;
@@ -87,8 +80,26 @@ static fx_rhi_result restart(d3d12_device *d) {
         if (side->bindless) bindless_tables(d, which, side->bindless);
         side->textures_dirty = side->samplers_dirty = side->images_dirty = true;
     }
+}
+
+/* The ring ran out mid-submit, or what is recorded must be done before going
+ * on (idle): what is recorded executed, a new recording told everything bound
+ * so far again. Only the open list has a ring. */
+static fx_rhi_result restart_after(d3d12_device *d, bool idle) {
+    fx_rhi_result r = fx_rhi__d3d12_execute(d);
+    if (!r && idle) r = fx_rhi__d3d12_wait_for(d, d->fence_value);
+    if (!r) r = fx_rhi__d3d12_begin_recording(d);
+    if (r) return r;
+    for (uint32_t i = 0; i < d->used_count; i++) {
+        d3d12_buffer *b = d->used[i];
+        b->current.busy[D3D12_GRAPHICS] = d3d12_next(d, D3D12_GRAPHICS);
+        if (b->tracked) fx_rhi__d3d12_move_buffer(d, b, fx_rhi__d3d12_wanted(d, b));
+    }
+    say_again(d);
     return FX_RHI_OK;
 }
+
+static fx_rhi_result restart(d3d12_device *d) { return restart_after(d, false); }
 
 /* A table of handles into the next part of its ring, in one call. */
 static void copy_table(d3d12_device *d, uint32_t side, bool samplers, const D3D12_CPU_DESCRIPTOR_HANDLE *from) {
@@ -443,6 +454,38 @@ static fx_rhi_result generate_mips(d3d12_device *d, d3d12_texture *t) {
     return FX_RHI_OK;
 }
 
+/* ---- Upscaling ---------------------------------------------------------- */
+
+/* AMD's library records into the open list with heaps, root signatures and
+ * pipelines of its own: told colour, depth and motion are where shaders read
+ * them and the output where they write it, it leaves them there again. The
+ * list is then told this device's heaps and root signatures, and everything
+ * bound, again. A history made for other sizes or flags goes once the GPU is
+ * done with what is recorded. */
+static fx_rhi_result upscale(d3d12_device *d, fx_rhi_device *device, const fx_rhi_command *c) {
+    const fx_rhi_upscale_desc *u = fx_rhi_upscale_of(device, c->slot);
+    if (!u || !d->upscaler || d->list_queue != D3D12_GRAPHICS) return FX_RHI_UNSUPPORTED;
+    d3d12_texture *textures[FX_RHI__FFX_IMAGES] = {texture_native(device, u->color), texture_native(device, u->depth), texture_native(device, u->motion),
+                                                   texture_native(device, u->output)};
+    fx_rhi__ffx_image images[FX_RHI__FFX_IMAGES];
+    for (uint32_t i = 0; i < FX_RHI__FFX_IMAGES; i++) images[i] = (fx_rhi__ffx_image){textures[i]->resource, textures[i]->format, textures[i]->width, textures[i]->height};
+    d3d12_texture *output = textures[FX_RHI__FFX_OUTPUT];
+    fx_rhi_result r;
+    if (!fx_rhi__ffx_fits(output->history, u, images)) {
+        if ((r = restart_after(d, true))) return r;
+        fx_rhi__ffx_forget(d->upscaler, output->history);
+        output->history = NULL;
+    }
+    for (uint32_t i = 0; i < FX_RHI__FFX_IMAGES; i++)
+        fx_rhi__d3d12_transition(d, textures[i], i == FX_RHI__FFX_OUTPUT ? D3D12_RESOURCE_STATE_UNORDERED_ACCESS : D3D12_SAMPLED);
+    fx_rhi__ffx_device told = {d->device, NULL, NULL};
+    r = fx_rhi__ffx_upscale(d->upscaler, &told, &output->history, d->list, u, images);
+    fx_rhi__d3d12_open_list(d, d->list, true);
+    say_again(d);
+    for (uint32_t i = 0; i < FX_RHI__FFX_IMAGES; i++) fx_rhi__d3d12_transition(d, textures[i], textures[i]->rest);
+    return r;
+}
+
 /* ---- Indirect ----------------------------------------------------------- */
 
 /* The signature of a kind of command at a stride, made the first time. */
@@ -535,6 +578,7 @@ static fx_rhi_result run(d3d12_device *d, fx_rhi_device *device, const fx_rhi_co
     case FX_RHI_CMD_DISPATCH_INDIRECT: return run_indirect(d, device, c, D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH, sizeof(fx_rhi_dispatch_arguments));
     case FX_RHI_CMD_BARRIER: barrier(d, device, c); return FX_RHI_OK;
     case FX_RHI_CMD_GENERATE_MIPS: return generate_mips(d, texture_native(device, (fx_rhi_texture){c->handle}));
+    case FX_RHI_CMD_UPSCALE: return upscale(d, device, c);
     case FX_RHI_CMD_TIMESTAMP: {
         /* The marks are the direct queue's: its clock is the one they read. */
         if (!d->query_heap || d->list_queue != D3D12_GRAPHICS) return FX_RHI_OK;

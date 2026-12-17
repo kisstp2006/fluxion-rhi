@@ -82,6 +82,8 @@ FX_RHI_API void *fx_rhi_sampler_of(fx_rhi_device *device, uint64_t handle);
 FX_RHI_API fx_rhi_pipeline_entry *fx_rhi_pipeline_of(fx_rhi_device *device, uint64_t handle);
 FX_RHI_API fx_rhi_surface_entry *fx_rhi_surface_of(fx_rhi_device *device, uint64_t handle);
 FX_RHI_API fx_rhi_bindless_entry *fx_rhi_bindless_of(fx_rhi_device *device, uint64_t handle);
+/* An upscale command's description: its slot indexes the copies the list keeps. */
+FX_RHI_API const fx_rhi_upscale_desc *fx_rhi_upscale_of(fx_rhi_device *device, uint32_t slot);
 
 /* A volume's slices at a level, or an array's layers (a cube's six faces). */
 static inline uint32_t fx_rhi_texture_slices(const fx_rhi_texture_entry *t, uint32_t mip) {

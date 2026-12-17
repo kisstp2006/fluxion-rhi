@@ -49,6 +49,7 @@
 #include "../fluxion_rhi_internal.h"
 #include "../fluxion_rhi_readback.h"
 #include "../fluxion_rhi_timing.h"
+#include "../Upscale/fluxion_rhi_ffx.h"
 
 enum {
     VKR_SLOTS = 4,
@@ -120,6 +121,7 @@ typedef struct vkr_texture {
     VkImageLayout rest;        /* where it waits between commands */
     vkr_target *targets;
     uint32_t target_count, target_capacity;
+    fx_rhi__ffx_history *history; /* an upscale's output's frames before, once it has been one */
 } vkr_texture;
 
 typedef struct vkr_sampler { VkSampler sampler; } vkr_sampler;
@@ -333,6 +335,7 @@ typedef struct vkr_device {
     VkIndexType index_type;
     bool index_dirty;
     VkDeviceSize uniform_range, storage_range; /* the most one binding reads */
+    fx_rhi__ffx *upscaler;     /* AMD's library, where it is beside this one */
 } vkr_device;
 
 /* Queue (fluxion_rhi_vulkan_queue.c). */

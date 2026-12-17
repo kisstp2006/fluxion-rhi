@@ -25,7 +25,7 @@
 *>
 module fluxion::rhi;
 
-const uint ABI_VERSION = 3;
+const uint ABI_VERSION = 4;
 const usz MAX_COLOR_ATTACHMENTS = 8;
 const usz MAX_VERTEX_BUFFERS = 32;
 const usz MAX_TEXTURE_SLOTS = 16;
@@ -474,6 +474,8 @@ constset Feature : inline uint
 	ASYNC_COMPUTE = 2048,
 	PIPELINE_CACHE = 4096,
 	HDR = 8192,
+	<* Device.cmd_upscale: Direct3D 12 and Vulkan on Windows, with AMD's library beside this one. *>
+	UPSCALE = 16384,
 }
 
 struct Caps
@@ -678,7 +680,7 @@ constset CommandKind : inline uint
 	BEGIN_PASS = 0, END_PASS, SET_PIPELINE, SET_VIEWPORT, SET_SCISSOR, SET_VERTEX_BUFFER, SET_INDEX_BUFFER,
 	SET_UNIFORM_BUFFER, SET_TEXTURE, DRAW, DRAW_INDEXED, GENERATE_MIPS, TIMESTAMP,
 	SET_STORAGE_BUFFER, SET_STORAGE_TEXTURE, SET_BINDLESS, DISPATCH, DISPATCH_INDIRECT, DRAW_INDIRECT, DRAW_INDEXED_INDIRECT,
-	DRAW_MESH, DRAW_MESH_INDIRECT, BARRIER,
+	DRAW_MESH, DRAW_MESH_INDIRECT, BARRIER, UPSCALE,
 }
 
 <* What a resource shaders write is open to: READ by draws, dispatches, copies
@@ -697,7 +699,8 @@ struct DispatchArguments { uint x, y, z; }
 
 <* One command, 48 bytes. slot: the vertex, uniform, texture or storage slot,
    an index buffer's format, a timestamp's mark, a scissor's 1 (rect) or 0
-   (none), a barrier's BarrierOf. A recorded begin_pass keeps a copy of *pass.
+   (none), a barrier's BarrierOf. A recorded begin_pass keeps a copy of *pass,
+   and an upscale of *upscale.
    Outside a pass, pipelines and bindings are a dispatch's; inside, a draw's. *>
 struct Command
 {
@@ -717,6 +720,7 @@ struct Command
 		Viewport viewport;
 		Rect scissor;
 		PassDesc* pass;
+		UpscaleDesc* upscale;
 		ulong[3] reserved;
 	}
 }
@@ -767,6 +771,8 @@ fn Command barrier_texture(Texture texture, Access after)
 	=> { .kind = CommandKind.BARRIER, .slot = BarrierOf.TEXTURE, .handle = (ulong)texture, .barrier = { after, after } };
 <* Every storage write so far, before every read and write after. *>
 fn Command barrier_all() => { .kind = CommandKind.BARRIER, .slot = BarrierOf.ALL, .barrier = { Access.STORAGE, Access.STORAGE } };
+<* Outside a pass, on the graphics queue, where the caps have UPSCALE. *>
+fn Command upscale(UpscaleDesc* desc) => { .kind = CommandKind.UPSCALE, .upscale = desc };
 
 <* Start a frame's list, emptying the last. *>
 extern fn void Device.begin(self) @cname("fx_rhi_begin");
@@ -817,3 +823,30 @@ extern fn void Device.cmd_draw_mesh_indirect(self, Buffer buffer, uint offset, u
 extern fn void Device.cmd_barrier_buffer(self, Buffer buffer, Access after) @cname("fx_rhi_cmd_barrier_buffer");
 extern fn void Device.cmd_barrier_texture(self, Texture texture, Access after) @cname("fx_rhi_cmd_barrier_texture");
 extern fn void Device.cmd_barrier_all(self) @cname("fx_rhi_cmd_barrier_all");
+
+<* A frame drawn smaller made into a larger one from it and the frames before, by AMD FidelityFX Super Resolution
+   3.1. Colour, depth and motion are sampled textures in READ, as large as the drawn frame or larger; the output is
+   a storage texture in STORAGE. Motion's first two channels times motion_scale are, in the drawn frame's pixels,
+   the way from where a pixel is to where it was a frame before; the jitter is the projection's offset this frame,
+   in the drawn frame's pixels; both run x to the right and y down. *>
+constset UpscaleFlags : inline uint
+{
+	HDR = 1,            // colour is linear light past one
+	DEPTH_REVERSED = 2, // the near plane's depth is one
+	DEPTH_INFINITE = 4, // and there is no far plane
+	RESET = 8,          // the frames before are dropped: a cut
+}
+
+struct UpscaleDesc
+{
+	Texture color, depth, motion, output;
+	uint render_width, render_height;
+	float jitter_x, jitter_y;
+	float motion_scale_x, motion_scale_y;
+	float sharpness; // 0 (none) to 1
+	float frame_seconds;
+	float near_plane, far_plane, vertical_fov; // metres, and radians
+	UpscaleFlags flags;
+}
+
+extern fn void Device.cmd_upscale(self, UpscaleDesc* desc) @cname("fx_rhi_cmd_upscale");

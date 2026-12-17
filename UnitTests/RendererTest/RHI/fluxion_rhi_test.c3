@@ -21,6 +21,7 @@ fn void layouts_match_the_c_core() @test
 	assert(rhi::SurfaceDesc::size == 48);
 	assert(rhi::ComputePipelineDesc::size == 16 && rhi::BindlessDesc::size == 16);
 	assert(rhi::DrawIndexedArguments::size == 20 && rhi::DispatchArguments::size == 12);
+	assert(rhi::UpscaleDesc::size == 80);
 }
 
 fn void formats_know_their_sizes() @test
@@ -84,6 +85,14 @@ fn void a_frame_goes_through_or_is_named() @test
 	device.cmd_begin_pass(&on_target);
 	device.cmd_end_pass();
 	device.submit()!!;
+
+	// An upscale where the device has no upscaler, refused and named.
+	assert(!(device.caps().features & rhi::Feature.UPSCALE));
+	rhi::UpscaleDesc upscale = { .color = target, .depth = target, .motion = target, .output = target, .render_width = 8, .render_height = 8 };
+	device.begin();
+	device.record(&&(rhi::Command[*]){ rhi::upscale(&upscale) });
+	assert(@catch(device.submit()) == rhi::UNSUPPORTED);
+	assert(device.diagnostics().str_view().contains("no upscaler"));
 
 	// A destroyed handle is found.
 	device.destroy_buffer(quad);

@@ -7,15 +7,18 @@ public sealed unsafe class CommandList(int capacity = 256)
 {
     private Command[] commands = new Command[Math.Max(capacity, 16)];
     private int count;
-    // A begin_pass points at its pass only while recorded: the arrays move.
+    // A begin_pass points at its pass, and an upscale at its description, only while recorded: the arrays move.
     private PassDesc[] passes = new PassDesc[4];
     private int[] passAt = new int[4];
     private int passCount;
+    private UpscaleDesc[] upscales = new UpscaleDesc[1];
+    private int[] upscaleAt = new int[1];
+    private int upscaleCount;
 
     public int Count => count;
 
     /// <summary>Empties the list, keeping its room.</summary>
-    public void Clear() => count = passCount = 0;
+    public void Clear() => count = passCount = upscaleCount = 0;
 
     private ref Command Push(CommandKind kind, uint slot = 0)
     {
@@ -161,12 +164,28 @@ public sealed unsafe class CommandList(int capacity = 256)
     /// <summary>Every storage write so far, before every read and write after.</summary>
     public void BarrierAll() => Barrier(BarrierOf.All, 0, Access.Storage);
 
+    /// <summary>Outside a pass, on the graphics queue, where the caps have <see cref="Features.Upscale"/>. The
+    /// upscaler binds its own pipelines and tables: what a later draw or dispatch uses is bound again.</summary>
+    public void Upscale(in UpscaleDesc upscale)
+    {
+        if (upscaleCount == upscales.Length)
+        {
+            Array.Resize(ref upscales, upscaleCount * 2);
+            Array.Resize(ref upscaleAt, upscaleCount * 2);
+        }
+        upscales[upscaleCount] = upscale;
+        upscaleAt[upscaleCount++] = count;
+        Push(CommandKind.Upscale);
+    }
+
     internal void RecordInto(void* device)
     {
         fixed (Command* c = commands)
         fixed (PassDesc* p = passes)
+        fixed (UpscaleDesc* u = upscales)
         {
             for (int i = 0; i < passCount; i++) c[passAt[i]].Pass = p + i;
+            for (int i = 0; i < upscaleCount; i++) c[upscaleAt[i]].Upscale = u + i;
             Native.fx_rhi_record(device, c, (nuint)count);
         }
     }

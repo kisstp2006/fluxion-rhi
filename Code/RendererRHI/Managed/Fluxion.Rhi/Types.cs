@@ -260,6 +260,42 @@ public struct DepthAttachment
 
 [InlineArray(Rhi.MaxColorAttachments)] public struct ColorAttachments { private ColorAttachment first; }
 
+/// <summary>What an upscale is told beside its textures.</summary>
+[Flags]
+public enum UpscaleFlags : uint
+{
+    None = 0,
+    /// <summary>Colour is linear light past one.</summary>
+    Hdr = 1,
+    /// <summary>The near plane's depth is one.</summary>
+    DepthReversed = 2,
+    /// <summary>And there is no far plane.</summary>
+    DepthInfinite = 4,
+    /// <summary>The frames before are dropped: a cut.</summary>
+    Reset = 8,
+}
+
+/// <summary>
+/// A frame drawn smaller made into a larger one from it and the frames before, by AMD FidelityFX Super Resolution
+/// 3.1. Colour, depth and motion are sampled textures in Read, as large as the drawn frame or larger; the output is a
+/// storage texture in Storage. Motion's first two channels times MotionScale are, in the drawn frame's pixels, the
+/// way from where a pixel is to where it was a frame before; the jitter is the projection's offset this frame, in
+/// the drawn frame's pixels; both run x to the right and y down.
+/// </summary>
+public struct UpscaleDesc
+{
+    public Texture Color, Depth, Motion, Output;
+    public uint RenderWidth, RenderHeight;
+    public float JitterX, JitterY;
+    public float MotionScaleX, MotionScaleY;
+    /// <summary>0 (none) to 1.</summary>
+    public float Sharpness;
+    public float FrameSeconds;
+    /// <summary>In metres, and the vertical field of view in radians.</summary>
+    public float NearPlane, FarPlane, VerticalFov;
+    public UpscaleFlags Flags;
+}
+
 public struct PassDesc
 {
     public uint ColorCount;
@@ -382,6 +418,8 @@ public enum Features : uint
     PipelineCache = 4096,
     /// <summary>Surfaces in scRGB or HDR10 where the display takes them.</summary>
     Hdr = 8192,
+    /// <summary><see cref="CommandList.Upscale"/>: Direct3D 12 and Vulkan on Windows, with AMD's library beside this one.</summary>
+    Upscale = 16384,
 }
 
 [InlineArray((int)Format.Count)] public struct FormatSupports { private FormatSupport first; }
@@ -420,7 +458,7 @@ public enum CommandKind : uint
     BeginPass, EndPass, SetPipeline, SetViewport, SetScissor, SetVertexBuffer, SetIndexBuffer,
     SetUniformBuffer, SetTexture, Draw, DrawIndexed, GenerateMips, Timestamp,
     SetStorageBuffer, SetStorageTexture, SetBindless, Dispatch, DispatchIndirect, DrawIndirect, DrawIndexedIndirect,
-    DrawMesh, DrawMeshIndirect, Barrier,
+    DrawMesh, DrawMeshIndirect, Barrier, Upscale,
 }
 
 /// <summary>
@@ -478,4 +516,6 @@ public unsafe struct Command
     [FieldOffset(24)] public Rect Scissor;
     /// <summary>Copied by the core when recorded.</summary>
     [FieldOffset(24)] public PassDesc* Pass;
+    /// <summary>Copied by the core when recorded.</summary>
+    [FieldOffset(24)] public UpscaleDesc* Upscale;
 }

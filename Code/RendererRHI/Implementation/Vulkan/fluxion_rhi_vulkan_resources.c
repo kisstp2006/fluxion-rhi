@@ -249,6 +249,7 @@ fx_rhi_result fx_rhi__vk_target_view(vkr_device *d, vkr_texture *t, uint32_t mip
 }
 
 void fx_rhi__vk_free_texture(vkr_device *d, vkr_texture *t) {
+    fx_rhi__ffx_forget(d->upscaler, t->history);
     for (uint32_t i = 0; i < t->target_count; i++) d->vk.destroyImageView(d->device, t->targets[i].view, NULL);
     for (uint32_t i = 0; t->storage_views && i < t->mip_levels; i++)
         if (t->storage_views[i]) d->vk.destroyImageView(d->device, t->storage_views[i], NULL);

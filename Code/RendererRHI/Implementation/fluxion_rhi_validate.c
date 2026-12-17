@@ -126,6 +126,46 @@ static fx_rhi_result check_bound(fx_rhi_device *device, size_t at, const bound *
     return FX_RHI_OK;
 }
 
+/* The formats the upscaler reads colour in and writes its output in. */
+static bool upscaled_light(fx_rhi_format format) {
+    return format == FX_RHI_RGBA16_FLOAT || format == FX_RHI_RGBA32_FLOAT || format == FX_RHI_RG11B10_FLOAT || format == FX_RHI_RGBA8_UNORM ||
+           format == FX_RHI_RGB10A2_UNORM;
+}
+
+/* An upscale: its textures alive, two-dimensional, single-sampled and made for
+ * what it does with them, colour, depth and motion in READ and as large as
+ * the drawn frame, the output in STORAGE and no smaller. */
+static fx_rhi_result check_upscale(fx_rhi_device *device, size_t at, const fx_rhi_upscale_desc *u, fx_rhi_queue queue, bool in_pass) {
+    if (!(device->caps.features & FX_RHI_FEATURE_UPSCALE)) LACKS_AT("upscale: this device has no upscaler (FX_RHI_FEATURE_UPSCALE)");
+    if (queue == FX_RHI_QUEUE_COMPUTE) REFUSE_AT("upscale on the compute queue - it goes on the graphics queue's list");
+    if (in_pass) REFUSE_AT("upscale inside a pass");
+    if (!u) REFUSE_AT("upscale: the list lost its description");
+    if (!u->render_width || !u->render_height) REFUSE_AT("upscale: a drawn frame of no size");
+    const fx_rhi_texture_entry *inputs[3] = {fx_rhi__pool_get(&device->textures, u->color.bits), fx_rhi__pool_get(&device->textures, u->depth.bits),
+                                             fx_rhi__pool_get(&device->textures, u->motion.bits)};
+    const fx_rhi_texture_entry *output = fx_rhi__pool_get(&device->textures, u->output.bits);
+    if (!inputs[0] || !inputs[1] || !inputs[2] || !output) REFUSE_AT("upscale: colour, depth, motion and output are live textures");
+    for (uint32_t i = 0; i < 3; i++) {
+        const fx_rhi_texture_entry *t = inputs[i];
+        if (t->dimension != FX_RHI_D2 || t->samples != 1) REFUSE_AT("upscale: its textures are two-dimensional and single-sampled");
+        if (!(t->usage & FX_RHI_USAGE_SAMPLED)) REFUSE_AT("upscale: colour, depth and motion are made with FX_RHI_USAGE_SAMPLED");
+        if (t->width < u->render_width || t->height < u->render_height) REFUSE_AT("upscale: colour, depth and motion are as large as the drawn frame");
+        if (texture_access(device, t) != FX_RHI_ACCESS_READ) REFUSE_AT("upscale: colour, depth and motion are in STORAGE - put a barrier to READ before");
+    }
+    if (!upscaled_light(inputs[0]->format) || !upscaled_light(output->format))
+        REFUSE_AT("upscale: colour and output are RGBA16_FLOAT, RGBA32_FLOAT, RG11B10_FLOAT, RGBA8_UNORM or RGB10A2_UNORM");
+    if (inputs[1]->format != FX_RHI_DEPTH32_FLOAT && inputs[1]->format != FX_RHI_R32_FLOAT) REFUSE_AT("upscale: depth is DEPTH32_FLOAT or R32_FLOAT");
+    fx_rhi_format motion = inputs[2]->format;
+    if (motion != FX_RHI_RG16_FLOAT && motion != FX_RHI_RG32_FLOAT && motion != FX_RHI_RGBA16_FLOAT && motion != FX_RHI_RGBA32_FLOAT)
+        REFUSE_AT("upscale: motion is RG16_FLOAT, RG32_FLOAT, RGBA16_FLOAT or RGBA32_FLOAT");
+    if (output->dimension != FX_RHI_D2 || output->samples != 1) REFUSE_AT("upscale: its textures are two-dimensional and single-sampled");
+    if (!(output->usage & FX_RHI_USAGE_STORAGE)) REFUSE_AT("upscale: the output is made with FX_RHI_USAGE_STORAGE");
+    if (output->width < u->render_width || output->height < u->render_height) REFUSE_AT("upscale: the output is smaller than the drawn frame");
+    if (texture_access(device, output) != FX_RHI_ACCESS_STORAGE) REFUSE_AT("upscale: the output is in READ - put a barrier to STORAGE before");
+    if (u->output.bits == u->color.bits || u->output.bits == u->depth.bits || u->output.bits == u->motion.bits) REFUSE_AT("upscale: the output is a texture of its own");
+    return FX_RHI_OK;
+}
+
 /* An indirect command's buffers: made for it, holding every command it reads, in READ. */
 static fx_rhi_result check_indirect(fx_rhi_device *device, size_t at, const fx_rhi_command *c, uint32_t size) {
     const fx_rhi_buffer_entry *b = fx_rhi__pool_get(&device->buffers, c->handle);
@@ -526,6 +566,9 @@ fx_rhi_result fx_rhi__validate(fx_rhi_device *device, fx_rhi_queue queue) {
             if (state.queue == FX_RHI_QUEUE_COMPUTE) REFUSE_AT("timestamp on the compute queue - mark the graphics queue's list");
             if (in_pass) REFUSE_AT("timestamp inside a pass");
             if (c->slot >= FX_RHI_MAX_TIMESTAMPS) REFUSE_AT("timestamp: past the last mark, 31");
+            break;
+        case FX_RHI_CMD_UPSCALE:
+            if ((r = check_upscale(device, at, fx_rhi_upscale_of(device, c->slot), state.queue, in_pass))) return r;
             break;
         case FX_RHI_CMD_GENERATE_MIPS: {
             if (state.queue == FX_RHI_QUEUE_COMPUTE) REFUSE_AT("generate_mips on the compute queue, which takes buffers alone");

@@ -52,6 +52,7 @@
 
 #include "../fluxion_rhi_readback.h"
 #include "../fluxion_rhi_timing.h"
+#include "../Upscale/fluxion_rhi_ffx.h"
 
 static const GUID fx_rhi_iid_d3d12_resource = {0x696442be, 0xa72e, 0x4059, {0xbc, 0x79, 0x5b, 0x5c, 0x98, 0x04, 0x0f, 0xad}};
 static const GUID fx_rhi_iid_d3d12_allocator = {0x6102dee4, 0xaf59, 0x4b09, {0xb9, 0x99, 0xb4, 0x4d, 0x73, 0xf0, 0x9b, 0x24}};
@@ -177,6 +178,7 @@ typedef struct d3d12_texture {
     int32_t rtv_index, dsv_index; /* -1: none */
     D3D12_CPU_DESCRIPTOR_HANDLE rtv, dsv;
     D3D12_RESOURCE_STATES state, rest; /* where the open list left it; where it waits */
+    fx_rhi__ffx_history *history; /* an upscale's output's frames before, once it has been one */
 } d3d12_texture;
 
 typedef struct d3d12_sampler { uint32_t index; D3D12_CPU_DESCRIPTOR_HANDLE cpu; } d3d12_sampler;
@@ -308,6 +310,7 @@ typedef struct d3d12_device {
     D3D12_RESOURCE_BINDING_TIER tier;
     D3D_SHADER_MODEL shader_model; /* the highest DXIL it takes; 5.1: none */
     bool keeps_pipelines;        /* a pipeline library can be made */
+    fx_rhi__ffx *upscaler;       /* AMD's library, where it is beside this one */
 
     ID3D12RootSignature *root;
     ID3D12DescriptorHeap *srv_heap, *sampler_heap, *rtv_heap, *dsv_heap, *ring_srv_heap, *ring_sampler_heap;
