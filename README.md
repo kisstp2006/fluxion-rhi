@@ -170,19 +170,25 @@ Vulkan hooks are ignored, and a flush is `OK`.
 | `fx_rhi_device_desc.adapter_luid` | Opens the device on the card with that LUID, the one the runtime names. It wins over `adapter`, is refused with `software` (`INVALID_ARGUMENT`), and is `NO_DEVICE` where no card has it. |
 | `fx_rhi_device_native`, `fx_rhi_native_device` | The device, queue and LUID to give the runtime; on Vulkan also the instance, physical device and queue family and index. |
 | `fx_rhi_native_format` | A format as the runtime's swapchain format list names it: a `DXGI_FORMAT` or a `VkFormat`. |
-| `fx_rhi_device_desc.vulkan`, `fx_rhi_vulkan_hooks` | For `XR_KHR_vulkan_enable2`: the runtime makes the instance and device from the create infos the device gives it, and names the card. |
+| `fx_rhi_device_desc.vulkan`, `fx_rhi_vulkan_hooks` | For `XR_KHR_vulkan_enable2`: the runtime makes the instance and device from the create infos the device gives it, and names the card. With hooks set the device does not pick a card itself, so `adapter` and `adapter_luid` choose nothing. |
 | `fx_rhi_wrap_texture`, `fx_rhi_outside_texture_desc`, `fx_rhi_outside_state` | A swapchain image as a texture, and `fx_rhi_texture_native` gives a texture's own image back. |
 | `fx_rhi_flush` | Hands everything submitted so far to the queue now, without waiting and without a surface, so the runtime finds the frame there before it takes a swapchain image back. |
 
 A wrapped image is in the state it arrived in between submits, and every
 submit hands it back in that state, whatever barriers moved it on the way.
 One handed back as `RENDER_TARGET` or `DEPTH_WRITE` is drawn into and copied
-but refused for sampling; one handed back `SAMPLED` is sampled. Destroying the
-wrapper, or closing the device, leaves the image to its owner.
+but refused for sampling; one handed back `SAMPLED` is sampled. A usage of zero
+is the one the state implies, and only a usage with sampling gets shader views,
+so an image made without shader access wraps as it is. Destroying the wrapper,
+or closing the device, leaves the image to its owner. Destroying the wrapper
+waits for the GPU where the backend needs it, so the runtime may destroy its
+swapchain straight after.
 
 Direct3D 12 and Vulkan record lazily: `fx_rhi_submit` checks the frame's list
-and records it, and the queue gets it at the next `fx_rhi_present` or
-`fx_rhi_flush`, or when a read waits for the GPU. So an integration calls
+and records it, and the queue gets it at the next `fx_rhi_present`,
+`fx_rhi_flush`, `fx_rhi_submit_to` with a fence, a read that waits for the GPU,
+`fx_rhi_read_buffer_later` or `fx_rhi_device_timings`, and on Vulkan when the
+wrapper of an outside image is destroyed. So an integration calls
 `fx_rhi_flush` before it releases a swapchain image to the runtime. On
 Direct3D 11 it flushes the context.
 

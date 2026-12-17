@@ -116,41 +116,51 @@ fx_rhi_result fx_rhi_update_buffer(fx_rhi_device *device, fx_rhi_buffer buffer, 
 
 static uint32_t max_u32(uint32_t a, uint32_t b) { return a > b ? a : b; }
 
+/* A description refused, or lacking on this device, under the name of the
+ * call it was handed to. */
+static fx_rhi_result texture_refusal(fx_rhi_device *device, fx_rhi_result result, const char *call, const char *message) {
+    fx_rhi__refuse(device, result, SIZE_MAX, call);
+    fx_rhi_log_print(&device->log, ": %s", message);
+    return result;
+}
+#define REFUSE_TEXTURE(message) texture_refusal(device, FX_RHI_INVALID_ARGUMENT, call, message)
+#define TEXTURE_LACKS(message) texture_refusal(device, FX_RHI_UNSUPPORTED, call, message)
+
 /* A texture's description resolved in place, as a backend is handed it, or
- * refused: a wrapped image's is checked as a made texture's. */
-static fx_rhi_result resolve_texture(fx_rhi_device *device, fx_rhi_texture_desc *resolved) {
+ * refused as call: a wrapped image's is checked as a made texture's. */
+static fx_rhi_result resolve_texture(fx_rhi_device *device, fx_rhi_texture_desc *resolved, const char *call) {
     const fx_rhi_limits *limits = &device->caps.limits;
     fx_rhi_texture_desc desc = *resolved;
     if (!desc.usage) desc.usage = FX_RHI_USAGE_SAMPLED;
     if (!desc.samples) desc.samples = 1;
     if (!desc.depth_or_layers) desc.depth_or_layers = 1;
-    if ((unsigned)desc.dimension > FX_RHI_D2_ARRAY) return FX_RHI_REFUSE(device, "create_texture: no such dimension");
-    if (desc.format == FX_RHI_FORMAT_NONE || (unsigned)desc.format >= FX_RHI_FORMAT_COUNT) return FX_RHI_REFUSE(device, "create_texture: no format");
-    if (desc.width == 0 || desc.height == 0) return FX_RHI_REFUSE(device, "create_texture: a texture with no area");
+    if ((unsigned)desc.dimension > FX_RHI_D2_ARRAY) return REFUSE_TEXTURE("no such dimension");
+    if (desc.format == FX_RHI_FORMAT_NONE || (unsigned)desc.format >= FX_RHI_FORMAT_COUNT) return REFUSE_TEXTURE("no format");
+    if (desc.width == 0 || desc.height == 0) return REFUSE_TEXTURE("a texture with no area");
     /* Which shapes a format comes in is asked before its sizes: a device with
      * no volumes has no limit worth quoting. */
     fx_rhi_format_support support = support_of(device, desc.format);
     if (!(support.dimensions & 1u << desc.dimension))
-        return FX_RHI_LACKS(device, "create_texture: this device cannot make that shape of texture in that format");
+        return TEXTURE_LACKS("this device cannot make that shape of texture in that format");
 
     uint32_t largest = max_u32(desc.width, desc.height);
     switch (desc.dimension) {
     case FX_RHI_D2:
-        if (desc.depth_or_layers != 1) return FX_RHI_REFUSE(device, "create_texture: a D2 texture has one layer - D2_ARRAY has more");
-        if (largest > limits->max_texture_2d) return FX_RHI_REFUSE(device, "create_texture: larger than the device's max_texture_2d");
+        if (desc.depth_or_layers != 1) return REFUSE_TEXTURE("a D2 texture has one layer - D2_ARRAY has more");
+        if (largest > limits->max_texture_2d) return REFUSE_TEXTURE("larger than the device's max_texture_2d");
         break;
     case FX_RHI_D2_ARRAY:
-        if (largest > limits->max_texture_2d) return FX_RHI_REFUSE(device, "create_texture: larger than the device's max_texture_2d");
-        if (desc.depth_or_layers > limits->max_texture_layers) return FX_RHI_REFUSE(device, "create_texture: more layers than the device's max_texture_layers");
+        if (largest > limits->max_texture_2d) return REFUSE_TEXTURE("larger than the device's max_texture_2d");
+        if (desc.depth_or_layers > limits->max_texture_layers) return REFUSE_TEXTURE("more layers than the device's max_texture_layers");
         break;
     case FX_RHI_CUBE:
-        if (desc.width != desc.height) return FX_RHI_REFUSE(device, "create_texture: the faces of a cube are square");
-        if (largest > limits->max_texture_cube) return FX_RHI_REFUSE(device, "create_texture: larger than the device's max_texture_cube");
+        if (desc.width != desc.height) return REFUSE_TEXTURE("the faces of a cube are square");
+        if (largest > limits->max_texture_cube) return REFUSE_TEXTURE("larger than the device's max_texture_cube");
         desc.depth_or_layers = 6;
         break;
     case FX_RHI_D3:
         largest = max_u32(largest, desc.depth_or_layers);
-        if (largest > limits->max_texture_3d) return FX_RHI_REFUSE(device, "create_texture: larger than the device's max_texture_3d");
+        if (largest > limits->max_texture_3d) return REFUSE_TEXTURE("larger than the device's max_texture_3d");
         break;
     }
 
@@ -158,49 +168,49 @@ static fx_rhi_result resolve_texture(fx_rhi_device *device, fx_rhi_texture_desc 
     uint32_t full = fx_rhi_full_mip_count(desc.width, desc.height, depth);
     if (desc.mip_levels == FX_RHI_FULL_MIPS) desc.mip_levels = full;
     else if (!desc.mip_levels) desc.mip_levels = 1;
-    else if (desc.mip_levels > full) return FX_RHI_REFUSE(device, "create_texture: more mip levels than the size has");
+    else if (desc.mip_levels > full) return REFUSE_TEXTURE("more mip levels than the size has");
 
     /* Mistakes first, then what this device happens to lack. */
     const fx_rhi_format_info *f = fx_rhi_format_describe(desc.format);
     bool compressed = f->block_width > 1, target = desc.usage & FX_RHI_USAGE_RENDER_TARGET, sampled = desc.usage & FX_RHI_USAGE_SAMPLED;
     bool storage = desc.usage & FX_RHI_USAGE_STORAGE;
-    if (desc.usage & ~(uint32_t)(FX_RHI_USAGE_SAMPLED | FX_RHI_USAGE_RENDER_TARGET | FX_RHI_USAGE_STORAGE)) return FX_RHI_REFUSE(device, "create_texture: no such usage");
-    if (!sampled && !target && !storage) return FX_RHI_REFUSE(device, "create_texture: a texture that is not sampled, drawn into or written");
+    if (desc.usage & ~(uint32_t)(FX_RHI_USAGE_SAMPLED | FX_RHI_USAGE_RENDER_TARGET | FX_RHI_USAGE_STORAGE)) return REFUSE_TEXTURE("no such usage");
+    if (!sampled && !target && !storage) return REFUSE_TEXTURE("a texture that is not sampled, drawn into or written");
     if (storage) {
-        if (compressed || f->depth) return FX_RHI_REFUSE(device, "create_texture: a compressed or depth format cannot be a storage texture");
-        if (desc.samples != 1) return FX_RHI_REFUSE(device, "create_texture: a storage texture is not multisampled");
-        if (!has(device, FX_RHI_FEATURE_COMPUTE)) return FX_RHI_LACKS(device, "create_texture: this device has no storage textures");
-        if (!(support.flags & FX_RHI_FORMAT_STORAGE)) return FX_RHI_LACKS(device, "create_texture: this device cannot write that format from shaders");
+        if (compressed || f->depth) return REFUSE_TEXTURE("a compressed or depth format cannot be a storage texture");
+        if (desc.samples != 1) return REFUSE_TEXTURE("a storage texture is not multisampled");
+        if (!has(device, FX_RHI_FEATURE_COMPUTE)) return TEXTURE_LACKS("this device has no storage textures");
+        if (!(support.flags & FX_RHI_FORMAT_STORAGE)) return TEXTURE_LACKS("this device cannot write that format from shaders");
     }
-    if (compressed && target) return FX_RHI_REFUSE(device, "create_texture: a compressed format cannot be drawn into");
-    if (sampled && !(support.flags & FX_RHI_FORMAT_SAMPLED)) return FX_RHI_LACKS(device, "create_texture: this device cannot sample that format");
-    if (target && !(support.flags & FX_RHI_FORMAT_RENDER_TARGET)) return FX_RHI_LACKS(device, "create_texture: this device cannot draw into that format");
+    if (compressed && target) return REFUSE_TEXTURE("a compressed format cannot be drawn into");
+    if (sampled && !(support.flags & FX_RHI_FORMAT_SAMPLED)) return TEXTURE_LACKS("this device cannot sample that format");
+    if (target && !(support.flags & FX_RHI_FORMAT_RENDER_TARGET)) return TEXTURE_LACKS("this device cannot draw into that format");
     if (compressed && !(device->caps.features & FX_RHI_FEATURE_COMPRESSED_PARTIAL_BLOCKS) &&
         (desc.width % f->block_width || desc.height % f->block_height))
-        return FX_RHI_LACKS(device, "create_texture: this device wants a compressed texture whose size is whole blocks");
+        return TEXTURE_LACKS("this device wants a compressed texture whose size is whole blocks");
 
     if (desc.samples != 1) {
-        if (!target) return FX_RHI_REFUSE(device, "create_texture: samples above one need FX_RHI_USAGE_RENDER_TARGET");
-        if (sampled) return FX_RHI_REFUSE(device, "create_texture: a multisampled texture cannot be sampled - resolve it into one that can");
-        if (desc.dimension != FX_RHI_D2) return FX_RHI_REFUSE(device, "create_texture: only a D2 texture can be multisampled");
-        if (desc.mip_levels != 1) return FX_RHI_REFUSE(device, "create_texture: a multisampled texture has one mip level");
-        if (desc.data) return FX_RHI_REFUSE(device, "create_texture: a multisampled texture cannot be filled from memory");
+        if (!target) return REFUSE_TEXTURE("samples above one need FX_RHI_USAGE_RENDER_TARGET");
+        if (sampled) return REFUSE_TEXTURE("a multisampled texture cannot be sampled - resolve it into one that can");
+        if (desc.dimension != FX_RHI_D2) return REFUSE_TEXTURE("only a D2 texture can be multisampled");
+        if (desc.mip_levels != 1) return REFUSE_TEXTURE("a multisampled texture has one mip level");
+        if (desc.data) return REFUSE_TEXTURE("a multisampled texture cannot be filled from memory");
         bool power = (desc.samples & (desc.samples - 1)) == 0;
         uint32_t bit = 0;
         while (bit < 8 && (1u << bit) != desc.samples) bit++;
         if (!power || bit >= 8 || !(support.sample_counts & 1u << bit))
-            return FX_RHI_LACKS(device, "create_texture: this device cannot multisample that format that many times");
+            return TEXTURE_LACKS("this device cannot multisample that format that many times");
     }
 
-    if (f->depth && desc.data) return FX_RHI_REFUSE(device, "create_texture: a depth texture cannot be filled from memory");
+    if (f->depth && desc.data) return REFUSE_TEXTURE("a depth texture cannot be filled from memory");
     if (desc.data) {
         size_t tight = fx_rhi_format_row_bytes(desc.format, desc.width);
         size_t pitch = desc.row_pitch ? desc.row_pitch : tight;
-        if (pitch < tight) return FX_RHI_REFUSE(device, "create_texture: a row pitch narrower than a row");
+        if (pitch < tight) return REFUSE_TEXTURE("a row pitch narrower than a row");
         size_t rows = fx_rhi_format_row_count(desc.format, desc.height);
         size_t slices = (size_t)(desc.dimension == FX_RHI_D3 ? 1 : desc.depth_or_layers) * depth;
         size_t needed = pitch * rows * (slices - 1) + pitch * (rows - 1) + tight;
-        if (desc.data_size < needed) return FX_RHI_REFUSE(device, "create_texture: fewer bytes than the size and pitch need");
+        if (desc.data_size < needed) return REFUSE_TEXTURE("fewer bytes than the size and pitch need");
         desc.row_pitch = pitch;
     }
     *resolved = desc;
@@ -221,7 +231,7 @@ static fx_rhi_result keep_texture(fx_rhi_device *device, const fx_rhi_texture_de
 fx_rhi_result fx_rhi_create_texture(fx_rhi_device *device, const fx_rhi_texture_desc *in, fx_rhi_texture *out) {
     out->bits = 0;
     fx_rhi_texture_desc desc = *in;
-    fx_rhi_result r = resolve_texture(device, &desc);
+    fx_rhi_result r = resolve_texture(device, &desc, "create_texture");
     if (r) return r;
     void *native = NULL;
     if ((r = device->vt->create_texture(device->impl, &desc, &native))) return r;
@@ -237,7 +247,10 @@ fx_rhi_result fx_rhi_wrap_texture(fx_rhi_device *device, const fx_rhi_outside_te
     if (shape->mip_levels > 1) return FX_RHI_REFUSE(device, "wrap_texture: an outside image has one mip level");
     if (shape->dimension != FX_RHI_D2 && shape->dimension != FX_RHI_D2_ARRAY) return FX_RHI_REFUSE(device, "wrap_texture: an outside image is D2 or D2_ARRAY");
     if ((unsigned)desc.state > FX_RHI_OUTSIDE_SAMPLED) return FX_RHI_REFUSE(device, "wrap_texture: no such state");
-    fx_rhi_result r = resolve_texture(device, shape);
+    /* No usage is what the state it rests in implies: an image made without
+     * shader access gets no shader view. */
+    if (!shape->usage) shape->usage = desc.state == FX_RHI_OUTSIDE_SAMPLED ? FX_RHI_USAGE_SAMPLED : FX_RHI_USAGE_RENDER_TARGET;
+    fx_rhi_result r = resolve_texture(device, shape, "wrap_texture");
     if (r) return r;
     bool depth = fx_rhi_format_describe(shape->format)->depth;
     if (desc.state == (depth ? FX_RHI_OUTSIDE_RENDER_TARGET : FX_RHI_OUTSIDE_DEPTH_WRITE))

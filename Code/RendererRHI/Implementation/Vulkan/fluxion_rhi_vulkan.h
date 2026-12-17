@@ -19,8 +19,9 @@
  * submission's serial is one more than the last; completed is the last the
  * GPU is known to have done, and what the GPU may still use is freed once it
  * passes. One recording a frame: handed over when something needs it done (a
- * present, a flush, a readback, a first draw into a surface after other work)
- * or after VKR_MAX_LISTS submits. The compute queue records each submit into
+ * present, a flush, a readback, an outside texture destroyed, which waits for
+ * the GPU too, a first draw into a surface after other work) or after
+ * VKR_MAX_LISTS submits. The compute queue records each submit into
  * a slot of its own ring and hands it over at once; the two queues' timeline
  * semaphores count their submissions, and each waits on the other's there.
  *
@@ -374,6 +375,10 @@ int32_t fx_rhi__vk_memory_type(const vkr_device *d, uint32_t allowed, VkMemoryPr
 fx_rhi_result fx_rhi__vk_staging(vkr_device *d, VkDeviceSize size, VkBuffer *buffer, VkDeviceSize *offset, uint8_t **mapped);
 /* The landing buffer, at least size bytes. */
 fx_rhi_result fx_rhi__vk_land(vkr_device *d, VkDeviceSize size);
+/* The stages that use a subresource waiting in a layout, and what they read
+ * and write of it there. */
+typedef struct vkr_layout_use { VkPipelineStageFlags stages; VkAccessFlags reads, writes; } vkr_layout_use;
+vkr_layout_use fx_rhi__vk_use_of(VkImageLayout layout);
 /* A move from where a subresource waits to where it is used, the stages and
  * accesses read off the two layouts; discard starts it from nothing (what
  * was in it is not kept), still after what used it last. */

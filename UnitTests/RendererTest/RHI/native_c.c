@@ -218,6 +218,15 @@ static void nothing_wraps_an_outside_image(void) {
     wrong = desc;
     wrong.texture.dimension = FX_RHI_CUBE;
     FX_CHECK(fx_rhi_wrap_texture(device, &wrong, &t) == FX_RHI_INVALID_ARGUMENT);
+    /* A description refused as fx_rhi_create_texture refuses one says which call it was handed to. */
+    wrong = desc;
+    wrong.texture.width = 0;
+    FX_CHECK(fx_rhi_wrap_texture(device, &wrong, &t) == FX_RHI_INVALID_ARGUMENT && says(device, "wrap_texture: a texture with no area"));
+    FX_CHECK(fx_rhi_create_texture(device, &wrong.texture, &t) == FX_RHI_INVALID_ARGUMENT && says(device, "create_texture: a texture with no area"));
+    /* No usage is the state's: an image resting as a render target is drawn into, which a compressed format cannot be. */
+    wrong = desc;
+    wrong.texture.format = FX_RHI_BC1_RGBA_UNORM, wrong.state = FX_RHI_OUTSIDE_RENDER_TARGET;
+    FX_CHECK(fx_rhi_wrap_texture(device, &wrong, &t) == FX_RHI_INVALID_ARGUMENT && says(device, "wrap_texture: a compressed format cannot be drawn into"));
     FX_CHECK(fx_rhi_wrap_texture(device, &desc, &t) == FX_RHI_UNSUPPORTED && t.bits == 0);
     fx_rhi_device_close(device);
 }

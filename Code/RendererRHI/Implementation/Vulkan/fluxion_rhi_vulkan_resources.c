@@ -264,16 +264,24 @@ void fx_rhi__vk_free_texture(vkr_device *d, vkr_texture *t) {
     free(t);
 }
 
-/* Off the outside list at once, so no submit hands it back any more; its
- * views go once the GPU is done with them. */
+/* Its views go once the GPU is done with them. An outside texture comes off
+ * the outside list at once, so no submit hands it back any more, and its
+ * image is its owner's, who may destroy it as soon as this returns: what is
+ * recorded is handed to the queue first and both queues are waited for, so
+ * nothing still in flight uses the image. */
 void fx_rhi__vk_destroy_texture(void *impl, void *native) {
     vkr_device *d = impl;
     vkr_texture *t = native;
-    for (uint32_t i = 0; t->outside && i < d->outside_count; i++)
-        if (d->outside[i] == t) {
-            d->outside[i] = d->outside[--d->outside_count];
-            break;
-        }
+    if (t->outside) {
+        for (uint32_t i = 0; i < d->outside_count; i++)
+            if (d->outside[i] == t) {
+                d->outside[i] = d->outside[--d->outside_count];
+                break;
+            }
+        fx_rhi__vk_flush(d);
+        fx_rhi__vk_wait_for(d, d->submitted);
+        fx_rhi__vk_wait_compute(d, d->compute.submitted);
+    }
     fx_rhi__vk_bury(d, (vkr_grave){.kind = VKR_GRAVE_TEXTURE, .u.texture = t});
 }
 

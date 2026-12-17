@@ -447,7 +447,7 @@ struct DeviceDesc
 	Adapter adapter;
 	<* The card by its LUID (LowPart in the low 32 bits), as an XR runtime names it; it wins over adapter. Zero: by adapter. *>
 	ulong adapter_luid;
-	<* Vulkan's instance and device made by the caller; with it, adapter, adapter_luid and software are not looked at. May be null. *>
+	<* Vulkan's instance and device made by the caller; with it, the device picks no card itself, though adapter_luid with software is still refused. May be null. *>
 	VulkanHooks* vulkan;
 }
 
@@ -583,13 +583,13 @@ constset OutsideState : inline CInt { RENDER_TARGET = 0, DEPTH_WRITE = 1, SAMPLE
 struct OutsideTextureDesc
 {
 	uptr image;          // ID3D11Texture2D*, ID3D12Resource*, VkImage, made on this device
-	TextureDesc texture; // D2 or D2_ARRAY, one level, no data; usage no more than the image was made with
+	TextureDesc texture; // D2 or D2_ARRAY, one level, no data; usage no more than the image was made with, 0 for the state's
 	OutsideState state;
 }
 
 extern fn Result fx_rhi_wrap_texture(Device device, OutsideTextureDesc* desc, Texture* out);
 
-<* A texture over an image made outside the device, such as an XR runtime's swapchain image, used as the device's own, sampled only when handed back SAMPLED, and handed back after every submit; destroying it leaves the image. *>
+<* A texture over an image made outside the device, such as an XR runtime's swapchain image, used as the device's own, sampled only when handed back SAMPLED, and handed back after every submit; destroying it leaves the image, which its owner may destroy as soon as that returns. *>
 fn Texture? Device.wrap_texture(self, OutsideTextureDesc* desc)
 {
 	Texture out;
@@ -853,7 +853,7 @@ extern fn bool Device.fence_reached(self, Fence fence) @cname("fx_rhi_fence_reac
 extern fn Result fx_rhi_wait_fence(Device device, Fence fence);
 fn void? Device.wait_fence(self, Fence fence) => check(fx_rhi_wait_fence(self, fence));
 extern fn Result fx_rhi_flush(Device device);
-<* Everything submitted so far to the GPU's queue now, without waiting and without a surface: what an XR runtime needs before a swapchain image goes back to it. *>
+<* Hands everything submitted so far to the GPU's queue now, without waiting and without a surface: what an XR runtime needs before a swapchain image goes back to it. *>
 fn void? Device.flush(self) => check(fx_rhi_flush(self));
 
 extern fn void Device.cmd_begin_pass(self, PassDesc* pass) @cname("fx_rhi_cmd_begin_pass");

@@ -166,11 +166,17 @@ typedef struct fx_rhi_backend_vtable {
     int64_t (*native_format)(void *impl, fx_rhi_format format);
     uintptr_t (*texture_native)(void *impl, void *texture);
     /* May be NULL: no images to wrap. A texture over an image made outside the
-     * device, its description resolved as create_texture's is; destroy_texture
-     * leaves the image and drops only what the wrap took. */
+     * device, its description resolved as create_texture's is, and its usage
+     * not zero. INVALID_ARGUMENT where the image is not the shape described,
+     * which the device reports as such; anything else is passed on. A backend
+     * that wraps hands every outside texture back to its state at the end of
+     * every submit, and when it abandons one half recorded. destroy_texture
+     * leaves the image and drops only what the wrap took, having waited for
+     * the GPU where it must, so the image's owner may destroy it as soon as
+     * destroy_texture returns. */
     fx_rhi_result (*wrap_texture)(void *impl, const fx_rhi_outside_texture_desc *desc, void **native);
-    /* May be NULL: the backend hands work over as it is submitted. Everything
-     * submitted so far, handed to the queue now and not waited for. */
+    /* May be NULL: the backend hands work over as it is submitted. Hands
+     * everything submitted so far to the queue now, not waiting for it. */
     fx_rhi_result (*flush)(void *impl);
 } fx_rhi_backend_vtable;
 
@@ -178,6 +184,11 @@ struct fx_rhi_opener {
     const char *name;
     fx_rhi_backend tag; /* OTHER for a caller's own */
     fx_rhi_clip clip;
+    /* Opens on the card desc->adapter_luid names, when it is not zero and no
+     * Vulkan hooks pick the card, or refuses: UNSUPPORTED where the backend
+     * cannot pick a card by its LUID, NO_DEVICE where no card has it. The
+     * device has already refused a LUID with software, and one for a backend
+     * whose tag has no cards. */
     fx_rhi_result (*open)(const fx_rhi_device_desc *desc, void **impl, const fx_rhi_backend_vtable **vtable);
 };
 

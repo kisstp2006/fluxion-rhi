@@ -386,10 +386,10 @@ static void release_texture(d3d12_device *d, d3d12_texture *t) {
 void fx_rhi__d3d12_destroy_texture(void *impl, void *native) { release_texture(impl, native); }
 
 static fx_rhi_result make_views(d3d12_device *d, d3d12_texture *t, const fx_rhi_d3d_format *n, uint32_t usage, bool depth) {
-    /* A multisampled texture is resolved, not sampled; an unread depth one
-     * reads as nothing. */
+    /* A multisampled texture is resolved, not sampled; an unread depth one,
+     * and an outside one not made for sampling, read as nothing. */
     t->srv = d->srv_start;
-    if (t->samples == 1 && (!depth || t->readable)) {
+    if (t->samples == 1 && (!depth || t->readable) && (!t->outside || (usage & FX_RHI_USAGE_SAMPLED))) {
         if (!fx_rhi__d3d12_take(&d->srv_slots, &t->srv_index)) return FX_RHI_OUT_OF_MEMORY;
         t->srv = d3d12_at(d->srv_start, t->srv_index, d->srv_step);
         write_srv(d, t, n->srv);

@@ -280,9 +280,7 @@ fx_rhi_result fx_rhi__vk_land(vkr_device *d, VkDeviceSize size) {
 
 /* ---- Layouts and barriers ----------------------------------------------- */
 
-typedef struct vkr_layout_use { VkPipelineStageFlags stages; VkAccessFlags reads, writes; } vkr_layout_use;
-
-static vkr_layout_use use_of(VkImageLayout layout) {
+vkr_layout_use fx_rhi__vk_use_of(VkImageLayout layout) {
     switch (layout) {
     case VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL:
         return (vkr_layout_use){VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
@@ -305,7 +303,7 @@ static vkr_layout_use use_of(VkImageLayout layout) {
 }
 
 void fx_rhi__vk_move(vkr_barriers *b, VkImage image, VkImageSubresourceRange range, VkImageLayout from, VkImageLayout to, bool discard) {
-    vkr_layout_use before = use_of(from), after = use_of(to);
+    vkr_layout_use before = fx_rhi__vk_use_of(from), after = fx_rhi__vk_use_of(to);
     if (to == VK_IMAGE_LAYOUT_PRESENT_SRC_KHR) after.stages = VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT;
     b->src |= before.stages, b->dst |= after.stages;
     b->moves[b->count++] = (VkImageMemoryBarrier){

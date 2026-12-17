@@ -435,7 +435,8 @@ static fx_rhi_result run_indirect(vkr_device *d, fx_rhi_device *device, const fx
  * seen by what reads or writes after, or a read done before shaders write.
  * A texture's layout moves with it, between where shaders read it and the
  * general layout; it waits in the new one, an outside one until its submit
- * ends. */
+ * ends. An outside one opened to storage from where a pass draws was last
+ * written there, by the pass: the move waits for that write. */
 static void barrier(vkr_device *d, fx_rhi_device *device, const fx_rhi_command *c) {
     const vkr_masks *m = &d->masks[d->list_queue];
     bool from_storage = c->slot == FX_RHI_BARRIER_ALL || c->u.barrier.before == FX_RHI_ACCESS_STORAGE, to_storage = c->u.barrier.after == FX_RHI_ACCESS_STORAGE;
@@ -448,6 +449,10 @@ static void barrier(vkr_device *d, fx_rhi_device *device, const fx_rhi_command *
         return;
     }
     vkr_texture *t = texture_native(device, c->handle);
+    if (!from_storage && t->layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
+        vkr_layout_use last = fx_rhi__vk_use_of(t->layout);
+        src = last.stages, src_access = last.writes;
+    }
     VkImageLayout to = to_storage ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     VkImageMemoryBarrier move = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, NULL, src_access, dst_access, t->layout, to, VK_QUEUE_FAMILY_IGNORED,
                                  VK_QUEUE_FAMILY_IGNORED, t->image, vkr_range(t->aspect, 0, t->mip_levels, 0, t->layers)};

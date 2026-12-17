@@ -398,7 +398,7 @@ static fx_rhi_result make_instance(vkr_device *d, bool debug, const fx_rhi_vulka
     if (hooks && hooks->create_instance) {
         uintptr_t made = 0;
         r = hooks->create_instance(hooks->context, (const void *)d->loader.get_instance_proc_addr, &ci, &made);
-        if (r) r = VK_ERROR_INCOMPATIBLE_DRIVER;
+        if (r || !made) r = VK_ERROR_INCOMPATIBLE_DRIVER;
         else d->instance = (VkInstance)made;
     } else {
         r = d->g.createInstance(&ci, NULL, &d->instance);
@@ -592,7 +592,8 @@ static fx_rhi_result make_device(vkr_device *d, const vkr_candidate *c, vkr_enab
     VkDeviceCreateInfo ci = {VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &on->v11, 0, beside && !shares ? 2 : 1, queues, 0, NULL, n, extensions, &on->core};
     if (hooks && hooks->create_device) {
         uintptr_t made = 0;
-        if (hooks->create_device(hooks->context, (const void *)d->loader.get_instance_proc_addr, (uintptr_t)d->physical, &ci, &made)) return FX_RHI_NO_DEVICE;
+        if (hooks->create_device(hooks->context, (const void *)d->loader.get_instance_proc_addr, (uintptr_t)d->physical, &ci, &made) || !made)
+            return FX_RHI_NO_DEVICE;
         d->device = (VkDevice)made;
     } else {
         VkResult r = d->in.createDevice(d->physical, &ci, NULL, &d->device);

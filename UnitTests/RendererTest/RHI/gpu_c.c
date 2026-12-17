@@ -2,8 +2,8 @@
 /* Each backend this machine has, on its GPU: what a pass clears and draws, a
  * write, more written at once than the upload arenas hold, a resolve, a chain
  * of levels, the GPU's clock, images made outside the device and the work a
- * flush hands the queue, read back. A backend that cannot open here is passed
- * over and said so. */
+ * flush, or destroying a wrapper, hands the queue, read back. A backend that
+ * cannot open here is passed over and said so. */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -19,7 +19,17 @@
 # include <d3d12sdklayers.h>
 #endif
 
-enum { SIDE = 64 };
+enum {
+    SIDE = 64,
+    RAMP = 16,              /* the level ramp writes */
+    RAMP_GROUPS = RAMP / 8, /* its 8x8 groups across it */
+};
+
+/* ramp, a shader of the tests beyond drawing: red across and green down a
+ * RAMP-square level of the RGBA8 storage texture in slot 0, blue a half. */
+static _Alignas(4) const unsigned char ramp_spv[] = {
+#embed "../../../Data/Base/Shaders/Tests/ramp.spv"
+};
 
 static const char glsl_vertex[] =
     "#version 330 core\n"
@@ -443,13 +453,17 @@ static fx_rhi_texture made(fx_rhi_device *device, const fx_rhi_texture_desc *des
     return t;
 }
 
-static fx_rhi_texture wrap(fx_rhi_device *device, fx_rhi_texture own, fx_rhi_texture_desc shape, fx_rhi_outside_state state) {
-    fx_rhi_outside_texture_desc desc = {.image = fx_rhi_texture_native(device, own), .texture = shape, .state = state};
+static fx_rhi_texture wrap_image(fx_rhi_device *device, uintptr_t image, fx_rhi_texture_desc shape, fx_rhi_outside_state state) {
+    fx_rhi_outside_texture_desc desc = {.image = image, .texture = shape, .state = state};
     fx_rhi_texture t = {0};
     fx_rhi_result r = fx_rhi_wrap_texture(device, &desc, &t);
     if (r != FX_RHI_OK) fprintf(stderr, "wrap: %s\n", fx_rhi_device_diagnostics(device));
     FX_REQUIRE(r == FX_RHI_OK);
     return t;
+}
+
+static fx_rhi_texture wrap(fx_rhi_device *device, fx_rhi_texture own, fx_rhi_texture_desc shape, fx_rhi_outside_state state) {
+    return wrap_image(device, fx_rhi_texture_native(device, own), shape, state);
 }
 
 /* A green triangle over the target's centre and short of its corners, at
@@ -594,10 +608,18 @@ static void a_wrapped_target_hands_back(fx_rhi_device *device) {
 
 /* A depth image that arrives and is handed back for depth writes keeps the
  * depth one submit cleared it to into the next: the triangle, at zero, is
- * hidden behind a depth of zero and seen in front of a quarter. */
-static void a_wrapped_depth_keeps_its_depth(fx_rhi_device *device) {
+ * hidden behind a depth of zero and seen in front of a quarter. The image is
+ * made for depth alone, with no shader access; wrapped with no usage, it is
+ * used as its state implies and gets no shader view, so on Direct3D 11 the
+ * wrap goes through and on Direct3D 12 the debug layer finds nothing wrong. */
+static void a_wrapped_depth_keeps_its_depth(fx_rhi_device *device, uint32_t wrapped_usage) {
     fx_rhi_texture_desc shape = {.width = SIDE, .height = SIDE, .format = FX_RHI_DEPTH32_FLOAT, .usage = FX_RHI_USAGE_RENDER_TARGET};
-    fx_rhi_texture own = made(device, &shape), wrapped = wrap(device, own, shape, FX_RHI_OUTSIDE_DEPTH_WRITE), colour = target(device, 1, 1);
+    fx_rhi_texture own = made(device, &shape);
+#if defined(_WIN32)
+    ID3D12InfoQueue *messages = messages_of(device);
+#endif
+    shape.usage = wrapped_usage;
+    fx_rhi_texture wrapped = wrap(device, own, shape, FX_RHI_OUTSIDE_DEPTH_WRITE), colour = target(device, 1, 1);
     triangle drawn = triangle_for(device, 1, true);
     fx_rhi_pass_desc pass = clear_to(colour, 0, 0, 1);
     pass.depth = fx_rhi_depth_to(wrapped);
@@ -623,6 +645,9 @@ static void a_wrapped_depth_keeps_its_depth(fx_rhi_device *device) {
     FX_CHECK(submitted(device));
     FX_REQUIRE(read(device, colour, 0));
     FX_CHECK(is(at(SIDE / 2, SIDE / 2, SIDE), 0, 255, 0) && is(at(0, 0, SIDE), 0, 0, 255));
+#if defined(_WIN32)
+    if (messages) FX_CHECK(errors_among(messages) == 0);
+#endif
     drop_triangle(device, &drawn);
     fx_rhi_destroy_texture(device, wrapped);
     fx_rhi_destroy_texture(device, own);
@@ -814,7 +839,10 @@ static bool flushed_on_d3d11(fx_rhi_device *device, uintptr_t image) {
 }
 
 /* Direct3D 12: a list of the test's own, executed on the device's queue after
- * the flush, its fence waited for. */
+ * the flush, its fence waited for. Its rows land in the readback buffer one
+ * after another, which Direct3D 12 takes only at the pitch it aligns to. */
+_Static_assert(SIDE * 4 % D3D12_TEXTURE_DATA_PITCH_ALIGNMENT == 0, "a row of the image is a pitch Direct3D 12 copies at");
+
 static bool flushed_on_d3d12(fx_rhi_device *device, uintptr_t image) {
     fx_rhi_native_device native;
     FX_REQUIRE(fx_rhi_device_native(device, &native));
@@ -866,74 +894,112 @@ static bool flushed_on_d3d12(fx_rhi_device *device, uintptr_t image) {
 }
 #endif
 
-/* Vulkan: a command buffer of the test's own, submitted to the device's queue
- * after the flush, its fence waited for. */
-static bool flushed_on_vulkan(fx_rhi_device *device, uintptr_t image) {
+/* Vulkan: the device's own instance, device and queue, with the commands of
+ * each loaded for the test's own code beside the device. */
+typedef struct vulkan_side {
+    fx_vk_instance in;
+    fx_vk_device vk;
+    VkDevice device;
+    VkPhysicalDevice physical;
+    VkQueue queue;
+    uint32_t family;
+} vulkan_side;
+
+static vulkan_side vulkan_of(fx_rhi_device *device) {
     fx_rhi_native_device native;
     uintptr_t instance;
     const void *proc;
     FX_REQUIRE(fx_rhi_device_native(device, &native) && fx_rhi_vulkan_instance(device, &instance, &proc));
-    fx_vk_instance in;
-    fx_vk_device vk;
-    VkDevice logical = (VkDevice)native.device;
-    FX_REQUIRE(fx_vk_load_instance(&in, (PFN_vkGetInstanceProcAddr)proc, (VkInstance)instance, NULL) == VK_SUCCESS);
-    FX_REQUIRE(fx_vk_load_device(&vk, in.getDeviceProcAddr, logical, NULL) == VK_SUCCESS);
-    VkCommandPoolCreateInfo pool_info = {.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, .queueFamilyIndex = native.queue_family};
-    VkBufferCreateInfo buffer_info = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = sizeof pixels, .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT};
+    vulkan_side v = {.device = (VkDevice)native.device, .physical = (VkPhysicalDevice)native.physical_device, .queue = (VkQueue)native.queue,
+                     .family = native.queue_family};
+    FX_REQUIRE(fx_vk_load_instance(&v.in, (PFN_vkGetInstanceProcAddr)proc, (VkInstance)instance, NULL) == VK_SUCCESS);
+    FX_REQUIRE(fx_vk_load_device(&v.vk, v.in.getDeviceProcAddr, v.device, NULL) == VK_SUCCESS);
+    return v;
+}
+
+/* Memory of a kind the requirements allow, with what is wanted of it; false where there is none. */
+static bool memory_of(const vulkan_side *v, VkMemoryRequirements needs, VkMemoryPropertyFlags wanted, VkDeviceMemory *out) {
+    VkPhysicalDeviceMemoryProperties kinds;
+    v->in.getPhysicalDeviceMemoryProperties(v->physical, &kinds);
+    uint32_t kind = 0;
+    while (kind < kinds.memoryTypeCount && !((needs.memoryTypeBits >> kind & 1) && (kinds.memoryTypes[kind].propertyFlags & wanted) == wanted)) kind++;
+    VkMemoryAllocateInfo memory_info = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = needs.size, .memoryTypeIndex = kind};
+    return kind < kinds.memoryTypeCount && !v->vk.allocateMemory(v->device, &memory_info, NULL, out);
+}
+
+/* A command buffer of the test's own, from a pool of its own on the device's
+ * queue family, begun; false, with nothing left made, where it cannot be. */
+static bool begun(const vulkan_side *v, VkCommandPool *pool, VkCommandBuffer *commands) {
+    VkCommandPoolCreateInfo pool_info = {.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, .queueFamilyIndex = v->family};
+    if (v->vk.createCommandPool(v->device, &pool_info, NULL, pool)) return false;
+    VkCommandBufferAllocateInfo commands_info = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = *pool,
+                                                 .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1};
+    VkCommandBufferBeginInfo begin = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
+    if (!v->vk.allocateCommandBuffers(v->device, &commands_info, commands) && !v->vk.beginCommandBuffer(*commands, &begin)) return true;
+    v->vk.destroyCommandPool(v->device, *pool, NULL);
+    return false;
+}
+
+/* Ended, submitted to the device's queue behind what the device handed it,
+ * and waited for; the pool goes with it. */
+static bool ran(const vulkan_side *v, VkCommandPool pool, VkCommandBuffer commands) {
     VkFenceCreateInfo fence_info = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
-    VkCommandPool pool = VK_NULL_HANDLE;
+    VkSubmitInfo submit = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &commands};
+    VkFence fence = VK_NULL_HANDLE;
+    bool done = !v->vk.endCommandBuffer(commands) && !v->vk.createFence(v->device, &fence_info, NULL, &fence) &&
+                !v->vk.queueSubmit(v->queue, 1, &submit, fence) && !v->vk.waitForFences(v->device, 1, &fence, VK_TRUE, UINT64_MAX);
+    v->vk.destroyFence(v->device, fence, NULL);
+    v->vk.destroyCommandPool(v->device, pool, NULL);
+    return done;
+}
+
+/* What the device's queue finds in an image waiting in a layout: a copy of
+ * the test's own into memory the CPU reads, into pixels, the image back
+ * where it waits after. Its commands are recorded only into a command
+ * buffer that began. */
+static bool found_on_vulkan(const vulkan_side *v, VkImage image, VkImageLayout rest) {
+    VkBufferCreateInfo buffer_info = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = sizeof pixels, .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT};
     VkBuffer landing = VK_NULL_HANDLE;
     VkDeviceMemory memory = VK_NULL_HANDLE;
-    VkFence fence = VK_NULL_HANDLE;
+    VkMemoryRequirements needs = {0};
+    VkCommandPool pool = VK_NULL_HANDLE;
     VkCommandBuffer commands = NULL;
-    bool found = fx_rhi_flush(device) == FX_RHI_OK && !vk.createCommandPool(logical, &pool_info, NULL, &pool) &&
-                 !vk.createBuffer(logical, &buffer_info, NULL, &landing) && !vk.createFence(logical, &fence_info, NULL, &fence);
+    bool found = !v->vk.createBuffer(v->device, &buffer_info, NULL, &landing);
+    if (found) v->vk.getBufferMemoryRequirements(v->device, landing, &needs);
+    found = found && memory_of(v, needs, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &memory) &&
+            !v->vk.bindBufferMemory(v->device, landing, memory, 0) && begun(v, &pool, &commands);
     if (found) {
-        VkMemoryRequirements needs;
-        VkPhysicalDeviceMemoryProperties kinds;
-        VkMemoryPropertyFlags host = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-        vk.getBufferMemoryRequirements(logical, landing, &needs);
-        in.getPhysicalDeviceMemoryProperties((VkPhysicalDevice)native.physical_device, &kinds);
-        uint32_t kind = 0;
-        while (kind < kinds.memoryTypeCount && !((needs.memoryTypeBits >> kind & 1) && (kinds.memoryTypes[kind].propertyFlags & host) == host)) kind++;
-        VkMemoryAllocateInfo memory_info = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = needs.size, .memoryTypeIndex = kind};
-        VkCommandBufferAllocateInfo commands_info = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = pool,
-                                                     .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1};
-        found = kind < kinds.memoryTypeCount && !vk.allocateMemory(logical, &memory_info, NULL, &memory) && !vk.bindBufferMemory(logical, landing, memory, 0) &&
-                !vk.allocateCommandBuffers(logical, &commands_info, &commands);
-    }
-    if (found) {
-        VkCommandBufferBeginInfo begin = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
         VkImageMemoryBarrier out = {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT,
-                                    .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT, .oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                                    .newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-                                    .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .image = (VkImage)image,
+                                    .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT, .oldLayout = rest, .newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                    .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .image = image,
                                     .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
         VkImageMemoryBarrier back = out;
-        back.srcAccessMask = 0, back.dstAccessMask = VK_ACCESS_SHADER_READ_BIT, back.oldLayout = out.newLayout, back.newLayout = out.oldLayout;
+        back.srcAccessMask = 0, back.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+        back.oldLayout = out.newLayout, back.newLayout = rest;
         VkBufferMemoryBarrier seen = {.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
                                       .dstAccessMask = VK_ACCESS_HOST_READ_BIT, .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
                                       .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .buffer = landing, .size = VK_WHOLE_SIZE};
         VkBufferImageCopy copy = {.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .imageExtent = {SIDE, SIDE, 1}};
-        VkSubmitInfo submit = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &commands};
-        found = !vk.beginCommandBuffer(commands, &begin);
-        vk.cmdPipelineBarrier(commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &out);
-        vk.cmdCopyImageToBuffer(commands, (VkImage)image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, landing, 1, &copy);
-        vk.cmdPipelineBarrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, 0, 0, NULL, 1, &seen, 1,
-                              &back);
-        found = found && !vk.endCommandBuffer(commands) && !vk.queueSubmit((VkQueue)native.queue, 1, &submit, fence) &&
-                !vk.waitForFences(logical, 1, &fence, VK_TRUE, UINT64_MAX);
+        v->vk.cmdPipelineBarrier(commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &out);
+        v->vk.cmdCopyImageToBuffer(commands, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, landing, 1, &copy);
+        v->vk.cmdPipelineBarrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, 0, 0, NULL, 1,
+                                 &seen, 1, &back);
+        found = ran(v, pool, commands);
     }
     void *mapped;
-    if (found && (found = !vk.mapMemory(logical, memory, 0, VK_WHOLE_SIZE, 0, &mapped))) {
+    if (found && (found = !v->vk.mapMemory(v->device, memory, 0, VK_WHOLE_SIZE, 0, &mapped))) {
         memcpy(pixels, mapped, sizeof pixels);
-        vk.unmapMemory(logical, memory);
+        v->vk.unmapMemory(v->device, memory);
     }
-    vk.destroyFence(logical, fence, NULL);
-    vk.destroyCommandPool(logical, pool, NULL);
-    vk.destroyBuffer(logical, landing, NULL);
-    vk.freeMemory(logical, memory, NULL);
+    v->vk.destroyBuffer(v->device, landing, NULL);
+    v->vk.freeMemory(v->device, memory, NULL);
     return found;
+}
+
+/* Vulkan: that copy, after the flush. */
+static bool flushed_on_vulkan(fx_rhi_device *device, uintptr_t image) {
+    vulkan_side v = vulkan_of(device);
+    return fx_rhi_flush(device) == FX_RHI_OK && found_on_vulkan(&v, (VkImage)image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
 }
 
 /* The device flushed, and what a runtime sharing its queue then finds in the image, in pixels. */
@@ -987,6 +1053,115 @@ static void flushing_hands_the_work_over(fx_rhi_device *device) {
 #endif
     fx_rhi_destroy_texture(device, wrapped);
     fx_rhi_destroy_texture(device, own);
+}
+
+/* An image of the test's own on the device's Vulkan device, as an XR runtime
+ * makes a swapchain's: RGBA8, SIDE square, one level, in memory of its own,
+ * moved to where it rests before the device is given it. */
+typedef struct outside_image {
+    VkImage image;
+    VkDeviceMemory memory;
+} outside_image;
+
+static outside_image outside_image_of(const vulkan_side *v, VkImageUsageFlags usage, VkImageLayout rest) {
+    VkImageCreateInfo image_info = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D, .format = VK_FORMAT_R8G8B8A8_UNORM,
+                                    .extent = {SIDE, SIDE, 1}, .mipLevels = 1, .arrayLayers = 1, .samples = VK_SAMPLE_COUNT_1_BIT,
+                                    .tiling = VK_IMAGE_TILING_OPTIMAL, .usage = usage, .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED};
+    outside_image made = {VK_NULL_HANDLE, VK_NULL_HANDLE};
+    VkMemoryRequirements needs;
+    VkCommandPool pool = VK_NULL_HANDLE;
+    VkCommandBuffer commands = NULL;
+    FX_REQUIRE(!v->vk.createImage(v->device, &image_info, NULL, &made.image));
+    v->vk.getImageMemoryRequirements(v->device, made.image, &needs);
+    FX_REQUIRE(memory_of(v, needs, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &made.memory) || memory_of(v, needs, 0, &made.memory));
+    FX_REQUIRE(!v->vk.bindImageMemory(v->device, made.image, made.memory, 0) && begun(v, &pool, &commands));
+    VkImageMemoryBarrier move = {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
+                                 .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED, .newLayout = rest, .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                                 .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .image = made.image, .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+    v->vk.cmdPipelineBarrier(commands, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, NULL, 0, NULL, 1, &move);
+    FX_REQUIRE(ran(v, pool, commands));
+    return made;
+}
+
+static void outside_image_dropped(const vulkan_side *v, outside_image made) {
+    v->vk.destroyImage(v->device, made.image, NULL);
+    v->vk.freeMemory(v->device, made.memory, NULL);
+}
+
+/* An XR runtime may destroy its swapchain once the wrapper of its image is
+ * gone, and OpenXR wants the work that used it done by then: on Vulkan,
+ * destroying the wrapper alone hands what was drawn into it to the queue and
+ * waits for the GPU. The image is the test's own, resting as a render target:
+ * cleared blue and read back, which waits, then cleared red and the wrapper
+ * destroyed with no flush, present or read that waits. The test's own copy on
+ * the device's queue finds it red, the image goes at once, and a frame after
+ * goes through. */
+static void destroying_a_wrapper_hands_the_work_over(fx_rhi_device *device) {
+    vulkan_side v = vulkan_of(device);
+    outside_image made = outside_image_of(&v, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+    fx_rhi_texture_desc shape = {.width = SIDE, .height = SIDE, .format = FX_RHI_RGBA8_UNORM, .usage = FX_RHI_USAGE_RENDER_TARGET};
+    fx_rhi_texture wrapped = wrap_image(device, (uintptr_t)made.image, shape, FX_RHI_OUTSIDE_RENDER_TARGET);
+    FX_CHECK(cleared(device, wrapped, 0, 0, 1));
+    FX_REQUIRE(read(device, wrapped, 0)); /* waits: everything so far is done */
+    FX_CHECK(cleared(device, wrapped, 1, 0, 0));
+    fx_rhi_destroy_texture(device, wrapped);
+    bool found = found_on_vulkan(&v, made.image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+    rgba centre = at(SIDE / 2, SIDE / 2, SIDE);
+    bool handed = found && is(centre, 255, 0, 0);
+    if (!handed) {
+        fprintf(stderr, "destroy: the queue found %d %d %d, not the frame\n", centre.r, centre.g, centre.b);
+        /* The device may still draw into the image: it is kept until the queue is idle. */
+        fx_rhi_flush(device);
+        v.vk.queueWaitIdle(v.queue);
+    }
+    FX_CHECK(handed);
+    outside_image_dropped(&v, made);
+    fx_rhi_texture canvas = target(device, 1, 1);
+    FX_CHECK(cleared(device, canvas, 0, 1, 0));
+    FX_REQUIRE(read(device, canvas, 0));
+    FX_CHECK(is(at(SIDE / 2, SIDE / 2, SIDE), 0, 255, 0));
+    fx_rhi_destroy_texture(device, canvas);
+}
+
+/* An image that rests as a render target, cleared by a pass and opened to
+ * storage in the same submit: the barrier waits for the pass's writes before
+ * it moves the image to the general layout, and ramp writes over a corner of
+ * what the pass cleared. The image is the test's own. A barrier that did not
+ * wait for the pass would race it, and that race shows only under Vulkan's
+ * synchronization validation, which is not installed on this machine: this
+ * test runs the path, not the race. */
+static void a_drawn_outside_target_opens_to_storage(fx_rhi_device *device) {
+    const fx_rhi_caps *caps = fx_rhi_device_caps(device);
+    if (!(caps->features & FX_RHI_FEATURE_COMPUTE) || !caps->limits.max_storage_textures || !(caps->formats[FX_RHI_RGBA8_UNORM].flags & FX_RHI_FORMAT_STORAGE))
+        return;
+    vulkan_side v = vulkan_of(device);
+    VkImageUsageFlags usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    outside_image made = outside_image_of(&v, usage, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+    fx_rhi_texture_desc shape = {.width = SIDE, .height = SIDE, .format = FX_RHI_RGBA8_UNORM, .usage = FX_RHI_USAGE_RENDER_TARGET | FX_RHI_USAGE_STORAGE};
+    fx_rhi_texture wrapped = wrap_image(device, (uintptr_t)made.image, shape, FX_RHI_OUTSIDE_RENDER_TARGET);
+    fx_rhi_shader_desc stages = {.spirv = {.compute = (const uint32_t *)(const void *)ramp_spv, .compute_count = sizeof ramp_spv / 4}};
+    fx_rhi_shader shader;
+    fx_rhi_pipeline ramp;
+    FX_REQUIRE(fx_rhi_create_shader(device, &stages, &shader) == FX_RHI_OK);
+    FX_REQUIRE(fx_rhi_create_compute_pipeline(device, &(fx_rhi_compute_pipeline_desc){.shader = shader}, &ramp) == FX_RHI_OK);
+    fx_rhi_pass_desc pass = clear_to(wrapped, 0, 0, 1);
+    fx_rhi_begin(device);
+    fx_rhi_cmd_begin_pass(device, &pass);
+    fx_rhi_cmd_end_pass(device);
+    fx_rhi_cmd_barrier_texture(device, wrapped, FX_RHI_ACCESS_STORAGE);
+    fx_rhi_cmd_set_pipeline(device, ramp);
+    fx_rhi_cmd_set_storage_texture(device, 0, wrapped, 0);
+    fx_rhi_cmd_dispatch(device, RAMP_GROUPS, RAMP_GROUPS, 1);
+    FX_CHECK(submitted(device));
+    FX_REQUIRE(read(device, wrapped, 0));
+    rgba across = at(RAMP - 1, 0, SIDE), down = at(0, RAMP - 1, SIDE);
+    FX_CHECK(across.r == 255 && across.g == 0 && (across.b == 127 || across.b == 128) && across.a == 255);
+    FX_CHECK(down.r == 0 && down.g == 255 && (down.b == 127 || down.b == 128) && down.a == 255);
+    FX_CHECK(is(at(RAMP, RAMP, SIDE), 0, 0, 255) && is(at(SIDE - 1, SIDE - 1, SIDE), 0, 0, 255));
+    fx_rhi_destroy_pipeline(device, ramp);
+    fx_rhi_destroy_shader(device, shader);
+    fx_rhi_destroy_texture(device, wrapped);
+    outside_image_dropped(&v, made);
 }
 
 /* The LUID of the card a device opened by preference runs on; false where there is none to say. */
@@ -1065,6 +1240,7 @@ typedef struct hook_log {
     uintptr_t instance, physical_device;
     const void *proc; /* the loader's vkGetInstanceProcAddr, kept from the instance's hook */
     int32_t device_result;
+    bool makes_no_device; /* the device's hook says VK_SUCCESS and leaves the device 0 */
 } hook_log;
 
 static int32_t hook_create_instance(void *context, const void *proc, const void *info, uintptr_t *instance) {
@@ -1103,7 +1279,7 @@ static int32_t hook_physical_device(void *context, uintptr_t instance, uintptr_t
 static int32_t hook_create_device(void *context, const void *proc, uintptr_t physical_device, const void *info, uintptr_t *device) {
     hook_log *log = context;
     log->devices++;
-    if (log->device_result) return log->device_result;
+    if (log->device_result || log->makes_no_device) return log->device_result;
     create_device_fn create = (create_device_fn)((get_proc)proc)(log->instance, "vkCreateDevice");
     return create ? create(physical_device, info, NULL, device) : VULKAN_INITIALIZATION_FAILED;
 }
@@ -1133,6 +1309,11 @@ static void vulkan_through_hooks(void) {
     hooks.context = &refused;
     FX_CHECK(fx_rhi_device_open(&desc, &device) == FX_RHI_NO_DEVICE);
     FX_CHECK(refused.instances == 1 && refused.devices == 1);
+    /* So is one the hook says it made and did not hand back. */
+    hook_log nothing = {.makes_no_device = true};
+    hooks.context = &nothing;
+    FX_CHECK(fx_rhi_device_open(&desc, &device) == FX_RHI_NO_DEVICE);
+    FX_CHECK(nothing.instances == 1 && nothing.devices == 1);
     printf("gpu: vulkan through hooks on card %llx\n", (unsigned long long)log.physical_device);
 }
 
@@ -1156,12 +1337,17 @@ static void on(fx_rhi_backend backend, const fx_rhi_gl_hooks *gl, bool software)
         formats_have_native_names(device, backend);
         a_wrapped_image_is_drawn_into(device);
         a_wrapped_target_hands_back(device);
-        a_wrapped_depth_keeps_its_depth(device);
+        a_wrapped_depth_keeps_its_depth(device, FX_RHI_USAGE_RENDER_TARGET);
+        a_wrapped_depth_keeps_its_depth(device, 0);
         a_barrier_hands_back(device);
         a_texture_attached_twice_ends_at_rest(device);
         an_outside_target_is_never_sampled(device);
         if (backend != FX_RHI_VULKAN) a_wrong_shape_is_refused(device);
         flushing_hands_the_work_over(device);
+    }
+    if (backend == FX_RHI_VULKAN) {
+        destroying_a_wrapper_hands_the_work_over(device);
+        a_drawn_outside_target_opens_to_storage(device);
     }
 #if defined(_WIN32)
     if (backend != FX_RHI_GL) a_surface_presents_and_resizes(device);

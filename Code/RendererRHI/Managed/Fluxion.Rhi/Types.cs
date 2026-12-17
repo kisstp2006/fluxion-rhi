@@ -112,7 +112,8 @@ public struct OutsideTextureDesc
 {
     /// <summary>An ID3D11Texture2D*, an ID3D12Resource* or a VkImage, made on the same device.</summary>
     public nint Image;
-    /// <summary>D2 or D2Array, one level, no data; usage no more than the image was made with.</summary>
+    /// <summary>D2 or D2Array, one level, no data; usage no more than the image was made with, zero for the one the
+    /// state implies. Shader views are made only for a usage with <see cref="Usage.Sampled"/>.</summary>
     public TextureDesc Texture;
     public OutsideState State;
 }
@@ -382,7 +383,7 @@ public struct DeviceDesc
     public Adapter Adapter;
     /// <summary>The card by its LUID (LowPart in the low 32 bits), as an XR runtime names it; it wins over <see cref="Adapter"/>. Zero: by adapter.</summary>
     public ulong AdapterLuid;
-    /// <summary>A fx_rhi_vulkan_hooks*, kept alive by the caller while the device opens: Vulkan's instance and device made by an XR runtime, on the card it names. Zero: the device's own.</summary>
+    /// <summary>A fx_rhi_vulkan_hooks*, kept alive by the caller while the device opens: Vulkan's instance and device made by an XR runtime, on the card it names. With them the device picks no card itself. Zero: the device's own.</summary>
     public nint VulkanHooks;
 }
 

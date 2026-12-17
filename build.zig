@@ -162,10 +162,13 @@ pub fn build(b: *std.Build) void {
     }
 
     // zig build test-gpu: every backend this machine has, drawing for real.
+    // C11 still, with C23's #embed for the shaders it shares with the tests
+    // beyond drawing, in Data/Base/Shaders/Tests/.
+    const embed_flags = std.mem.concat(b.allocator, []const u8, &.{ c_flags, &.{"-Wno-c23-extensions"} }) catch @panic("OOM");
     const gpu_mod = b.createModule(.{ .target = target, .optimize = optimize, .link_libc = true });
     includes(b, gpu_mod, own);
     gpu_mod.addIncludePath(b.path("Tools/Common"));
-    gpu_mod.addCSourceFile(.{ .file = b.path(test_dir ++ "gpu_c.c"), .flags = c_flags });
+    gpu_mod.addCSourceFile(.{ .file = b.path(test_dir ++ "gpu_c.c"), .flags = embed_flags });
     gpu_mod.linkLibrary(static);
     if (target.result.os.tag == .windows) for ([_][]const u8{ "user32", "gdi32", "opengl32" }) |lib| gpu_mod.linkSystemLibrary(lib, .{});
     const gpu_test = b.addExecutable(.{ .name = "fluxion-rhi-gpu-tests", .root_module = gpu_mod });
@@ -174,9 +177,7 @@ pub fn build(b: *std.Build) void {
     const gpu_step = b.step("test-gpu", "Run each backend this machine has on its GPU");
     gpu_step.dependOn(&run_gpu_test.step);
 
-    // And beyond drawing, on each card: C11 still, with C23's #embed for its
-    // shaders in Data/Base/Shaders/Tests/.
-    const embed_flags = std.mem.concat(b.allocator, []const u8, &.{ c_flags, &.{"-Wno-c23-extensions"} }) catch @panic("OOM");
+    // And beyond drawing, on each card, with its shaders embedded the same way.
     const compute_mod = b.createModule(.{ .target = target, .optimize = optimize, .link_libc = true });
     includes(b, compute_mod, own);
     compute_mod.addIncludePath(b.path("Tools/Common"));
