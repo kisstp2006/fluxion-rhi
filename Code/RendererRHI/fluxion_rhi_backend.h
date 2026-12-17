@@ -155,6 +155,11 @@ typedef struct fx_rhi_backend_vtable {
     fx_rhi_result (*read_later)(void *impl, void *native, size_t offset, size_t size, void **later);
     bool (*take_later)(void *impl, void *later, void *out, size_t size);
     void (*drop_later)(void *impl, void *later);
+    /* May be NULL: no native handles. The device's own handles; the API's name for a format
+     * (0: none); the image behind a texture (0: none). */
+    bool (*native)(void *impl, fx_rhi_native_device *out);
+    int64_t (*native_format)(void *impl, fx_rhi_format format);
+    uintptr_t (*texture_native)(void *impl, void *texture);
 } fx_rhi_backend_vtable;
 
 struct fx_rhi_opener {

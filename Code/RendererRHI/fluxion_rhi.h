@@ -74,7 +74,7 @@
 extern "C" {
 #endif
 
-#define FX_RHI_ABI_VERSION 4
+#define FX_RHI_ABI_VERSION 5
 #define FX_RHI_MAX_COLOR_ATTACHMENTS 8
 #define FX_RHI_MAX_VERTEX_BUFFERS 32
 #define FX_RHI_MAX_TEXTURE_SLOTS 16
@@ -551,6 +551,11 @@ typedef struct fx_rhi_device_desc {
     const fx_rhi_shader_cache *shader_cache;
     fx_rhi_hlsl_optimization hlsl_optimization;
     fx_rhi_adapter adapter;
+    /* The card by its LUID (LowPart in the low 32 bits), as an XR runtime names
+     * it; it wins over adapter. Zero: by adapter. Refused with software
+     * (INVALID_ARGUMENT); UNSUPPORTED on a backend with no cards; NO_DEVICE
+     * where no card has it. */
+    uint64_t adapter_luid;
 } fx_rhi_device_desc;
 
 /* ---- What a device can do ----------------------------------------------- */
@@ -673,6 +678,23 @@ FX_RHI_API uint32_t fx_rhi_shader_stages(const fx_rhi_shader_desc *desc);
  * VkSurfaceKHR from them; false on every other backend. */
 FX_RHI_API bool fx_rhi_vulkan_instance(fx_rhi_device *device, uintptr_t *instance, const void **get_instance_proc_addr);
 
+/* What a device is made of, for a library that shares it (an XR runtime):
+ * borrowed, never released by the caller, and good until the device closes. */
+typedef struct fx_rhi_native_device {
+    uintptr_t device;          /* ID3D11Device*, ID3D12Device*, VkDevice */
+    uintptr_t queue;           /* ID3D12CommandQueue*, VkQueue: the one the device draws on; 0 on D3D11 */
+    uintptr_t instance;        /* VkInstance; 0 on Direct3D */
+    uintptr_t physical_device; /* VkPhysicalDevice; 0 on Direct3D */
+    uint32_t queue_family, queue_index; /* Vulkan's drawing queue */
+    uint64_t adapter_luid;     /* zero where the API has none (a Vulkan device without a valid deviceLUID) */
+} fx_rhi_native_device;        /* 48 bytes */
+
+/* The device's own handles; false on NONE, GL, GLES and WebGL, which have none. */
+FX_RHI_API bool fx_rhi_device_native(fx_rhi_device *device, fx_rhi_native_device *out);
+/* What the API calls a format: a DXGI_FORMAT (the typed one, never TYPELESS) or
+ * a VkFormat; 0 where the backend has no names, or none for this format. */
+FX_RHI_API int64_t fx_rhi_native_format(const fx_rhi_device *device, fx_rhi_format format);
+
 /* ---- Resources ---------------------------------------------------------- */
 
 FX_RHI_API fx_rhi_result fx_rhi_create_buffer(fx_rhi_device *device, const fx_rhi_buffer_desc *desc, fx_rhi_buffer *out);
@@ -699,6 +721,9 @@ FX_RHI_API fx_rhi_result fx_rhi_write_texture(fx_rhi_device *device, fx_rhi_text
  * tightly packed into out: width * height * 4 bytes of that level. */
 FX_RHI_API fx_rhi_result fx_rhi_read_texture(fx_rhi_device *device, fx_rhi_texture texture, const fx_rhi_subresource *sub, void *out, size_t capacity);
 FX_RHI_API fx_rhi_result fx_rhi_texture_info_of(fx_rhi_device *device, fx_rhi_texture texture, fx_rhi_texture_info *out);
+/* The texture's own image: an ID3D11Texture2D* or ID3D11Texture3D*, an ID3D12Resource*, or a VkImage,
+ * borrowed and good until the texture is destroyed; 0 for a handle that is not alive, and on every other backend. */
+FX_RHI_API uintptr_t fx_rhi_texture_native(fx_rhi_device *device, fx_rhi_texture texture);
 
 FX_RHI_API fx_rhi_result fx_rhi_create_sampler(fx_rhi_device *device, const fx_rhi_sampler_desc *desc, fx_rhi_sampler *out);
 FX_RHI_API void fx_rhi_destroy_sampler(fx_rhi_device *device, fx_rhi_sampler sampler);

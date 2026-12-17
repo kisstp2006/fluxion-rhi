@@ -166,6 +166,23 @@ static bool vulkan_instance(void *impl, uintptr_t *instance, const void **gipa) 
     return true;
 }
 
+static bool native(void *impl, fx_rhi_native_device *out) {
+    vkr_device *d = impl;
+    *out = (fx_rhi_native_device){.device = (uintptr_t)d->device, .queue = (uintptr_t)d->queue, .instance = (uintptr_t)d->instance,
+                                  .physical_device = (uintptr_t)d->physical, .queue_family = d->family, .adapter_luid = d->luid};
+    return true;
+}
+
+static int64_t native_format(void *impl, fx_rhi_format format) {
+    (void)impl;
+    return fx_rhi__vk_format(format);
+}
+
+static uintptr_t texture_native(void *impl, void *texture) {
+    (void)impl;
+    return (uintptr_t)((vkr_texture *)texture)->image;
+}
+
 /* The frame being recorded closed and handed over, and the newest done read
  * back, without waiting. A set's queries are reset at its first mark. */
 static bool timings(void *impl, fx_rhi_timings *out) {
@@ -324,6 +341,9 @@ static const fx_rhi_backend_vtable vtable = {
     .wait_fence = fx_rhi__vk_wait_fence,
     .timings = timings,
     .vulkan_instance = vulkan_instance,
+    .native = native,
+    .native_format = native_format,
+    .texture_native = texture_native,
 };
 
 /* ---- Opening ------------------------------------------------------------ */
@@ -378,6 +398,7 @@ typedef struct vkr_candidate {
     VkPhysicalDevice physical;
     VkPhysicalDeviceProperties properties;
     uint32_t family, compute_family, compute_index;
+    uint64_t luid; /* 0 where the driver has none valid */
     bool needs_extension, swapchain, portability, mesh, subgroup_extension, memory_requirements2, dedicated;
 } vkr_candidate;
 
@@ -402,6 +423,12 @@ static bool usable(vkr_device *d, VkPhysicalDevice pd, vkr_candidate *out) {
     out->memory_requirements2 = fx_vk_has_extension(have, count, VK_KHR_GET_MEMORY_REQUIREMENTS_2_EXTENSION_NAME);
     out->dedicated = fx_vk_has_extension(have, count, VK_KHR_DEDICATED_ALLOCATION_EXTENSION_NAME);
     free(have);
+    if (d->in.getPhysicalDeviceProperties2) {
+        VkPhysicalDeviceIDProperties id = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES};
+        VkPhysicalDeviceProperties2 p2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &id};
+        d->in.getPhysicalDeviceProperties2(pd, &p2);
+        if (id.deviceLUIDValid) memcpy(&out->luid, id.deviceLUID, sizeof out->luid);
+    }
     VkPhysicalDeviceDynamicRenderingFeatures dr = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES};
     VkPhysicalDeviceFeatures2 f2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &dr};
     if (dynamic) d->in.getPhysicalDeviceFeatures2(pd, &f2);
@@ -436,6 +463,7 @@ static fx_rhi_result pick_device(vkr_device *d, const fx_rhi_device_desc *desc, 
         vkr_candidate c;
         if (!usable(d, all[i], &c)) continue;
         VkPhysicalDeviceType type = c.properties.deviceType;
+        if (desc->adapter_luid && c.luid != desc->adapter_luid) continue;
         if (desc->software != (type == VK_PHYSICAL_DEVICE_TYPE_CPU)) continue;
         int score = type <= VK_PHYSICAL_DEVICE_TYPE_CPU ? ranks[type] : 1;
         if (score > best) best = score, *chosen = c;
@@ -522,7 +550,7 @@ static void choose_features(vkr_device *d, const vkr_candidate *c, vkr_enabled *
 #define VKR_COMMAND(name) ((PFN_##name)d->in.getDeviceProcAddr(d->device, #name))
 
 static fx_rhi_result make_device(vkr_device *d, const vkr_candidate *c, vkr_enabled *on) {
-    d->physical = c->physical, d->properties = c->properties, d->family = c->family;
+    d->physical = c->physical, d->properties = c->properties, d->family = c->family, d->luid = c->luid;
     choose_features(d, c, on);
     const char *extensions[7];
     uint32_t n = 0;

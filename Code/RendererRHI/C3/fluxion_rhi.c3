@@ -25,7 +25,7 @@
 *>
 module fluxion::rhi;
 
-const uint ABI_VERSION = 4;
+const uint ABI_VERSION = 5;
 const usz MAX_COLOR_ATTACHMENTS = 8;
 const usz MAX_VERTEX_BUFFERS = 32;
 const usz MAX_TEXTURE_SLOTS = 16;
@@ -432,6 +432,8 @@ struct DeviceDesc
 	ShaderCache* shader_cache;
 	HlslOptimization hlsl_optimization;
 	Adapter adapter;
+	<* The card by its LUID (LowPart in the low 32 bits), as an XR runtime names it; it wins over adapter. Zero: by adapter. *>
+	ulong adapter_luid;
 }
 
 // --- What a device can do -----------------------------------------------------
@@ -540,6 +542,25 @@ extern fn bool Device.timings(self, Timings* out) @cname("fx_rhi_device_timings"
 <* The last shader log or refusal, "" when nothing went wrong. *>
 extern fn ZString Device.diagnostics(self) @cname("fx_rhi_device_diagnostics");
 extern fn bool Device.vulkan_instance(self, uptr* instance, void** get_instance_proc_addr) @cname("fx_rhi_vulkan_instance");
+
+<* What a device is made of, for a library that shares it: borrowed, good until the device closes. *>
+struct NativeDevice
+{
+	uptr device;          // ID3D11Device*, ID3D12Device*, VkDevice
+	uptr queue;           // ID3D12CommandQueue*, VkQueue; 0 on Direct3D 11
+	uptr instance;        // VkInstance; 0 on Direct3D
+	uptr physical_device; // VkPhysicalDevice; 0 on Direct3D
+	uint queue_family;
+	uint queue_index;
+	ulong adapter_luid;   // zero where the API has none
+}
+
+<* The device's own handles; false on NONE, GL, GLES and WebGL, which have none. *>
+extern fn bool Device.native(self, NativeDevice* out) @cname("fx_rhi_device_native");
+<* A DXGI_FORMAT (the typed one) or a VkFormat; 0 where there is none. *>
+extern fn long Device.native_format(self, Format format) @cname("fx_rhi_native_format");
+<* The texture's own image: an ID3D11Texture2D* or 3D, an ID3D12Resource* or a VkImage; 0 where there is none. *>
+extern fn uptr Device.texture_native(self, Texture texture) @cname("fx_rhi_texture_native");
 
 // --- Resources ----------------------------------------------------------------
 

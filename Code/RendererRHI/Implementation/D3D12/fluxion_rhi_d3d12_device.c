@@ -292,6 +292,26 @@ static bool timings(void *impl, fx_rhi_timings *out) {
     return found;
 }
 
+static bool native(void *impl, fx_rhi_native_device *out) {
+    d3d12_device *d = impl;
+    LUID luid;
+    d->device->lpVtbl->GetAdapterLuid(d->device, &luid);
+    *out = (fx_rhi_native_device){.device = (uintptr_t)d->device, .queue = (uintptr_t)d->queue,
+                                  .adapter_luid = (uint64_t)(uint32_t)luid.HighPart << 32 | luid.LowPart};
+    return true;
+}
+
+static int64_t native_format(void *impl, fx_rhi_format format) {
+    (void)impl;
+    const fx_rhi_d3d_format *named = fx_rhi_d3d_format_of(format);
+    return named ? named->target : 0;
+}
+
+static uintptr_t texture_native(void *impl, void *texture) {
+    (void)impl;
+    return (uintptr_t)((d3d12_texture *)texture)->resource;
+}
+
 static const fx_rhi_backend_vtable vtable = {
     .close = close_device,
     .renderer = renderer,
@@ -331,20 +351,26 @@ static const fx_rhi_backend_vtable vtable = {
     .read_later = fx_rhi__d3d12_read_later,
     .take_later = fx_rhi__d3d12_take_later,
     .drop_later = fx_rhi__d3d12_drop_later,
+    .native = native,
+    .native_format = native_format,
+    .texture_native = texture_native,
 };
 
-/* The fastest card where a machine has two, or WARP; the default where the
- * chosen one makes no device. */
-static bool make_device(d3d12_device *d, bool software, fx_rhi_adapter preference) {
+/* The card its LUID names, else the fastest where a machine has two, or WARP;
+ * the default where the chosen one makes no device (not for a LUID). */
+static bool make_device(d3d12_device *d, const fx_rhi_device_desc *desc) {
+    bool software = desc->software;
     void *adapter = NULL;
     if (software) {
         if (FX_D3D_FAILED(fx_d3d_dxgi_warp_adapter(d->dxgi.factory, &adapter))) return false;
+    } else if (desc->adapter_luid) {
+        if (!(adapter = fx_rhi_dxgi_by_luid(&d->dxgi, desc->adapter_luid))) return false;
     } else {
-        adapter = fx_rhi_dxgi_preferred(&d->dxgi, preference);
+        adapter = fx_rhi_dxgi_preferred(&d->dxgi, desc->adapter);
     }
     void *device = NULL;
     fx_d3d_hresult hr = fx_d3d_d3d12_create_device(&d->lib, adapter, D3D_FEATURE_LEVEL_11_0, &device);
-    if (FX_D3D_FAILED(hr) && !software && adapter) {
+    if (FX_D3D_FAILED(hr) && !software && !desc->adapter_luid && adapter) {
         fx_d3d_release(adapter);
         adapter = NULL;
         hr = fx_d3d_d3d12_create_device(&d->lib, NULL, D3D_FEATURE_LEVEL_11_0, &device);
@@ -433,7 +459,7 @@ fx_rhi_result fx_rhi__d3d12_open(const fx_rhi_device_desc *desc, void **impl, co
     if (desc->debug) fx_d3d_d3d12_enable_debug_layer(&d->lib);
     fx_rhi_hlsl_init(&d->hlsl, desc);
     d->debug = desc->debug;
-    if (!make_device(d, desc->software, desc->adapter) || !make_queue(d)) {
+    if (!make_device(d, desc) || !make_queue(d)) {
         close_device(d);
         return FX_RHI_NO_DEVICE;
     }

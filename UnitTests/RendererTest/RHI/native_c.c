@@ -184,6 +184,21 @@ static void keeps_its_books(void) {
     fx_rhi_device_close(device);
 }
 
+/* A card by its LUID is Direct3D's and Vulkan's: nowhere else, and never with WARP. */
+static void a_luid_needs_cards(void) {
+    fx_rhi_device_desc desc = {.backend = FX_RHI_NONE, .adapter_luid = 0x1234};
+    fx_rhi_device *device;
+    FX_CHECK(fx_rhi_device_open(&desc, &device) == FX_RHI_UNSUPPORTED);
+    desc.software = true;
+    FX_CHECK(fx_rhi_device_open(&desc, &device) == FX_RHI_INVALID_ARGUMENT);
+    fx_rhi_device *none = nothing();
+    fx_rhi_native_device native;
+    FX_CHECK(!fx_rhi_device_native(none, &native));
+    FX_CHECK(fx_rhi_native_format(none, FX_RHI_RGBA8_UNORM) == 0);
+    FX_CHECK(fx_rhi_texture_native(none, (fx_rhi_texture){0}) == 0);
+    fx_rhi_device_close(none);
+}
+
 static void creation_refuses_what_no_backend_could_do(void) {
     fx_rhi_device *device = nothing();
     fx_rhi_buffer_desc empty = {0};
@@ -818,6 +833,7 @@ static void beyond_drawing_is_unsupported(void) {
 
 int main(void) {
     keeps_its_books();
+    a_luid_needs_cards();
     creation_refuses_what_no_backend_could_do();
     a_surface_keeps_its_present_mode();
     a_uniform_range_is_aligned_and_inside();

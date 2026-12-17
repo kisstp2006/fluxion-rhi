@@ -276,6 +276,7 @@ typedef struct vkr_device {
     uint32_t families[VKR_QUEUES], family_count; /* a buffer is shared by these where both queues use it */
     VkPhysicalDeviceMemoryProperties memory;
     VkPhysicalDeviceProperties properties;
+    uint64_t luid;             /* the card's, where the driver says it is valid; else 0 */
     bool unified;              /* static geometry mapped where the card's memory is the CPU's */
     bool hdr;                  /* the instance has VK_EXT_swapchain_colorspace */
     char renderer[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE];

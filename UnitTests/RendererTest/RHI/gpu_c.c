@@ -372,6 +372,105 @@ static void a_surface_presents_and_resizes(fx_rhi_device *device) {
 }
 #endif
 
+/* ---- Handing out the device's own handles ------------------------------- */
+
+typedef struct queue_family_properties { uint32_t flags, count, timestamp_bits, granularity[3]; } queue_family_properties;
+typedef void *(*get_proc)(uintptr_t instance, const char *name);
+typedef void (*get_families)(uintptr_t physical_device, uint32_t *count, queue_family_properties *families);
+enum { VULKAN_GRAPHICS = 1, VULKAN_COMPUTE = 2, MOST_FAMILIES = 32 };
+
+static bool is_vulkan(const fx_rhi_device *device) { return fx_rhi_device_backend(device) == FX_RHI_VULKAN; }
+static bool has_native_handles(fx_rhi_backend backend) { return backend == FX_RHI_D3D11 || backend == FX_RHI_D3D12 || backend == FX_RHI_VULKAN; }
+
+/* Whether the family draws and dispatches, asked of Vulkan itself. */
+static bool family_draws(fx_rhi_device *device, const fx_rhi_native_device *native) {
+    uintptr_t instance;
+    const void *proc;
+    FX_REQUIRE(fx_rhi_vulkan_instance(device, &instance, &proc));
+    get_families families_of = (get_families)((get_proc)proc)(instance, "vkGetPhysicalDeviceQueueFamilyProperties");
+    queue_family_properties families[MOST_FAMILIES];
+    uint32_t count = MOST_FAMILIES;
+    families_of(native->physical_device, &count, families);
+    return native->queue_family < count && (families[native->queue_family].flags & (VULKAN_GRAPHICS | VULKAN_COMPUTE)) == (VULKAN_GRAPHICS | VULKAN_COMPUTE);
+}
+
+static void the_device_names_its_handles(fx_rhi_device *device, fx_rhi_backend backend) {
+    fx_rhi_native_device native;
+    FX_REQUIRE(fx_rhi_device_native(device, &native));
+    FX_CHECK(native.device != 0);
+    if (backend != FX_RHI_D3D11) FX_CHECK(native.queue != 0);
+    else FX_CHECK(native.queue == 0);
+    if (is_vulkan(device)) {
+        FX_CHECK(native.instance != 0 && native.physical_device != 0);
+        FX_CHECK(family_draws(device, &native));
+    } else {
+        FX_CHECK(native.instance == 0 && native.physical_device == 0);
+    }
+    fx_rhi_texture t = target(device, 1, 1);
+    FX_CHECK(fx_rhi_texture_native(device, t) != 0);
+    fx_rhi_destroy_texture(device, t);
+    FX_CHECK(fx_rhi_texture_native(device, t) == 0);
+}
+
+static void formats_have_native_names(fx_rhi_device *device, fx_rhi_backend backend) {
+    bool vulkan = backend == FX_RHI_VULKAN;
+    FX_CHECK(fx_rhi_native_format(device, FX_RHI_RGBA8_UNORM) == (vulkan ? 37 : 28));
+    FX_CHECK(fx_rhi_native_format(device, FX_RHI_RGBA8_UNORM_SRGB) == (vulkan ? 43 : 29));
+    FX_CHECK(fx_rhi_native_format(device, FX_RHI_BGRA8_UNORM_SRGB) == (vulkan ? 50 : 91));
+    FX_CHECK(fx_rhi_native_format(device, FX_RHI_DEPTH32_FLOAT) == (vulkan ? 126 : 40));
+}
+
+/* The LUID of the card a device opened by preference runs on; false where there is none to say. */
+static bool luid_of(fx_rhi_backend backend, fx_rhi_adapter adapter, uint64_t *luid) {
+    fx_rhi_device_desc desc = {.backend = backend, .debug = true, .adapter = adapter};
+    fx_rhi_device *device;
+    fx_rhi_native_device native;
+    if (fx_rhi_device_open(&desc, &device) != FX_RHI_OK) return false;
+    bool known = fx_rhi_device_native(device, &native) && native.adapter_luid != 0;
+    *luid = native.adapter_luid;
+    fx_rhi_device_close(device);
+    return known;
+}
+
+static uint64_t luid_when_opened_by(fx_rhi_backend backend, fx_rhi_adapter adapter, uint64_t luid) {
+    fx_rhi_device_desc desc = {.backend = backend, .debug = true, .adapter = adapter, .adapter_luid = luid};
+    fx_rhi_device *device;
+    fx_rhi_native_device native = {0};
+    FX_REQUIRE(fx_rhi_device_open(&desc, &device) == FX_RHI_OK);
+    FX_REQUIRE(fx_rhi_device_native(device, &native));
+    fx_rhi_device_close(device);
+    return native.adapter_luid;
+}
+
+static void the_luid_opens_the_card(fx_rhi_backend backend) {
+    uint64_t luid;
+    if (!luid_of(backend, FX_RHI_ADAPTER_HIGH_PERFORMANCE, &luid)) {
+        printf("gpu: backend %d says no LUID, the LUID checks passed over\n", (int)backend);
+        return;
+    }
+    FX_CHECK(luid_when_opened_by(backend, FX_RHI_ADAPTER_HIGH_PERFORMANCE, luid) == luid);
+    fx_rhi_device_desc nobody = {.backend = backend, .debug = true, .adapter_luid = UINT64_MAX};
+    fx_rhi_device *device;
+    FX_CHECK(fx_rhi_device_open(&nobody, &device) == FX_RHI_NO_DEVICE);
+}
+
+/* Asked for the card that saves power, and told the other's LUID, a device is on the other. */
+static void the_luid_wins(fx_rhi_backend backend) {
+    uint64_t low_power, high_performance;
+    if (!luid_of(backend, FX_RHI_ADAPTER_LOW_POWER, &low_power) || !luid_of(backend, FX_RHI_ADAPTER_HIGH_PERFORMANCE, &high_performance)) {
+        printf("gpu: backend %d says no LUID, the LUID that wins passed over\n", (int)backend);
+        return;
+    }
+    if (low_power == high_performance) {
+        printf("gpu: backend %d has one card here, the LUID that wins passed over\n", (int)backend);
+        return;
+    }
+    FX_CHECK(luid_when_opened_by(backend, FX_RHI_ADAPTER_HIGH_PERFORMANCE, low_power) == low_power);
+    FX_CHECK(luid_when_opened_by(backend, FX_RHI_ADAPTER_LOW_POWER, high_performance) == high_performance);
+    printf("gpu: backend %d opened on card %llx and %llx by LUID against the adapter asked for\n", (int)backend, (unsigned long long)low_power,
+           (unsigned long long)high_performance);
+}
+
 static void on(fx_rhi_backend backend, const fx_rhi_gl_hooks *gl, bool software) {
     fx_rhi_device_desc desc = {.backend = backend, .gl = gl, .debug = true, .software = software};
     fx_rhi_device *device;
@@ -387,10 +486,18 @@ static void on(fx_rhi_backend backend, const fx_rhi_gl_hooks *gl, bool software)
     a_multisampled_pass_resolves(device);
     a_chain_of_levels_is_made(device);
     the_gpu_clock_marks(device);
+    if (has_native_handles(backend)) {
+        the_device_names_its_handles(device, backend);
+        formats_have_native_names(device, backend);
+    }
 #if defined(_WIN32)
     if (backend != FX_RHI_GL) a_surface_presents_and_resizes(device);
 #endif
     fx_rhi_device_close(device);
+    if (has_native_handles(backend) && !software) {
+        the_luid_opens_the_card(backend);
+        the_luid_wins(backend);
+    }
 }
 
 int main(void) {

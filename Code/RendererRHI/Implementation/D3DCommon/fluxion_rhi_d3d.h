@@ -45,6 +45,8 @@ void fx_rhi_dxgi_close(fx_rhi_dxgi *dxgi);
 /* The card asked for where a machine has two (by preference, Windows 10
  * 1803 on): the fastest or the one that saves power; NULL for the default. */
 IDXGIAdapter1 *fx_rhi_dxgi_preferred(fx_rhi_dxgi *dxgi, fx_rhi_adapter adapter);
+/* The card whose LUID is luid (LowPart in the low 32 bits); NULL where none has it. */
+IDXGIAdapter1 *fx_rhi_dxgi_by_luid(fx_rhi_dxgi *dxgi, uint64_t luid);
 /* The card's name for the log line: adapter's, the first one's where NULL. */
 void fx_rhi_dxgi_name(fx_rhi_dxgi *dxgi, IDXGIAdapter1 *adapter, bool software, char out[128]);
 /* A flip-model swap chain of two RGBA8 buffers on hwnd, for device (11) or

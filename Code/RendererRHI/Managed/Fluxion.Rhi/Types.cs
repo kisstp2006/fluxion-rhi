@@ -365,6 +365,25 @@ public struct DeviceDesc
     public nint ShaderCache;
     public HlslOptimization HlslOptimization;
     public Adapter Adapter;
+    /// <summary>The card by its LUID (LowPart in the low 32 bits), as an XR runtime names it; it wins over <see cref="Adapter"/>. Zero: by adapter.</summary>
+    public ulong AdapterLuid;
+}
+
+/// <summary>What a device is made of, for a library that shares it: borrowed, good until the device is disposed.</summary>
+public struct NativeDevice
+{
+    /// <summary>An ID3D11Device*, ID3D12Device* or VkDevice.</summary>
+    public nint Device;
+    /// <summary>An ID3D12CommandQueue* or VkQueue, the one the device draws on; 0 on Direct3D 11.</summary>
+    public nint Queue;
+    /// <summary>A VkInstance; 0 on Direct3D.</summary>
+    public nint Instance;
+    /// <summary>A VkPhysicalDevice; 0 on Direct3D.</summary>
+    public nint PhysicalDevice;
+    public uint QueueFamily;
+    public uint QueueIndex;
+    /// <summary>Zero where the API has none (a Vulkan device without a valid deviceLUID).</summary>
+    public ulong AdapterLuid;
 }
 
 // --- What a device can do ----------------------------------------------------

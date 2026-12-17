@@ -283,6 +283,11 @@ fx_rhi_result fx_rhi_texture_info_of(fx_rhi_device *device, fx_rhi_texture textu
     return FX_RHI_OK;
 }
 
+uintptr_t fx_rhi_texture_native(fx_rhi_device *device, fx_rhi_texture texture) {
+    fx_rhi_texture_entry *entry = fx_rhi__pool_get(&device->textures, texture.bits);
+    return entry && device->vt->texture_native ? device->vt->texture_native(device->impl, entry->native) : 0;
+}
+
 /* ---- Samplers, shaders, pipelines --------------------------------------- */
 
 fx_rhi_result fx_rhi_create_sampler(fx_rhi_device *device, const fx_rhi_sampler_desc *in, fx_rhi_sampler *out) {

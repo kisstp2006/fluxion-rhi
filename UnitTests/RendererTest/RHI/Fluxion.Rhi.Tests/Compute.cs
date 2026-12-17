@@ -607,6 +607,19 @@ static unsafe partial class Program
 
     // ---- Each card -----------------------------------------------------------
 
+    /// <summary>The device's handles and format names are there, and its LUID opens the same card again.</summary>
+    static void TheDeviceNamesItsHandles(Device device, Backend backend)
+    {
+        bool vulkan = backend == Backend.Vulkan;
+        Check(device.Native is { Device: not 0 }, "the device names its handle");
+        Check(device.NativeFormat(Format.Rgba8UnormSrgb) == (vulkan ? 43 : 29), "the sRGB format's native name");
+        if (vulkan) return;
+        ulong luid = device.Native!.Value.AdapterLuid;
+        Check(luid != 0, "a Direct3D device names its card");
+        using Device again = Device.Open(new DeviceDesc { Backend = backend, Debug = true, AdapterLuid = luid });
+        Check(again.Native!.Value.AdapterLuid == luid, "the LUID opens the same card");
+    }
+
     static void BeyondDrawingOnEachCard()
     {
         string[] names = ["compute", "graphics-storage", "indirect", "indirect-count", "mesh", "bindless", "async-compute", "pipeline-cache", "hdr"];
@@ -622,6 +635,7 @@ static unsafe partial class Program
                 for (int bit = 0; bit < names.Length; bit++)
                     if (Has(device, (Features)((uint)Features.Compute << bit))) Console.Write(" " + names[bit]);
                 Console.WriteLine();
+                TheDeviceNamesItsHandles(device, backend);
                 if (!Has(device, Features.Compute))
                 {
                     device.Dispose();

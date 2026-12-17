@@ -82,9 +82,16 @@ bool fx_rhi_opener_of(fx_rhi_backend which, fx_rhi_opener *out) {
     return true;
 }
 
+/* Only Direct3D and Vulkan have cards a LUID can name. */
+static bool has_cards(fx_rhi_backend tag) { return tag == FX_RHI_D3D11 || tag == FX_RHI_D3D12 || tag == FX_RHI_VULKAN || tag == FX_RHI_OTHER; }
+
 fx_rhi_result fx_rhi_device_open_with(const fx_rhi_device_desc *desc, const fx_rhi_opener *opener, fx_rhi_device **out) {
     static const fx_rhi_device_desc zero;
     *out = NULL;
+    if (desc && desc->adapter_luid) {
+        if (desc->software) return FX_RHI_INVALID_ARGUMENT;
+        if (!has_cards(opener->tag)) return FX_RHI_UNSUPPORTED;
+    }
     fx_rhi_device *device = calloc(1, sizeof *device);
     if (!device) return FX_RHI_OUT_OF_MEMORY;
     fx_rhi_result r = opener->open(desc ? desc : &zero, &device->impl, &device->vt);
@@ -171,6 +178,14 @@ bool fx_rhi_device_memory(fx_rhi_device *device, fx_rhi_memory *out) {
 bool fx_rhi_device_timings(fx_rhi_device *device, fx_rhi_timings *out) {
     if (!(device->caps.features & FX_RHI_FEATURE_TIMESTAMPS) || !device->vt->timings) return false;
     return device->vt->timings(device->impl, out);
+}
+
+bool fx_rhi_device_native(fx_rhi_device *device, fx_rhi_native_device *out) {
+    return device->vt->native && device->vt->native(device->impl, out);
+}
+
+int64_t fx_rhi_native_format(const fx_rhi_device *device, fx_rhi_format format) {
+    return device->vt->native_format ? device->vt->native_format(device->impl, format) : 0;
 }
 
 bool fx_rhi_vulkan_instance(fx_rhi_device *device, uintptr_t *instance, const void **get_instance_proc_addr) {

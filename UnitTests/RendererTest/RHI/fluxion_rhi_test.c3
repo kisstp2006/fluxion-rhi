@@ -15,7 +15,7 @@ fn void layouts_match_the_c_core() @test
 	assert(rhi::Caps::size == 208);
 	assert(rhi::PipelineDesc::size == 176);
 	assert(rhi::TextureDesc::size == 80);
-	assert(rhi::DeviceDesc::size == 40);
+	assert(rhi::DeviceDesc::size == 48 && rhi::NativeDevice::size == 48);
 	assert(rhi::BufferDesc::size == 48);
 	assert(rhi::ShaderDesc::size == 288);
 	assert(rhi::SurfaceDesc::size == 48);
@@ -38,6 +38,10 @@ fn void none_is_always_there() @test
 	bool none;
 	foreach (b : rhi::available()) if (b == rhi::Backend.NONE) none = true;
 	assert(none);
+	rhi::Device device = rhi::open(&&(rhi::DeviceDesc){ .backend = rhi::Backend.NONE })!!;
+	defer device.close();
+	rhi::NativeDevice native;
+	assert(!device.native(&native));
 }
 
 fn void a_frame_goes_through_or_is_named() @test

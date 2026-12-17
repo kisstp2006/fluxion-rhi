@@ -36,6 +36,17 @@ IDXGIAdapter1 *fx_rhi_dxgi_preferred(fx_rhi_dxgi *dxgi, fx_rhi_adapter adapter) 
     return FX_D3D_SUCCEEDED(fx_d3d_dxgi_adapter_by_preference(dxgi->factory, 0, preference, &found)) ? found : NULL;
 }
 
+/* The cards are walked by index, as adapters are never many, and each one's LUID read. */
+IDXGIAdapter1 *fx_rhi_dxgi_by_luid(fx_rhi_dxgi *dxgi, uint64_t luid) {
+    void *adapter;
+    for (uint32_t index = 0; FX_D3D_SUCCEEDED(fx_d3d_dxgi_adapter(dxgi->factory, index, &adapter)); index++) {
+        fx_d3d_adapter_info info;
+        if (FX_D3D_SUCCEEDED(fx_d3d_dxgi_describe(adapter, &info)) && (uint64_t)info.luid == luid) return adapter;
+        fx_d3d_release(adapter);
+    }
+    return NULL;
+}
+
 void fx_rhi_dxgi_name(fx_rhi_dxgi *dxgi, IDXGIAdapter1 *adapter, bool software, char out[128]) {
     out[0] = 0;
     if (software) {

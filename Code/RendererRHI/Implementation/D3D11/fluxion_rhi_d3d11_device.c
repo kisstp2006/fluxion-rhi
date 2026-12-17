@@ -135,6 +135,39 @@ static void close_device(void *impl) {
     free(d);
 }
 
+static const GUID iid_dxgi_device = {0x54ec77fa, 0x1377, 0x44e6, {0x8c, 0x32, 0x88, 0xfd, 0x5f, 0x44, 0xc8, 0x4c}};
+
+/* The LUID of the card the device runs on, asked of its DXGI device; 0 if it says none. */
+static uint64_t adapter_luid(ID3D11Device *device) {
+    IDXGIDevice *dxgi_device = NULL;
+    IDXGIAdapter *adapter = NULL;
+    uint64_t luid = 0;
+    DXGI_ADAPTER_DESC desc;
+    if (SUCCEEDED(ID3D11Device_QueryInterface(device, &iid_dxgi_device, (void **)&dxgi_device)) && SUCCEEDED(IDXGIDevice_GetAdapter(dxgi_device, &adapter)) &&
+        SUCCEEDED(IDXGIAdapter_GetDesc(adapter, &desc)))
+        luid = (uint64_t)(uint32_t)desc.AdapterLuid.HighPart << 32 | desc.AdapterLuid.LowPart;
+    D3D11_RELEASE(adapter);
+    D3D11_RELEASE(dxgi_device);
+    return luid;
+}
+
+static bool native(void *impl, fx_rhi_native_device *out) {
+    d3d11_device *d = impl;
+    *out = (fx_rhi_native_device){.device = (uintptr_t)d->device, .adapter_luid = adapter_luid(d->device)};
+    return true;
+}
+
+static int64_t native_format(void *impl, fx_rhi_format format) {
+    (void)impl;
+    const fx_rhi_d3d_format *named = fx_rhi_d3d_format_of(format);
+    return named ? named->target : 0;
+}
+
+static uintptr_t texture_native(void *impl, void *texture) {
+    (void)impl;
+    return (uintptr_t)((d3d11_texture *)texture)->resource;
+}
+
 static const char *renderer(void *impl) { return ((d3d11_device *)impl)->renderer; }
 static void caps(void *impl, fx_rhi_caps *out) { *out = ((d3d11_device *)impl)->caps; }
 
@@ -199,6 +232,9 @@ static const fx_rhi_backend_vtable vtable = {
     .color_spaces = fx_rhi__d3d11_color_spaces,
     .set_color_space = fx_rhi__d3d11_set_color_space,
     .surface_format = fx_rhi__d3d11_surface_format,
+    .native = native,
+    .native_format = native_format,
+    .texture_native = texture_native,
 };
 
 fx_rhi_result fx_rhi__d3d11_open(const fx_rhi_device_desc *desc, void **impl, const fx_rhi_backend_vtable **out) {
@@ -213,9 +249,13 @@ fx_rhi_result fx_rhi__d3d11_open(const fx_rhi_device_desc *desc, void **impl, co
         free(d);
         return FX_RHI_NO_DEVICE;
     }
-    IDXGIAdapter1 *preferred = desc->software ? NULL : fx_rhi_dxgi_preferred(&d->dxgi, desc->adapter);
+    IDXGIAdapter1 *preferred = desc->software ? NULL : desc->adapter_luid ? fx_rhi_dxgi_by_luid(&d->dxgi, desc->adapter_luid) : fx_rhi_dxgi_preferred(&d->dxgi, desc->adapter);
+    if (desc->adapter_luid && !preferred) {
+        close_device(d);
+        return FX_RHI_NO_DEVICE;
+    }
     uint32_t driver = desc->software ? FX_D3D_DRIVER_WARP : preferred ? FX_D3D_DRIVER_UNKNOWN : FX_D3D_DRIVER_HARDWARE;
-    bool made = device_on(d, preferred, driver, desc->debug) || (preferred && device_on(d, NULL, FX_D3D_DRIVER_HARDWARE, desc->debug));
+    bool made = device_on(d, preferred, driver, desc->debug) || (preferred && !desc->adapter_luid && device_on(d, NULL, FX_D3D_DRIVER_HARDWARE, desc->debug));
     if (made) fx_rhi_dxgi_name(&d->dxgi, preferred, desc->software, d->renderer);
     D3D11_RELEASE(preferred);
     if (!made) {
