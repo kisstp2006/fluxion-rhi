@@ -160,8 +160,10 @@ dedicated allocations wherever it lists them.
 
 An OpenXR runtime draws on the card it names and takes the application's
 device on that card. Six things in the header make that work on Direct3D 11,
-12 and Vulkan; GL, GLES, WebGL and `NONE` answer `UNSUPPORTED`, and `OK` to a
-flush.
+12 and Vulkan. GL, GLES, WebGL and `NONE` have none of this: opening with a
+LUID and wrapping a texture are `UNSUPPORTED`, `fx_rhi_device_native` returns
+`false`, `fx_rhi_native_format` and `fx_rhi_texture_native` return 0, the
+Vulkan hooks are ignored, and a flush is `OK`.
 
 | Call | What it does |
 | --- | --- |
@@ -180,10 +182,9 @@ wrapper, or closing the device, leaves the image to its owner.
 
 Direct3D 12 and Vulkan record lazily: `fx_rhi_submit` checks the frame's list
 and records it, and the queue gets it at the next `fx_rhi_present` or
-`fx_rhi_submit_to` (which needs `FX_RHI_FEATURE_ASYNC_COMPUTE`), or when a
-read waits for the GPU. So an integration calls `fx_rhi_flush` before it
-releases a swapchain image to the runtime. On Direct3D 11 it flushes the
-context.
+`fx_rhi_flush`, or when a read waits for the GPU. So an integration calls
+`fx_rhi_flush` before it releases a swapchain image to the runtime. On
+Direct3D 11 it flushes the context.
 
 ## The shader contract
 
