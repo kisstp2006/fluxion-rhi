@@ -367,6 +367,8 @@ public struct DeviceDesc
     public Adapter Adapter;
     /// <summary>The card by its LUID (LowPart in the low 32 bits), as an XR runtime names it; it wins over <see cref="Adapter"/>. Zero: by adapter.</summary>
     public ulong AdapterLuid;
+    /// <summary>A fx_rhi_vulkan_hooks*, kept alive by the caller while the device opens: Vulkan's instance and device made by an XR runtime, on the card it names. Zero: the device's own.</summary>
+    public nint VulkanHooks;
 }
 
 /// <summary>What a device is made of, for a library that shares it: borrowed, good until the device is disposed.</summary>

@@ -543,6 +543,22 @@ typedef struct fx_rhi_shader_cache {
     void (*keep_source)(void *context, const uint8_t key[32], const char *target, const char *source, size_t size);
 } fx_rhi_shader_cache;
 
+/* How an XR runtime makes a Vulkan device (XR_KHR_vulkan_enable2): the instance
+ * and the device come from the hooks, given the create infos the device would
+ * have used itself, and the physical device is the one the hooks name. Each
+ * returns a VkResult; anything but VK_SUCCESS fails the open with NO_DEVICE
+ * (a physical device the device cannot draw on does too, and the instance the
+ * hook made is destroyed). get_instance_proc_addr is the device's own
+ * vkGetInstanceProcAddr. A NULL hook is the device's own doing. Called only
+ * while the device opens; looked at by Vulkan alone. */
+typedef struct fx_rhi_vulkan_hooks {
+    void *context;
+    int32_t (*create_instance)(void *context, const void *get_instance_proc_addr, const void *instance_create_info, uintptr_t *instance);
+    int32_t (*physical_device)(void *context, uintptr_t instance, uintptr_t *physical_device);
+    int32_t (*create_device)(void *context, const void *get_instance_proc_addr, uintptr_t physical_device, const void *device_create_info,
+                             uintptr_t *device);
+} fx_rhi_vulkan_hooks;
+
 typedef struct fx_rhi_device_desc {
     fx_rhi_backend backend;
     const fx_rhi_gl_hooks *gl;
@@ -556,6 +572,9 @@ typedef struct fx_rhi_device_desc {
      * (INVALID_ARGUMENT); UNSUPPORTED on a backend with no cards; NO_DEVICE
      * where no card has it. */
     uint64_t adapter_luid;
+    /* Vulkan's instance and device made by the caller, on the card it names; with
+     * it, adapter, adapter_luid and software are not looked at. May be NULL. */
+    const fx_rhi_vulkan_hooks *vulkan;
 } fx_rhi_device_desc;
 
 /* ---- What a device can do ----------------------------------------------- */

@@ -471,6 +471,102 @@ static void the_luid_wins(fx_rhi_backend backend) {
            (unsigned long long)high_performance);
 }
 
+/* A stand-in for an XR runtime's Vulkan hooks, given the loader's vkGetInstanceProcAddr: it makes the instance and the device with
+ * Vulkan's own calls, names the first card that is not a CPU, and counts what it was asked and whether the instance asked for
+ * VK_KHR_surface. */
+typedef struct instance_create_info {
+    int32_t type;
+    const void *next;
+    uint32_t flags;
+    const void *application;
+    uint32_t layer_count;
+    const char *const *layers;
+    uint32_t extension_count;
+    const char *const *extensions;
+} instance_create_info;
+typedef int32_t (*create_instance_fn)(const instance_create_info *info, const void *allocator, uintptr_t *instance);
+typedef int32_t (*list_devices_fn)(uintptr_t instance, uint32_t *count, uintptr_t *devices);
+typedef void (*device_properties_fn)(uintptr_t physical_device, void *properties);
+typedef int32_t (*create_device_fn)(uintptr_t physical_device, const void *info, const void *allocator, uintptr_t *device);
+enum { VULKAN_DEVICE_TYPE_CPU = 4, VULKAN_DEVICE_TYPE_OFFSET = 16, VULKAN_PROPERTIES_BYTES = 1024, VULKAN_INITIALIZATION_FAILED = -3 };
+
+typedef struct hook_log {
+    int instances, physical_devices, devices;
+    bool asked_for_surface;
+    uintptr_t instance, physical_device;
+    const void *proc; /* the loader's vkGetInstanceProcAddr, kept from the instance's hook */
+    int32_t device_result;
+} hook_log;
+
+static int32_t hook_create_instance(void *context, const void *proc, const void *info, uintptr_t *instance) {
+    hook_log *log = context;
+    const instance_create_info *ci = info;
+    log->instances++;
+    log->proc = proc;
+    for (uint32_t i = 0; i < ci->extension_count; i++)
+        if (!strcmp(ci->extensions[i], "VK_KHR_surface")) log->asked_for_surface = true;
+    create_instance_fn create = (create_instance_fn)((get_proc)proc)(0, "vkCreateInstance");
+    int32_t result = create(ci, NULL, instance);
+    log->instance = *instance;
+    return result;
+}
+
+static int32_t hook_physical_device(void *context, uintptr_t instance, uintptr_t *physical_device) {
+    hook_log *log = context;
+    log->physical_devices++;
+    list_devices_fn list = (list_devices_fn)((get_proc)log->proc)(instance, "vkEnumeratePhysicalDevices");
+    device_properties_fn properties = (device_properties_fn)((get_proc)log->proc)(instance, "vkGetPhysicalDeviceProperties");
+    uintptr_t devices[MOST_FAMILIES];
+    uint32_t count = MOST_FAMILIES;
+    if (list(instance, &count, devices) < 0) return VULKAN_INITIALIZATION_FAILED;
+    for (uint32_t i = 0; i < count; i++) {
+        uint8_t bytes[VULKAN_PROPERTIES_BYTES];
+        properties(devices[i], bytes);
+        uint32_t type;
+        memcpy(&type, bytes + VULKAN_DEVICE_TYPE_OFFSET, sizeof type);
+        if (type == VULKAN_DEVICE_TYPE_CPU) continue;
+        *physical_device = log->physical_device = devices[i];
+        return 0;
+    }
+    return VULKAN_INITIALIZATION_FAILED;
+}
+
+static int32_t hook_create_device(void *context, const void *proc, uintptr_t physical_device, const void *info, uintptr_t *device) {
+    hook_log *log = context;
+    log->devices++;
+    if (log->device_result) return log->device_result;
+    create_device_fn create = (create_device_fn)((get_proc)proc)(log->instance, "vkCreateDevice");
+    return create ? create(physical_device, info, NULL, device) : VULKAN_INITIALIZATION_FAILED;
+}
+
+static void vulkan_through_hooks(void) {
+    if (!fx_rhi_vulkan_loader_available()) {
+        printf("gpu: no Vulkan loader here, vulkan through hooks passed over\n");
+        return;
+    }
+    hook_log log = {0};
+    fx_rhi_vulkan_hooks hooks = {&log, hook_create_instance, hook_physical_device, hook_create_device};
+    fx_rhi_device_desc desc = {.backend = FX_RHI_VULKAN, .debug = true, .vulkan = &hooks};
+    fx_rhi_device *device;
+    if (fx_rhi_device_open(&desc, &device) != FX_RHI_OK) {
+        printf("gpu: no Vulkan device through hooks here, passed over\n");
+        return;
+    }
+    FX_CHECK(log.instances == 1 && log.physical_devices == 1 && log.devices == 1);
+    FX_CHECK(log.asked_for_surface);
+    fx_rhi_native_device native;
+    FX_REQUIRE(fx_rhi_device_native(device, &native));
+    FX_CHECK(native.physical_device == log.physical_device);
+    a_pass_clears(device);
+    fx_rhi_device_close(device);
+    /* A device the hook cannot make is NO_DEVICE, and the instance it made is destroyed with the half-open device. */
+    hook_log refused = {.device_result = VULKAN_INITIALIZATION_FAILED};
+    hooks.context = &refused;
+    FX_CHECK(fx_rhi_device_open(&desc, &device) == FX_RHI_NO_DEVICE);
+    FX_CHECK(refused.instances == 1 && refused.devices == 1);
+    printf("gpu: vulkan through hooks on card %llx\n", (unsigned long long)log.physical_device);
+}
+
 static void on(fx_rhi_backend backend, const fx_rhi_gl_hooks *gl, bool software) {
     fx_rhi_device_desc desc = {.backend = backend, .gl = gl, .debug = true, .software = software};
     fx_rhi_device *device;
@@ -514,6 +610,7 @@ int main(void) {
     on(FX_RHI_D3D12, NULL, true);
     on(FX_RHI_VULKAN, NULL, false);
     on(FX_RHI_VULKAN, NULL, true); /* a CPU device: lavapipe, SwiftShader */
+    vulkan_through_hooks();
 #if defined(_WIN32)
     hlsl_is_kept_and_found(false);
     hlsl_is_kept_and_found(true);

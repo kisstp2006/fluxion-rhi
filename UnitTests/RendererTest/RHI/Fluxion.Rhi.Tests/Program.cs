@@ -28,7 +28,7 @@ static partial class Program
         Check(Rhi.AbiVersion == 5, "the ABI version");
         Check(Unsafe.SizeOf<NativeDevice>() == 48, "the native device");
         Check(Unsafe.SizeOf<Command>() == 48 && Unsafe.SizeOf<ColorAttachment>() == 64 && Unsafe.SizeOf<PassDesc>() == 552, "commands and passes");
-        Check(Unsafe.SizeOf<Caps>() == 208 && Unsafe.SizeOf<TextureDesc>() == 80 && Unsafe.SizeOf<DeviceDesc>() == 48, "caps and descriptions");
+        Check(Unsafe.SizeOf<Caps>() == 208 && Unsafe.SizeOf<TextureDesc>() == 80 && Unsafe.SizeOf<DeviceDesc>() == 56, "caps and descriptions");
         Check(Unsafe.SizeOf<SamplerDesc>() == 48 && Unsafe.SizeOf<SurfaceDesc>() == 48 && Unsafe.SizeOf<Timings>() == 264, "samplers, surfaces, timings");
         Check(Unsafe.SizeOf<DrawIndexedArguments>() == 20 && Unsafe.SizeOf<DispatchArguments>() == 12, "indirect arguments");
         Check(Unsafe.SizeOf<UpscaleDesc>() == 80, "an upscale's description");

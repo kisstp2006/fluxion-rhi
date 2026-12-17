@@ -378,6 +378,19 @@ struct GlHooks
 	ContextFn make_current;
 }
 
+alias CreateVulkanInstanceFn = fn int(void* context, void* get_instance_proc_addr, void* instance_create_info, uptr* instance);
+alias NameVulkanPhysicalDeviceFn = fn int(void* context, uptr instance, uptr* physical_device);
+alias CreateVulkanDeviceFn = fn int(void* context, void* get_instance_proc_addr, uptr physical_device, void* device_create_info, uptr* device);
+
+<* How an XR runtime makes a Vulkan device: the instance and the device come from the hooks, given the create infos the device would have used, on the card the hooks name. Each returns a VkResult; anything but success fails the open with NO_DEVICE. *>
+struct VulkanHooks
+{
+	void* context;
+	CreateVulkanInstanceFn create_instance;
+	NameVulkanPhysicalDeviceFn physical_device;
+	CreateVulkanDeviceFn create_device;
+}
+
 struct GlWindow
 {
 	ContextFn make_current;
@@ -434,6 +447,8 @@ struct DeviceDesc
 	Adapter adapter;
 	<* The card by its LUID (LowPart in the low 32 bits), as an XR runtime names it; it wins over adapter. Zero: by adapter. *>
 	ulong adapter_luid;
+	<* Vulkan's instance and device made by the caller; with it, adapter, adapter_luid and software are not looked at. May be null. *>
+	VulkanHooks* vulkan;
 }
 
 // --- What a device can do -----------------------------------------------------

@@ -354,7 +354,7 @@ enum { MOST_EXTENSIONS = 512, MOST_DEVICES = 16 };
  * of its own here), the colour spaces past sRGB, portability enumeration
  * where there is one (MoltenVK), and the validation layer when asked for
  * and installed. */
-static fx_rhi_result make_instance(vkr_device *d, bool debug) {
+static fx_rhi_result make_instance(vkr_device *d, bool debug, const fx_rhi_vulkan_hooks *hooks) {
     uint32_t version = VK_API_VERSION_1_0;
     if (d->g.enumerateInstanceVersion) d->g.enumerateInstanceVersion(&version);
     if (version < VK_API_VERSION_1_2) return FX_RHI_UNSUPPORTED;
@@ -386,7 +386,15 @@ static fx_rhi_result make_instance(vkr_device *d, bool debug) {
     VkApplicationInfo app = {VK_STRUCTURE_TYPE_APPLICATION_INFO, NULL, "fluxion-rhi", 1, "fluxion", 1,
                              version < VK_API_VERSION_1_3 ? version : VK_API_VERSION_1_3};
     VkInstanceCreateInfo ci = {VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, NULL, flags, &app, validate, &layer, n, names};
-    VkResult r = d->g.createInstance(&ci, NULL, &d->instance);
+    VkResult r;
+    if (hooks && hooks->create_instance) {
+        uintptr_t made = 0;
+        r = hooks->create_instance(hooks->context, (const void *)d->loader.get_instance_proc_addr, &ci, &made);
+        if (r) r = VK_ERROR_INCOMPATIBLE_DRIVER;
+        else d->instance = (VkInstance)made;
+    } else {
+        r = d->g.createInstance(&ci, NULL, &d->instance);
+    }
     free(have);
     if (r) return r == VK_ERROR_INCOMPATIBLE_DRIVER ? FX_RHI_NO_DEVICE : fx_rhi__vk_result(r);
     return fx_vk_load_instance(&d->in, d->loader.get_instance_proc_addr, d->instance, NULL) ? FX_RHI_NO_DEVICE : FX_RHI_OK;
@@ -449,6 +457,12 @@ static bool usable(vkr_device *d, VkPhysicalDevice pd, vkr_candidate *out) {
  * first where the least power is asked for); software asks for a CPU one
  * alone. */
 static fx_rhi_result pick_device(vkr_device *d, const fx_rhi_device_desc *desc, vkr_candidate *chosen) {
+    const fx_rhi_vulkan_hooks *hooks = desc->vulkan;
+    if (hooks && hooks->physical_device) {
+        uintptr_t named = 0;
+        if (hooks->physical_device(hooks->context, (uintptr_t)d->instance, &named) || !named) return FX_RHI_NO_DEVICE;
+        return usable(d, (VkPhysicalDevice)named, chosen) ? FX_RHI_OK : FX_RHI_NO_DEVICE;
+    }
     VkPhysicalDevice all[MOST_DEVICES];
     uint32_t count = MOST_DEVICES;
     VkResult r = d->in.enumeratePhysicalDevices(d->instance, &count, all);
@@ -549,7 +563,7 @@ static void choose_features(vkr_device *d, const vkr_candidate *c, vkr_enabled *
 /* A command of Vulkan 1.2's or VK_EXT_mesh_shader's, NULL where the device has not got it. */
 #define VKR_COMMAND(name) ((PFN_##name)d->in.getDeviceProcAddr(d->device, #name))
 
-static fx_rhi_result make_device(vkr_device *d, const vkr_candidate *c, vkr_enabled *on) {
+static fx_rhi_result make_device(vkr_device *d, const vkr_candidate *c, vkr_enabled *on, const fx_rhi_vulkan_hooks *hooks) {
     d->physical = c->physical, d->properties = c->properties, d->family = c->family, d->luid = c->luid;
     choose_features(d, c, on);
     const char *extensions[7];
@@ -568,8 +582,14 @@ static fx_rhi_result make_device(vkr_device *d, const vkr_candidate *c, vkr_enab
     VkDeviceQueueCreateInfo queues[2] = {{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, NULL, 0, d->family, shares ? 2 : 1, priorities},
                                          {VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, NULL, 0, c->compute_family, 1, priorities}};
     VkDeviceCreateInfo ci = {VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &on->v11, 0, beside && !shares ? 2 : 1, queues, 0, NULL, n, extensions, &on->core};
-    VkResult r = d->in.createDevice(d->physical, &ci, NULL, &d->device);
-    if (r) return fx_rhi__vk_result(r);
+    if (hooks && hooks->create_device) {
+        uintptr_t made = 0;
+        if (hooks->create_device(hooks->context, (const void *)d->loader.get_instance_proc_addr, (uintptr_t)d->physical, &ci, &made)) return FX_RHI_NO_DEVICE;
+        d->device = (VkDevice)made;
+    } else {
+        VkResult r = d->in.createDevice(d->physical, &ci, NULL, &d->device);
+        if (r) return fx_rhi__vk_result(r);
+    }
     if (fx_vk_load_device(&d->vk, d->in.getDeviceProcAddr, d->device, NULL) || !d->vk.cmdBeginRendering || !d->vk.cmdEndRendering) return FX_RHI_NO_DEVICE;
     d->vk.getDeviceQueue(d->device, d->family, 0, &d->queue);
     d->families[0] = d->family, d->family_count = 1;
@@ -700,8 +720,8 @@ fx_rhi_result fx_rhi__vulkan_open(const fx_rhi_device_desc *desc, void **impl, c
     vkr_candidate chosen;
     vkr_enabled on;
     uint32_t bindless = 0;
-    if (fx_vk_open(&d->loader) == VK_SUCCESS && !fx_vk_load_global(&d->g, d->loader.get_instance_proc_addr, NULL) && !(r = make_instance(d, desc->debug)) &&
-        !(r = pick_device(d, desc, &chosen)) && !(r = make_device(d, &chosen, &on)) && !(r = make_ring(d, bindless = bindless_textures(&on)))) {
+    if (fx_vk_open(&d->loader) == VK_SUCCESS && !fx_vk_load_global(&d->g, d->loader.get_instance_proc_addr, NULL) && !(r = make_instance(d, desc->debug, desc->vulkan)) &&
+        !(r = pick_device(d, desc, &chosen)) && !(r = make_device(d, &chosen, &on, desc->vulkan)) && !(r = make_ring(d, bindless = bindless_textures(&on)))) {
         d->storage_range = d->properties.limits.maxStorageBufferRange;
         make_masks(d);
         open_pipeline_cache(d, desc->shader_cache);
