@@ -222,6 +222,19 @@ static void nothing_wraps_an_outside_image(void) {
     fx_rhi_device_close(device);
 }
 
+/* The device that draws nothing hands its work over as it is submitted: a
+ * flush is OK with nothing submitted, and after a frame, and the next frame
+ * goes through. */
+static void a_flush_is_ok_where_work_goes_at_once(void) {
+    fx_rhi_device *device = nothing();
+    fx_rhi_pass_desc pass = to_texture(texture(device, TEX(.width = 8, .height = 8, .usage = RT)));
+    FX_CHECK(fx_rhi_flush(device) == FX_RHI_OK);
+    FX_CHECK(pass_alone(device, &pass) == FX_RHI_OK);
+    FX_CHECK(fx_rhi_flush(device) == FX_RHI_OK);
+    FX_CHECK(pass_alone(device, &pass) == FX_RHI_OK);
+    fx_rhi_device_close(device);
+}
+
 static void creation_refuses_what_no_backend_could_do(void) {
     fx_rhi_device *device = nothing();
     fx_rhi_buffer_desc empty = {0};
@@ -858,6 +871,7 @@ int main(void) {
     keeps_its_books();
     a_luid_needs_cards();
     nothing_wraps_an_outside_image();
+    a_flush_is_ok_where_work_goes_at_once();
     creation_refuses_what_no_backend_could_do();
     a_surface_keeps_its_present_mode();
     a_uniform_range_is_aligned_and_inside();

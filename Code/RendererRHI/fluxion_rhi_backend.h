@@ -169,6 +169,9 @@ typedef struct fx_rhi_backend_vtable {
      * device, its description resolved as create_texture's is; destroy_texture
      * leaves the image and drops only what the wrap took. */
     fx_rhi_result (*wrap_texture)(void *impl, const fx_rhi_outside_texture_desc *desc, void **native);
+    /* May be NULL: the backend hands work over as it is submitted. Everything
+     * submitted so far, handed to the queue now and not waited for. */
+    fx_rhi_result (*flush)(void *impl);
 } fx_rhi_backend_vtable;
 
 struct fx_rhi_opener {

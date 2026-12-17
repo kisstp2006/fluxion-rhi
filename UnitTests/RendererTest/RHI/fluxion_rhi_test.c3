@@ -90,6 +90,9 @@ fn void a_frame_goes_through_or_is_named() @test
 	device.cmd_end_pass();
 	device.submit()!!;
 
+	// Flushed: OK on a device that hands work over as it is submitted.
+	device.flush()!!;
+
 	// An upscale where the device has no upscaler, refused and named.
 	assert(!(device.caps().features & rhi::Feature.UPSCALE));
 	rhi::UpscaleDesc upscale = { .color = target, .depth = target, .motion = target, .output = target, .render_width = 8, .render_height = 8 };

@@ -313,6 +313,11 @@ static uintptr_t texture_native(void *impl, void *texture) {
     return (uintptr_t)((d3d12_texture *)texture)->resource;
 }
 
+/* The open list executed, as a present does first, and the next submit
+ * records into the next slot. Every submit ended by handing its outside
+ * textures back, so the list leaves them as they came. */
+static fx_rhi_result flush(void *impl) { return fx_rhi__d3d12_flush(impl); }
+
 static const fx_rhi_backend_vtable vtable = {
     .close = close_device,
     .renderer = renderer,
@@ -356,6 +361,7 @@ static const fx_rhi_backend_vtable vtable = {
     .native_format = native_format,
     .texture_native = texture_native,
     .wrap_texture = fx_rhi__d3d12_wrap_texture,
+    .flush = flush,
 };
 
 /* The card its LUID names, else the fastest where a machine has two, or WARP;

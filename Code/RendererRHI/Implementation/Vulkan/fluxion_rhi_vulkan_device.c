@@ -183,6 +183,11 @@ static uintptr_t texture_native(void *impl, void *texture) {
     return (uintptr_t)((vkr_texture *)texture)->image;
 }
 
+/* The open recording handed to the queue, as a present does first, and the
+ * next submit records into the next slot. Every submit ended by handing its
+ * outside textures back, so the recording leaves them as they came. */
+static fx_rhi_result flush(void *impl) { return fx_rhi__vk_flush(impl); }
+
 /* The frame being recorded closed and handed over, and the newest done read
  * back, without waiting. A set's queries are reset at its first mark. */
 static bool timings(void *impl, fx_rhi_timings *out) {
@@ -346,6 +351,7 @@ static const fx_rhi_backend_vtable vtable = {
     .native_format = native_format,
     .texture_native = texture_native,
     .wrap_texture = fx_rhi__vk_wrap_texture,
+    .flush = flush,
 };
 
 /* ---- Opening ------------------------------------------------------------ */

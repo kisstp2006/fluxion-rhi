@@ -164,6 +164,9 @@ fx_rhi_result fx_rhi_submit(fx_rhi_device *device) {
     return fx_rhi_submit_to(device, FX_RHI_QUEUE_GRAPHICS, none, NULL);
 }
 
+/* The list being recorded is the caller's, not submitted yet: it stays. */
+fx_rhi_result fx_rhi_flush(fx_rhi_device *device) { return device->vt->flush ? device->vt->flush(device->impl) : FX_RHI_OK; }
+
 bool fx_rhi_fence_reached(fx_rhi_device *device, fx_rhi_fence fence) {
     if (!fence.bits) return true;
     if (!async(device)) return false;

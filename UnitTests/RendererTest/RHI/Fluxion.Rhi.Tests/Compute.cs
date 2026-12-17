@@ -639,6 +639,30 @@ static unsafe partial class Program
         device.Destroy(target);
     }
 
+    /// <summary>A cleared frame flushed to the queue, then a flush with nothing open: neither throws, and the frame after
+    /// them goes through.</summary>
+    static void AFrameAfterAFlushGoesThrough(Device device, CommandList list)
+    {
+        Texture target = Target(device);
+        PassDesc pass = PassDesc.To(target);
+        pass.Colors[0].ClearColor = new Color4(1, 0, 0, 1);
+        list.Clear();
+        list.BeginPass(pass);
+        list.EndPass();
+        device.Submit(list);
+        device.Flush();
+        device.Flush();
+        pass.Colors[0].ClearColor = new Color4(0, 0, 1, 1);
+        list.Clear();
+        list.BeginPass(pass);
+        list.EndPass();
+        device.Submit(list);
+        device.ReadTexture(target, pixels);
+        ReadOnlySpan<byte> centre = Pixel(Side / 2, Side / 2);
+        Check(centre[0] == 0 && centre[1] == 0 && centre[2] == White && centre[3] == White, "a frame after a flush goes through");
+        device.Destroy(target);
+    }
+
     static void BeyondDrawingOnEachCard()
     {
         string[] names = ["compute", "graphics-storage", "indirect", "indirect-count", "mesh", "bindless", "async-compute", "pipeline-cache", "hdr"];
@@ -656,6 +680,7 @@ static unsafe partial class Program
                 Console.WriteLine();
                 TheDeviceNamesItsHandles(device, backend);
                 AWrappedImageIsDrawnInto(device, list);
+                AFrameAfterAFlushGoesThrough(device, list);
                 if (!Has(device, Features.Compute))
                 {
                     device.Dispose();

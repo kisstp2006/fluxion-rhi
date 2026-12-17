@@ -123,6 +123,7 @@ internal static unsafe class Native
     [DllImport(Lib, ExactSpelling = true)] internal static extern Result fx_rhi_submit_to(void* device, Queue queue, Fence wait, Fence* done);
     [DllImport(Lib, ExactSpelling = true)] internal static extern bool fx_rhi_fence_reached(void* device, Fence fence);
     [DllImport(Lib, ExactSpelling = true)] internal static extern Result fx_rhi_wait_fence(void* device, Fence fence);
+    [DllImport(Lib, ExactSpelling = true)] internal static extern Result fx_rhi_flush(void* device);
 
     [DllImport(Lib, ExactSpelling = true), SuppressGCTransition] internal static extern void fx_rhi_cmd_begin_pass(void* device, PassDesc* pass);
     [DllImport(Lib, ExactSpelling = true), SuppressGCTransition] internal static extern void fx_rhi_cmd_end_pass(void* device);

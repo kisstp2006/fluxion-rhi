@@ -200,6 +200,13 @@ static bool timings(void *impl, fx_rhi_timings *out) {
     return found;
 }
 
+/* The context's commands go to the GPU now: the driver keeps them otherwise
+ * until something waits on them or it has enough. */
+static fx_rhi_result flush(void *impl) {
+    ID3D11DeviceContext_Flush(((d3d11_device *)impl)->context);
+    return FX_RHI_OK;
+}
+
 static const fx_rhi_backend_vtable vtable = {
     .close = close_device,
     .renderer = renderer,
@@ -236,6 +243,7 @@ static const fx_rhi_backend_vtable vtable = {
     .native_format = native_format,
     .texture_native = texture_native,
     .wrap_texture = fx_rhi__d3d11_wrap_texture,
+    .flush = flush,
 };
 
 fx_rhi_result fx_rhi__d3d11_open(const fx_rhi_device_desc *desc, void **impl, const fx_rhi_backend_vtable **out) {

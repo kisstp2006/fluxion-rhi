@@ -852,6 +852,9 @@ fn Fence? Device.submit_to(self, Queue queue, Fence wait = (Fence)0)
 extern fn bool Device.fence_reached(self, Fence fence) @cname("fx_rhi_fence_reached");
 extern fn Result fx_rhi_wait_fence(Device device, Fence fence);
 fn void? Device.wait_fence(self, Fence fence) => check(fx_rhi_wait_fence(self, fence));
+extern fn Result fx_rhi_flush(Device device);
+<* Everything submitted so far to the GPU's queue now, without waiting and without a surface: what an XR runtime needs before a swapchain image goes back to it. *>
+fn void? Device.flush(self) => check(fx_rhi_flush(self));
 
 extern fn void Device.cmd_begin_pass(self, PassDesc* pass) @cname("fx_rhi_cmd_begin_pass");
 extern fn void Device.cmd_end_pass(self) @cname("fx_rhi_cmd_end_pass");

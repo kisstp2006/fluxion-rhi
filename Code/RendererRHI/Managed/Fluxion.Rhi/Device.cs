@@ -375,6 +375,10 @@ public sealed unsafe class Device : IDisposable
     public bool Reached(Fence fence) => Interop.fx_rhi_fence_reached(Live, fence);
     public void Wait(Fence fence) => Check(Interop.fx_rhi_wait_fence(Live, fence));
 
+    /// <summary>Hands everything submitted so far to the GPU's queue now, without waiting and without a surface: what an
+    /// XR runtime needs before a swapchain image goes back to it. The next submit starts afresh.</summary>
+    public void Flush() => Check(Interop.fx_rhi_flush(Live));
+
     /// <summary>A whole frame: begin, record the list, submit.</summary>
     public void Submit(CommandList list)
     {

@@ -1,18 +1,21 @@
 /* SPDX-License-Identifier: BSL-1.0 */
 /* Each backend this machine has, on its GPU: what a pass clears and draws, a
  * write, more written at once than the upload arenas hold, a resolve, a chain
- * of levels, the GPU's clock and images made outside the device, read back. A
- * backend that cannot open here is passed over and said so. */
+ * of levels, the GPU's clock, images made outside the device and the work a
+ * flush hands the queue, read back. A backend that cannot open here is passed
+ * over and said so. */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include "fluxion_rhi.h"
 #include "fluxion_test.h"
+#include "fluxion_vulkan.h"
 #include "rhi_gl_window.h"
 
 #if defined(_WIN32)
 # define COBJMACROS
+# include <d3d11.h>
 # include <d3d12sdklayers.h>
 #endif
 
@@ -758,6 +761,234 @@ static void closing_leaves_the_image(fx_rhi_backend backend, bool software) {
 #endif
 }
 
+/* ---- Handing the work to the queue -------------------------------------- */
+
+/* An XR runtime reads a swapchain image on the device's own queue, behind
+ * what the device has handed that queue. Each backend's stand-in here does the
+ * same after a flush: a copy of its own into memory the CPU reads, into
+ * pixels, waited for. Nothing in it hands the device's work over, so the copy
+ * finds the frame only if the flush handed it to the queue first. The image
+ * rests SAMPLED. */
+
+#if defined(_WIN32)
+enum { MOST_WAIT_MS = 2000 };
+
+static const GUID iid_allocator = {0x6102dee4, 0xaf59, 0x4b09, {0xb9, 0x99, 0xb4, 0x4d, 0x73, 0xf0, 0x9b, 0x24}};
+static const GUID iid_list = {0x5b160d0f, 0xac1b, 0x4185, {0x8b, 0xa8, 0xb3, 0xae, 0x42, 0xa5, 0xa4, 0x55}};
+static const GUID iid_resource = {0x696442be, 0xa72e, 0x4059, {0xbc, 0x79, 0x5b, 0x5c, 0x98, 0x04, 0x0f, 0xad}};
+static const GUID iid_fence = {0x0a753dcf, 0xc4d8, 0x4b91, {0xad, 0xf6, 0xbe, 0x5a, 0x60, 0xd9, 0x5a, 0x76}};
+
+/* Direct3D 11's context is its queue: the copy and a query behind it go in
+ * after the frame and before the flush, which hands them over with it. The
+ * query is asked without flushing, for no more than two seconds. */
+static bool flushed_on_d3d11(fx_rhi_device *device, uintptr_t image) {
+    fx_rhi_native_device native;
+    FX_REQUIRE(fx_rhi_device_native(device, &native));
+    ID3D11Device *d3d = (ID3D11Device *)native.device;
+    ID3D11DeviceContext *context;
+    ID3D11Device_GetImmediateContext(d3d, &context);
+    D3D11_TEXTURE2D_DESC desc = {.Width = SIDE, .Height = SIDE, .MipLevels = 1, .ArraySize = 1, .Format = DXGI_FORMAT_R8G8B8A8_UNORM,
+                                 .SampleDesc = {1, 0}, .Usage = D3D11_USAGE_STAGING, .CPUAccessFlags = D3D11_CPU_ACCESS_READ};
+    D3D11_QUERY_DESC event = {.Query = D3D11_QUERY_EVENT};
+    ID3D11Texture2D *landing = NULL;
+    ID3D11Query *done = NULL;
+    BOOL reached = FALSE;
+    bool found = SUCCEEDED(ID3D11Device_CreateTexture2D(d3d, &desc, NULL, &landing)) && SUCCEEDED(ID3D11Device_CreateQuery(d3d, &event, &done));
+    if (found) {
+        ID3D11DeviceContext_CopyResource(context, (ID3D11Resource *)landing, (ID3D11Resource *)image);
+        ID3D11DeviceContext_End(context, (ID3D11Asynchronous *)done);
+        found = fx_rhi_flush(device) == FX_RHI_OK;
+        for (ULONGLONG until = GetTickCount64() + MOST_WAIT_MS; found && GetTickCount64() < until; Sleep(1))
+            if (ID3D11DeviceContext_GetData(context, (ID3D11Asynchronous *)done, &reached, sizeof reached, D3D11_ASYNC_GETDATA_DONOTFLUSH) == S_OK) break;
+        found = found && reached;
+    }
+    D3D11_MAPPED_SUBRESOURCE mapped;
+    if (found && (found = SUCCEEDED(ID3D11DeviceContext_Map(context, (ID3D11Resource *)landing, 0, D3D11_MAP_READ, 0, &mapped)))) {
+        for (uint32_t row = 0; row < SIDE; row++) memcpy(pixels + row * SIDE * 4, (const uint8_t *)mapped.pData + row * mapped.RowPitch, SIDE * 4);
+        ID3D11DeviceContext_Unmap(context, (ID3D11Resource *)landing, 0);
+    }
+    if (done) ID3D11Query_Release(done);
+    if (landing) ID3D11Texture2D_Release(landing);
+    ID3D11DeviceContext_Release(context);
+    return found;
+}
+
+/* Direct3D 12: a list of the test's own, executed on the device's queue after
+ * the flush, its fence waited for. */
+static bool flushed_on_d3d12(fx_rhi_device *device, uintptr_t image) {
+    fx_rhi_native_device native;
+    FX_REQUIRE(fx_rhi_device_native(device, &native));
+    ID3D12Device *d3d = (ID3D12Device *)native.device;
+    ID3D12CommandQueue *queue = (ID3D12CommandQueue *)native.queue;
+    ID3D12Resource *source = (ID3D12Resource *)image, *landing = NULL;
+    ID3D12CommandAllocator *allocator = NULL;
+    ID3D12GraphicsCommandList *list = NULL;
+    ID3D12Fence *fence = NULL;
+    D3D12_HEAP_PROPERTIES readback = {.Type = D3D12_HEAP_TYPE_READBACK};
+    D3D12_RESOURCE_DESC bytes = {.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Width = sizeof pixels, .Height = 1, .DepthOrArraySize = 1,
+                                 .MipLevels = 1, .SampleDesc = {1, 0}, .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
+    bool found = fx_rhi_flush(device) == FX_RHI_OK &&
+                 SUCCEEDED(ID3D12Device_CreateCommandAllocator(d3d, D3D12_COMMAND_LIST_TYPE_DIRECT, &iid_allocator, (void **)&allocator)) &&
+                 SUCCEEDED(ID3D12Device_CreateCommandList(d3d, 0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator, NULL, &iid_list, (void **)&list)) &&
+                 SUCCEEDED(ID3D12Device_CreateCommittedResource(d3d, &readback, D3D12_HEAP_FLAG_NONE, &bytes, D3D12_RESOURCE_STATE_COPY_DEST, NULL,
+                                                                &iid_resource, (void **)&landing)) &&
+                 SUCCEEDED(ID3D12Device_CreateFence(d3d, 0, D3D12_FENCE_FLAG_NONE, &iid_fence, (void **)&fence));
+    if (found) {
+        D3D12_RESOURCE_STATES sampled = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+        D3D12_RESOURCE_BARRIER out = {.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                                      .Transition = {source, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, sampled, D3D12_RESOURCE_STATE_COPY_SOURCE}};
+        D3D12_RESOURCE_BARRIER back = out;
+        back.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE, back.Transition.StateAfter = sampled;
+        D3D12_TEXTURE_COPY_LOCATION to = {landing, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                                          .PlacedFootprint = {0, {DXGI_FORMAT_R8G8B8A8_UNORM, SIDE, SIDE, 1, SIDE * 4}}};
+        D3D12_TEXTURE_COPY_LOCATION from = {source, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, .SubresourceIndex = 0};
+        ID3D12GraphicsCommandList_ResourceBarrier(list, 1, &out);
+        ID3D12GraphicsCommandList_CopyTextureRegion(list, &to, 0, 0, 0, &from, NULL);
+        ID3D12GraphicsCommandList_ResourceBarrier(list, 1, &back);
+        found = SUCCEEDED(ID3D12GraphicsCommandList_Close(list));
+    }
+    if (found) {
+        ID3D12CommandList *lists[1] = {(ID3D12CommandList *)list};
+        ID3D12CommandQueue_ExecuteCommandLists(queue, 1, lists);
+        found = SUCCEEDED(ID3D12CommandQueue_Signal(queue, fence, 1)) && SUCCEEDED(ID3D12Fence_SetEventOnCompletion(fence, 1, NULL));
+    }
+    D3D12_RANGE whole = {0, sizeof pixels}, none = {0, 0};
+    void *mapped;
+    if (found && (found = SUCCEEDED(ID3D12Resource_Map(landing, 0, &whole, &mapped)))) {
+        memcpy(pixels, mapped, sizeof pixels);
+        ID3D12Resource_Unmap(landing, 0, &none);
+    }
+    if (fence) ID3D12Fence_Release(fence);
+    if (landing) ID3D12Resource_Release(landing);
+    if (list) ID3D12GraphicsCommandList_Release(list);
+    if (allocator) ID3D12CommandAllocator_Release(allocator);
+    return found;
+}
+#endif
+
+/* Vulkan: a command buffer of the test's own, submitted to the device's queue
+ * after the flush, its fence waited for. */
+static bool flushed_on_vulkan(fx_rhi_device *device, uintptr_t image) {
+    fx_rhi_native_device native;
+    uintptr_t instance;
+    const void *proc;
+    FX_REQUIRE(fx_rhi_device_native(device, &native) && fx_rhi_vulkan_instance(device, &instance, &proc));
+    fx_vk_instance in;
+    fx_vk_device vk;
+    VkDevice logical = (VkDevice)native.device;
+    FX_REQUIRE(fx_vk_load_instance(&in, (PFN_vkGetInstanceProcAddr)proc, (VkInstance)instance, NULL) == VK_SUCCESS);
+    FX_REQUIRE(fx_vk_load_device(&vk, in.getDeviceProcAddr, logical, NULL) == VK_SUCCESS);
+    VkCommandPoolCreateInfo pool_info = {.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, .queueFamilyIndex = native.queue_family};
+    VkBufferCreateInfo buffer_info = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = sizeof pixels, .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT};
+    VkFenceCreateInfo fence_info = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    VkCommandPool pool = VK_NULL_HANDLE;
+    VkBuffer landing = VK_NULL_HANDLE;
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    VkFence fence = VK_NULL_HANDLE;
+    VkCommandBuffer commands = NULL;
+    bool found = fx_rhi_flush(device) == FX_RHI_OK && !vk.createCommandPool(logical, &pool_info, NULL, &pool) &&
+                 !vk.createBuffer(logical, &buffer_info, NULL, &landing) && !vk.createFence(logical, &fence_info, NULL, &fence);
+    if (found) {
+        VkMemoryRequirements needs;
+        VkPhysicalDeviceMemoryProperties kinds;
+        VkMemoryPropertyFlags host = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        vk.getBufferMemoryRequirements(logical, landing, &needs);
+        in.getPhysicalDeviceMemoryProperties((VkPhysicalDevice)native.physical_device, &kinds);
+        uint32_t kind = 0;
+        while (kind < kinds.memoryTypeCount && !((needs.memoryTypeBits >> kind & 1) && (kinds.memoryTypes[kind].propertyFlags & host) == host)) kind++;
+        VkMemoryAllocateInfo memory_info = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = needs.size, .memoryTypeIndex = kind};
+        VkCommandBufferAllocateInfo commands_info = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = pool,
+                                                     .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1};
+        found = kind < kinds.memoryTypeCount && !vk.allocateMemory(logical, &memory_info, NULL, &memory) && !vk.bindBufferMemory(logical, landing, memory, 0) &&
+                !vk.allocateCommandBuffers(logical, &commands_info, &commands);
+    }
+    if (found) {
+        VkCommandBufferBeginInfo begin = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
+        VkImageMemoryBarrier out = {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT,
+                                    .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT, .oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                    .newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                                    .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .image = (VkImage)image,
+                                    .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+        VkImageMemoryBarrier back = out;
+        back.srcAccessMask = 0, back.dstAccessMask = VK_ACCESS_SHADER_READ_BIT, back.oldLayout = out.newLayout, back.newLayout = out.oldLayout;
+        VkBufferMemoryBarrier seen = {.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+                                      .dstAccessMask = VK_ACCESS_HOST_READ_BIT, .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                                      .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .buffer = landing, .size = VK_WHOLE_SIZE};
+        VkBufferImageCopy copy = {.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .imageExtent = {SIDE, SIDE, 1}};
+        VkSubmitInfo submit = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &commands};
+        found = !vk.beginCommandBuffer(commands, &begin);
+        vk.cmdPipelineBarrier(commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &out);
+        vk.cmdCopyImageToBuffer(commands, (VkImage)image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, landing, 1, &copy);
+        vk.cmdPipelineBarrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, 0, 0, NULL, 1, &seen, 1,
+                              &back);
+        found = found && !vk.endCommandBuffer(commands) && !vk.queueSubmit((VkQueue)native.queue, 1, &submit, fence) &&
+                !vk.waitForFences(logical, 1, &fence, VK_TRUE, UINT64_MAX);
+    }
+    void *mapped;
+    if (found && (found = !vk.mapMemory(logical, memory, 0, VK_WHOLE_SIZE, 0, &mapped))) {
+        memcpy(pixels, mapped, sizeof pixels);
+        vk.unmapMemory(logical, memory);
+    }
+    vk.destroyFence(logical, fence, NULL);
+    vk.destroyCommandPool(logical, pool, NULL);
+    vk.destroyBuffer(logical, landing, NULL);
+    vk.freeMemory(logical, memory, NULL);
+    return found;
+}
+
+/* The device flushed, and what a runtime sharing its queue then finds in the image, in pixels. */
+static bool flushed_and_found(fx_rhi_device *device, uintptr_t image) {
+    switch (fx_rhi_device_backend(device)) {
+#if defined(_WIN32)
+    case FX_RHI_D3D11: return flushed_on_d3d11(device, image);
+    case FX_RHI_D3D12: return flushed_on_d3d12(device, image);
+#endif
+    case FX_RHI_VULKAN: return flushed_on_vulkan(device, image);
+    default: return false;
+    }
+}
+
+static bool cleared(fx_rhi_device *device, fx_rhi_texture t, float r, float g, float b) {
+    fx_rhi_pass_desc pass = clear_to(t, r, g, b);
+    fx_rhi_begin(device);
+    fx_rhi_cmd_begin_pass(device, &pass);
+    fx_rhi_cmd_end_pass(device);
+    return submitted(device);
+}
+
+/* A frame drawn into a wrapped image reaches the GPU's queue when the device
+ * is flushed, with no present and no read: the runtime's copy finds it red,
+ * not the blue every earlier submit left. The image is handed back as it
+ * came, so on Direct3D 12 the runtime's own list finds it where it says and
+ * the debug layer finds nothing wrong. A flush with nothing open is OK, and a
+ * frame after it goes through. */
+static void flushing_hands_the_work_over(fx_rhi_device *device) {
+    fx_rhi_texture_desc shape = {.width = SIDE, .height = SIDE, .format = FX_RHI_RGBA8_UNORM,
+                                 .usage = FX_RHI_USAGE_SAMPLED | FX_RHI_USAGE_RENDER_TARGET};
+    fx_rhi_texture own = made(device, &shape), wrapped = wrap(device, own, shape, FX_RHI_OUTSIDE_SAMPLED);
+    uintptr_t image = fx_rhi_texture_native(device, own);
+#if defined(_WIN32)
+    ID3D12InfoQueue *messages = messages_of(device);
+#endif
+    FX_CHECK(cleared(device, wrapped, 0, 0, 1));
+    FX_REQUIRE(read(device, own, 0)); /* waits: everything so far is done */
+    FX_CHECK(cleared(device, wrapped, 1, 0, 0));
+    bool found = flushed_and_found(device, image);
+    rgba centre = at(SIDE / 2, SIDE / 2, SIDE);
+    if (found && !is(centre, 255, 0, 0))
+        fprintf(stderr, "flush: %s's queue found %d %d %d, not the frame\n", fx_rhi_device_info(device).name, centre.r, centre.g, centre.b);
+    FX_CHECK(found && is(centre, 255, 0, 0));
+    FX_CHECK(fx_rhi_flush(device) == FX_RHI_OK);
+    FX_CHECK(cleared(device, wrapped, 0, 1, 0));
+    FX_REQUIRE(read(device, own, 0));
+    FX_CHECK(is(at(SIDE / 2, SIDE / 2, SIDE), 0, 255, 0));
+#if defined(_WIN32)
+    if (messages) FX_CHECK(errors_among(messages) == 0);
+#endif
+    fx_rhi_destroy_texture(device, wrapped);
+    fx_rhi_destroy_texture(device, own);
+}
+
 /* The LUID of the card a device opened by preference runs on; false where there is none to say. */
 static bool luid_of(fx_rhi_backend backend, fx_rhi_adapter adapter, uint64_t *luid) {
     fx_rhi_device_desc desc = {.backend = backend, .debug = true, .adapter = adapter};
@@ -930,6 +1161,7 @@ static void on(fx_rhi_backend backend, const fx_rhi_gl_hooks *gl, bool software)
         a_texture_attached_twice_ends_at_rest(device);
         an_outside_target_is_never_sampled(device);
         if (backend != FX_RHI_VULKAN) a_wrong_shape_is_refused(device);
+        flushing_hands_the_work_over(device);
     }
 #if defined(_WIN32)
     if (backend != FX_RHI_GL) a_surface_presents_and_resizes(device);

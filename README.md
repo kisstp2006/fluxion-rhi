@@ -159,8 +159,9 @@ dedicated allocations wherever it lists them.
 ## Sharing the device with an XR runtime
 
 An OpenXR runtime draws on the card it names and takes the application's
-device on that card. Five things in the header make that work on Direct3D 11,
-12 and Vulkan; GL, GLES, WebGL and `NONE` answer `UNSUPPORTED`.
+device on that card. Six things in the header make that work on Direct3D 11,
+12 and Vulkan; GL, GLES, WebGL and `NONE` answer `UNSUPPORTED`, and `OK` to a
+flush.
 
 | Call | What it does |
 | --- | --- |
@@ -169,6 +170,7 @@ device on that card. Five things in the header make that work on Direct3D 11,
 | `fx_rhi_native_format` | A format as the runtime's swapchain format list names it: a `DXGI_FORMAT` or a `VkFormat`. |
 | `fx_rhi_device_desc.vulkan`, `fx_rhi_vulkan_hooks` | For `XR_KHR_vulkan_enable2`: the runtime makes the instance and device from the create infos the device gives it, and names the card. |
 | `fx_rhi_wrap_texture`, `fx_rhi_outside_texture_desc`, `fx_rhi_outside_state` | A swapchain image as a texture, and `fx_rhi_texture_native` gives a texture's own image back. |
+| `fx_rhi_flush` | Hands everything submitted so far to the queue now, without waiting and without a surface, so the runtime finds the frame there before it takes a swapchain image back. |
 
 A wrapped image is in the state it arrived in between submits, and every
 submit hands it back in that state, whatever barriers moved it on the way.
@@ -179,10 +181,9 @@ wrapper, or closing the device, leaves the image to its owner.
 Direct3D 12 and Vulkan record lazily: `fx_rhi_submit` checks the frame's list
 and records it, and the queue gets it at the next `fx_rhi_present` or
 `fx_rhi_submit_to` (which needs `FX_RHI_FEATURE_ASYNC_COMPUTE`), or when a
-read waits for the GPU. So an integration hands the frame over before it
-releases a swapchain image to the runtime, for instance with
-`fx_rhi_submit_to(device, FX_RHI_QUEUE_GRAPHICS, none, &done)`, where `none`
-is a zero `fx_rhi_fence`.
+read waits for the GPU. So an integration calls `fx_rhi_flush` before it
+releases a swapchain image to the runtime. On Direct3D 11 it flushes the
+context.
 
 ## The shader contract
 

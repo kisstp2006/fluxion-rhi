@@ -915,6 +915,11 @@ FX_RHI_API fx_rhi_result fx_rhi_submit_to(fx_rhi_device *device, fx_rhi_queue qu
 /* Whether the GPU is past a fence, never waiting; and waiting for it. */
 FX_RHI_API bool fx_rhi_fence_reached(fx_rhi_device *device, fx_rhi_fence fence);
 FX_RHI_API fx_rhi_result fx_rhi_wait_fence(fx_rhi_device *device, fx_rhi_fence fence);
+/* Hands everything submitted so far to the GPU's queue now, without waiting
+ * for it and without a surface: what an XR runtime needs before a swapchain
+ * image goes back to it. Nothing is recorded or left open; the next submit
+ * starts afresh. OK on a backend that hands work over as it is submitted. */
+FX_RHI_API fx_rhi_result fx_rhi_flush(fx_rhi_device *device);
 
 FX_RHI_API void fx_rhi_cmd_begin_pass(fx_rhi_device *device, const fx_rhi_pass_desc *pass);
 FX_RHI_API void fx_rhi_cmd_end_pass(fx_rhi_device *device);

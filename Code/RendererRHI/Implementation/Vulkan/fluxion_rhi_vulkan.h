@@ -19,9 +19,9 @@
  * submission's serial is one more than the last; completed is the last the
  * GPU is known to have done, and what the GPU may still use is freed once it
  * passes. One recording a frame: handed over when something needs it done (a
- * present, a readback, a first draw into a surface after other work) or
- * after VKR_MAX_LISTS submits. The compute queue records each submit into a
- * slot of its own ring and hands it over at once; the two queues' timeline
+ * present, a flush, a readback, a first draw into a surface after other work)
+ * or after VKR_MAX_LISTS submits. The compute queue records each submit into
+ * a slot of its own ring and hands it over at once; the two queues' timeline
  * semaphores count their submissions, and each waits on the other's there.
  *
  * A mesh lives on the card and is copied into in place, a barrier on each

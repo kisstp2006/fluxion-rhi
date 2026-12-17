@@ -26,10 +26,10 @@
  * upload arena), executes and signals without waiting; a slot is waited for
  * only when it comes round again. What the GPU may still use is released once
  * both queues' fences pass it. One list a frame: it is executed when
- * something needs it done (a present, a readback, a surface's end, a fence)
- * or after D3D12_MAX_LISTS submits. A texture's state is kept on the CPU, as
- * the queue runs lists in order: sampled between submits, and a pass, a
- * write or a read moves it and moves it back. A storage or indirect buffer on
+ * something needs it done (a present, a flush, a readback, a surface's end, a
+ * fence) or after D3D12_MAX_LISTS submits. A texture's state is kept on the
+ * CPU, as the queue runs lists in order: sampled between submits, and a pass,
+ * a write or a read moves it and moves it back. A storage or indirect buffer on
  * the card has its state kept too, per queue, for the list being recorded:
  * it decays to COMMON when that list ends, and is never left to be promoted,
  * as a barrier would then have to know what to. Chains of levels are drawn,
