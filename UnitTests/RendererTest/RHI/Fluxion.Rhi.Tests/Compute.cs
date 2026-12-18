@@ -21,6 +21,7 @@ static unsafe partial class Program
     const uint Bias = 7;               // fill's uniform
     const byte White = 0xFF;
     const uint PopupWindow = 0x8000_0000;
+    const uint KeepPlaceOrderAndFocus = 0x0002 | 0x0004 | 0x0010; // SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE
 
     static readonly byte[] pixels = new byte[Side * Side * 4];
 
@@ -545,6 +546,9 @@ static unsafe partial class Program
     [DllImport("user32", ExactSpelling = true)]
     static extern int DestroyWindow(nint window);
 
+    [DllImport("user32", ExactSpelling = true)]
+    static extern int SetWindowPos(nint window, nint after, int x, int y, int width, int height, uint flags);
+
     /// <summary>sRGB always; each colour space the display takes now, set, cleared into and presented, in the format it says.</summary>
     static void ASurfaceChangesColourSpace(Device device, CommandList list)
     {
@@ -575,6 +579,28 @@ static unsafe partial class Program
         }
         Console.WriteLine();
         device.SetColorSpace(surface, ColorSpace.Srgb);
+        device.Destroy(surface);
+        DestroyWindow(window);
+    }
+
+    /// <summary>A device that made a surface and never drew into it closes, its surface's size following the window. The
+    /// Direct3D 12 debug layer is on in this process since the Direct3D 12 devices, and NVIDIA's Vulkan driver leaves work
+    /// behind for it to find in vkDestroyDevice where a device made a swap chain and never presented.</summary>
+    static void ASurfaceNeverDrawnIntoCloses(DeviceDesc desc)
+    {
+        const uint half = Side / 2;
+        using Device device = Device.Open(desc);
+        nint window;
+        fixed (byte* className = "STATIC\0"u8, title = "fluxion-rhi\0"u8)
+            window = CreateWindowExA(0, className, title, PopupWindow, 0, 0, (int)Side, (int)Side, 0, 0, 0, 0);
+        Check(window != 0, "a window");
+        Surface surface = device.CreateSurface(new SurfaceDesc { NativeWindow = window, Width = Side, Height = Side });
+        Check(device.SizeOf(surface) == (Side, Side), "a surface never drawn into is the window's size");
+        Format format = device.FormatOf(surface);
+        Check(format == Format.Rgba8Unorm || format == Format.Bgra8Unorm, "a surface never drawn into has its format");
+        Check(SetWindowPos(window, 0, 0, 0, (int)half, (int)half, KeepPlaceOrderAndFocus) != 0, "the window made smaller");
+        device.Resize(surface, half, half);
+        Check(device.SizeOf(surface) == (half, half), "a surface never drawn into follows its window");
         device.Destroy(surface);
         DestroyWindow(window);
     }
@@ -698,6 +724,7 @@ static unsafe partial class Program
                 bool caches = Has(device, Features.PipelineCache);
                 device.Dispose();
                 if (caches) PipelinesAreKept(desc);
+                ASurfaceNeverDrawnIntoCloses(desc);
             }
     }
 }

@@ -280,7 +280,13 @@ on Direct3D 11; static geometry is copied into the card's own memory, and a
 "static" buffer rewritten again and again moves where the CPU writes it.
 Vulkan has eight colour attachments, cubes, volumes and arrays, blits chains
 of levels, and turns the Khronos validation layer on with `debug` when one is
-installed. Its clip space is Direct3D's (a negative viewport height).
+installed. Its clip space is Direct3D's (a negative viewport height). It
+makes a surface's swapchain when a pass first draws into the surface, so a
+surface that is only asked about costs none. NVIDIA's driver presents through
+a Direct3D 12 queue of its own and leaves work there that only the device's
+first present finishes; with the Direct3D 12 debug layer on anywhere in the
+process, a device that made a swapchain and never presented dies in
+`vkDestroyDevice`.
 
 **The card's clock.** `fx_rhi_cmd_timestamp(mark)` keeps the time the GPU gets
 there, and `fx_rhi_device_timings` gives back the newest finished frame's

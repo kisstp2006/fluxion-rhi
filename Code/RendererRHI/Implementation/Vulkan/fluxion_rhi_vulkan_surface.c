@@ -1,7 +1,12 @@
 /* SPDX-License-Identifier: BSL-1.0 */
-/* A window's swap chain: made for its size, present mode and colour space,
- * made again when it no longer fits; an image acquired by the first pass
- * into it in a frame, shown by present once what was drawn into it is done. */
+/* A window's swap chain: made for its size, present mode and colour space
+ * when a pass first draws into the surface, made again when it no longer
+ * fits; an image acquired by the first pass into it in a frame, shown by
+ * present once what was drawn into it is done. Until that first pass only
+ * its format and size are known. NVIDIA's driver presents through a Direct3D
+ * 12 queue of its own and leaves work there that only the device's first
+ * present finishes: with the Direct3D 12 debug layer on in the process, a
+ * device that made a chain and never presented dies in vkDestroyDevice. */
 #include "fluxion_rhi_vulkan.h"
 
 #if defined(_WIN32)
@@ -62,8 +67,9 @@ static const VkSurfaceFormatKHR *format_in(const VkSurfaceFormatKHR *formats, ui
 
 /* Made (or made again in place of old) for the window's size, in its colour
  * space's format: a pipeline meets another than its own with a variant. A
- * phone held sideways is drawn upright and turned by the system. */
-static fx_rhi_result build(vkr_device *d, vkr_surface *s, uint32_t want_width, uint32_t want_height) {
+ * phone held sideways is drawn upright and turned by the system. Without
+ * make, only the format and size it would be made in. */
+static fx_rhi_result build(vkr_device *d, vkr_surface *s, uint32_t want_width, uint32_t want_height, bool make) {
     if (!d->vk.createSwapchainKHR || !d->in.getPhysicalDeviceSurfaceCapabilitiesKHR || !d->in.getPhysicalDeviceSurfaceFormatsKHR) return FX_RHI_UNSUPPORTED;
     VkBool32 presents = VK_FALSE;
     if (d->in.getPhysicalDeviceSurfaceSupportKHR) d->in.getPhysicalDeviceSurfaceSupportKHR(d->physical, d->family, s->surface, &presents);
@@ -90,6 +96,10 @@ static fx_rhi_result build(vkr_device *d, vkr_surface *s, uint32_t want_width, u
     else
         extent = (VkExtent2D){clamp(want_width ? want_width : 1, caps.minImageExtent.width, most_w), clamp(want_height ? want_height : 1, caps.minImageExtent.height, most_h)};
     if (!extent.width || !extent.height) return FX_RHI_UNSUPPORTED;
+    if (!make) {
+        s->format = chosen->format, s->width = extent.width, s->height = extent.height;
+        return FX_RHI_OK;
+    }
     uint32_t images = caps.minImageCount + 1;
     if (caps.maxImageCount && images > caps.maxImageCount) images = caps.maxImageCount;
 
@@ -128,12 +138,20 @@ static fx_rhi_result build(vkr_device *d, vkr_surface *s, uint32_t want_width, u
 
 /* For a new size or mode, once nothing handed over uses it: an image acquired
  * and not yet shown is given up. The open recording is not handed over: no
- * acquired image is in it. */
-static fx_rhi_result rebuild(vkr_device *d, vkr_surface *s, uint32_t width, uint32_t height) {
-    fx_rhi__vk_wait_idle(d);
-    free_images(d, s);
+ * acquired image is in it. Where no chain is made, nothing waits. */
+static fx_rhi_result rebuild(vkr_device *d, vkr_surface *s, uint32_t width, uint32_t height, bool make) {
+    if (s->swapchain) {
+        fx_rhi__vk_wait_idle(d);
+        free_images(d, s);
+    }
     s->acquired = -1;
-    return build(d, s, width, height);
+    return build(d, s, width, height, make);
+}
+
+/* For a new size or colour space: a chain made already is made again now, so
+ * a failure shows here; one not made yet is left for the first pass. */
+static fx_rhi_result refit(vkr_device *d, vkr_surface *s, uint32_t width, uint32_t height) {
+    return rebuild(d, s, width, height, s->swapchain != VK_NULL_HANDLE);
 }
 
 static void release_surface(vkr_device *d, vkr_surface *s) {
@@ -182,7 +200,7 @@ fx_rhi_result fx_rhi__vk_create_surface(void *impl, const fx_rhi_surface_desc *d
     s->surface = made;
     s->mode = s->want_mode = desc->present_mode;
     s->acquired = -1;
-    fx_rhi_result r = build(d, s, desc->width, desc->height);
+    fx_rhi_result r = build(d, s, desc->width, desc->height, false);
     if (r) {
         release_surface(d, s);
         return r;
@@ -196,7 +214,7 @@ void fx_rhi__vk_destroy_surface(void *impl, void *native) { release_surface(impl
 /* What was drawn into it is handed over first. */
 fx_rhi_result fx_rhi__vk_resize_surface(void *impl, void *native, uint32_t width, uint32_t height) {
     fx_rhi_result r = fx_rhi__vk_flush(impl);
-    return r ? r : rebuild(impl, native, width, height);
+    return r ? r : refit(impl, native, width, height);
 }
 
 void fx_rhi__vk_surface_size(void *impl, void *native, uint32_t size[2]) {
@@ -205,18 +223,18 @@ void fx_rhi__vk_surface_size(void *impl, void *native, uint32_t size[2]) {
     size[0] = s->width, size[1] = s->height;
 }
 
-/* Made again first where it no longer fits or another mode was asked for;
- * once more if the acquire finds it out of date. */
+/* Made first where there is none yet, it no longer fits or another mode was
+ * asked for; once more if the acquire finds it out of date. */
 fx_rhi_result fx_rhi__vk_acquire(vkr_device *d, vkr_surface *s, VkSemaphore signal, bool *acquired) {
     *acquired = false;
     if (s->acquired >= 0) return FX_RHI_OK;
     fx_rhi_result r;
-    if ((s->stale || s->mode != s->want_mode) && (r = rebuild(d, s, s->width, s->height))) return r;
+    if ((!s->swapchain || s->stale || s->mode != s->want_mode) && (r = rebuild(d, s, s->width, s->height, true))) return r;
     for (uint32_t tries = 0;; tries++) {
         uint32_t index;
         VkResult vr = d->vk.acquireNextImageKHR(d->device, s->swapchain, UINT64_MAX, signal, VK_NULL_HANDLE, &index);
         if (vr == VK_ERROR_OUT_OF_DATE_KHR && !tries) {
-            if ((r = rebuild(d, s, s->width, s->height))) return r;
+            if ((r = rebuild(d, s, s->width, s->height, true))) return r;
             continue;
         }
         if (vr < 0) return fx_rhi__vk_result(vr);
@@ -248,9 +266,9 @@ fx_rhi_result fx_rhi__vk_set_color_space(void *impl, void *native, fx_rhi_color_
     fx_rhi_result r = fx_rhi__vk_flush(d);
     if (r) return r;
     s->space = space;
-    if (!(r = rebuild(d, s, s->width, s->height))) return FX_RHI_OK;
+    if (!(r = refit(d, s, s->width, s->height))) return FX_RHI_OK;
     s->space = FX_RHI_COLOR_SPACE_SRGB;
-    fx_rhi_result back = rebuild(d, s, s->width, s->height);
+    fx_rhi_result back = refit(d, s, s->width, s->height);
     return back ? back : FX_RHI_UNSUPPORTED;
 }
 

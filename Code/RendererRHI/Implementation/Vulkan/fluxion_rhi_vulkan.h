@@ -167,7 +167,7 @@ typedef struct vkr_bindless {
 
 typedef struct vkr_surface {
     VkSurfaceKHR surface;
-    VkSwapchainKHR swapchain;
+    VkSwapchainKHR swapchain; /* none until a pass first draws into the surface */
     VkFormat format;
     fx_rhi_color_space space;
     uint32_t width, height, image_count;

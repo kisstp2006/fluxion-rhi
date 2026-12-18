@@ -18,6 +18,9 @@ const uint RAMP_GROUPS = RAMP / 8;
 const uint BIAS = 7;                  // fill's uniform
 const char WHITE = 0xFF;
 const uint WS_POPUP = 0x8000_0000;
+const uint SWP_NOMOVE = 0x0002;       // SetWindowPos keeps the place, order and focus
+const uint SWP_NOZORDER = 0x0004;
+const uint SWP_NOACTIVATE = 0x0010;
 
 // HLSL as text, closed by a zero; SPIR-V aligned to its words.
 const char[*] FILL_HLSL = $embed("../../../Data/Base/Shaders/Tests/fill.hlsl") +++ (char[1]){0};
@@ -50,6 +53,7 @@ char[*] columns_mesh_task_dxil = $embed("../../../Data/Base/Shaders/Tests/column
 extern fn void* create_window(uint ex_style, ZString class_name, ZString title, uint style, int x, int y, int width, int height,
                               void* parent, void* menu, void* instance, void* parameter) @cname("CreateWindowExA");
 extern fn bool destroy_window(void* window) @cname("DestroyWindow");
+extern fn bool set_window_pos(void* window, void* after, int x, int y, int width, int height, uint flags) @cname("SetWindowPos");
 
 // ---- Helpers -----------------------------------------------------------------
 
@@ -613,6 +617,31 @@ fn void a_surface_changes_colour_space(rhi::Device device)
 	device.set_color_space(surface, rhi::ColorSpace.SRGB)!!;
 }
 
+// A device that made a surface and never drew into it closes, its surface's
+// size following the window. The Direct3D 12 debug layer is on in this
+// process since the Direct3D 12 devices, and NVIDIA's Vulkan driver leaves
+// work behind for it to find in vkDestroyDevice where a device made a swap
+// chain and never presented.
+fn void a_surface_never_drawn_into_closes(rhi::DeviceDesc desc)
+{
+	const uint HALF = SIDE / 2;
+	rhi::Device device = rhi::open(&desc)!!;
+	defer device.close();
+	void* window = create_window(0, "STATIC", "fluxion-rhi", WS_POPUP, 0, 0, SIDE, SIDE, null, null, null, null);
+	assert(window != null);
+	defer destroy_window(window);
+	rhi::Surface surface = device.create_surface(&&(rhi::SurfaceDesc){ .native_window = (uptr)window, .width = SIDE, .height = SIDE })!!;
+	defer device.destroy_surface(surface);
+	uint[2] size = device.surface_size(surface)!!;
+	assert(size[0] == SIDE && size[1] == SIDE);
+	rhi::Format format = device.surface_format(surface);
+	assert(format == rhi::Format.RGBA8_UNORM || format == rhi::Format.BGRA8_UNORM);
+	assert(set_window_pos(window, null, 0, 0, HALF, HALF, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE));
+	device.resize_surface(surface, HALF, HALF)!!;
+	size = device.surface_size(surface)!!;
+	assert(size[0] == HALF && size[1] == HALF);
+}
+
 // ---- Each card ---------------------------------------------------------------
 
 fn void beyond_drawing_on_each_card() @test
@@ -645,6 +674,7 @@ fn void beyond_drawing_on_each_card() @test
 			bool caches = has(device, rhi::Feature.PIPELINE_CACHE);
 			device.close();
 			if (caches) pipelines_are_kept(desc);
+			a_surface_never_drawn_into_closes(desc);
 		}
 	}
 }

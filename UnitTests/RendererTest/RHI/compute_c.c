@@ -892,6 +892,31 @@ static void a_surface_changes_colour_space(fx_rhi_device *device) {
     fx_rhi_destroy_surface(device, surface);
     DestroyWindow(window);
 }
+
+/* A device that made a surface and never drew into it closes, its surface's
+ * size following the window. The Direct3D 12 debug layer is on in this
+ * process since the Direct3D 12 devices, and NVIDIA's Vulkan driver leaves
+ * work behind for it to find in vkDestroyDevice where a device made a swap
+ * chain and never presented. */
+static void a_surface_never_drawn_into_closes(const fx_rhi_device_desc *desc) {
+    fx_rhi_device *device;
+    FX_REQUIRE(fx_rhi_device_open(desc, &device) == FX_RHI_OK);
+    HWND window = CreateWindowExA(0, "STATIC", "fluxion-rhi", WS_POPUP, 0, 0, SIDE, SIDE, NULL, NULL, NULL, NULL);
+    FX_REQUIRE(window != NULL);
+    fx_rhi_surface_desc sd = {.native_window = (uintptr_t)window, .width = SIDE, .height = SIDE};
+    fx_rhi_surface surface;
+    FX_REQUIRE(fx_rhi_create_surface(device, &sd, &surface) == FX_RHI_OK);
+    uint32_t width = 0, height = 0;
+    FX_CHECK(fx_rhi_surface_size(device, surface, &width, &height) == FX_RHI_OK && width == SIDE && height == SIDE);
+    FX_CHECK(fx_rhi_surface_format(device, surface) == FX_RHI_RGBA8_UNORM || fx_rhi_surface_format(device, surface) == FX_RHI_BGRA8_UNORM);
+    enum { HALF = SIDE / 2 };
+    FX_CHECK(SetWindowPos(window, NULL, 0, 0, HALF, HALF, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE));
+    FX_CHECK(fx_rhi_resize_surface(device, surface, HALF, HALF) == FX_RHI_OK);
+    FX_CHECK(fx_rhi_surface_size(device, surface, &width, &height) == FX_RHI_OK && width == HALF && height == HALF);
+    fx_rhi_destroy_surface(device, surface);
+    DestroyWindow(window);
+    fx_rhi_device_close(device);
+}
 #endif
 
 /* ---- Each device -------------------------------------------------------- */
@@ -948,6 +973,9 @@ static void on(fx_rhi_backend backend, const fx_rhi_gl_hooks *gl, bool software,
     bool caches = has(device, FX_RHI_FEATURE_PIPELINE_CACHE);
     fx_rhi_device_close(device);
     if (caches) pipelines_are_kept(&desc);
+#if defined(_WIN32)
+    a_surface_never_drawn_into_closes(&desc);
+#endif
 }
 
 int main(void) {
