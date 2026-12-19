@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: BSL-1.0
+# SPDX-License-Identifier: MIT OR Apache-2.0
 # Rebuilds the SPIR-V and DXIL the tests read from Data/Base/Shaders/Tests,
 # from the HLSL (and, for the mesh stages, GLSL) beside them: glslang for
 # SPIR-V, Vulkan 1.2; the Windows SDK's dxc for DXIL: shader model 6.5,

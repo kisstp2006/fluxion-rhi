@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: BSL-1.0 */
+/* SPDX-License-Identifier: MIT OR Apache-2.0 */
 /* The backend that draws nothing: everything the device checks, with no GPU
  * behind it, so render code and its tests run anywhere. It says it can do all
  * the drawing a real device could be asked, so a test that passes here means

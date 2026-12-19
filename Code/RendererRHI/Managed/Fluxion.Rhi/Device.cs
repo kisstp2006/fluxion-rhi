@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSL-1.0
+// SPDX-License-Identifier: MIT OR Apache-2.0
 // A device: what it is and can do, its resources, and its frames. A frame is
 // best a CommandList submitted in one call; the Cmd methods are for a few.
 // Used from the thread that opened it.

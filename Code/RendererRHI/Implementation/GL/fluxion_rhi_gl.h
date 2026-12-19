@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: BSL-1.0 */
+/* SPDX-License-Identifier: MIT OR Apache-2.0 */
 /* The OpenGL 3.3 core and OpenGL ES 3.0 backend, inside: one source, built
  * once for each API (FX_RHI_GL_ES 0 or 1), its shared names prefixed by
  * FX_RHI_GL_PREFIX (fx_rhi__gl_ or fx_rhi__gles_).

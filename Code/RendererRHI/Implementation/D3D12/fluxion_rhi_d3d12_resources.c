@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: BSL-1.0 */
+/* SPDX-License-Identifier: MIT OR Apache-2.0 */
 /* Buffers (on the card or renamed in upload heap; storage ones read back),
  * textures (their views, uploads and readback), samplers and bindless
  * tables. */

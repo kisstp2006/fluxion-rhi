@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: BSL-1.0 */
+/* SPDX-License-Identifier: MIT OR Apache-2.0 */
 /* Each backend this machine has, on its GPU: what a pass clears and draws, a
  * write, more written at once than the upload arenas hold, a resolve, a chain
  * of levels, the GPU's clock, images made outside the device and the work a

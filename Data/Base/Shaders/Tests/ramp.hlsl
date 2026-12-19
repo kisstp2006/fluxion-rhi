@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 // Writes a ramp into a storage texture (storage slot 0 is u8): red across,
 // green down, over a 16x16 level. In SPIR-V a storage texture names its
 // format, which the texture's has to be: RGBA8 here.

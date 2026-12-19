@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: BSL-1.0 */
+/* SPDX-License-Identifier: MIT OR Apache-2.0 */
 /* Opening a device: the queues, the slots, the one root signature, the
  * heaps, the pipeline library; what it can do; its clock. */
 #include "fluxion_rhi_d3d12.h"

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 // Stores index * 3 + bias at every thread's word of values and counts the
 // threads into counter's first word with an atomic add. Storage buffers are
 // raw (ByteAddressBuffer) on every backend.

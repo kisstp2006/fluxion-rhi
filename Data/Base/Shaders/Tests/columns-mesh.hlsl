@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 // A meshlet a workgroup: group n draws column n of four as two triangles.
 struct Vertex { float4 position : SV_POSITION; };
 

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSL-1.0
+// SPDX-License-Identifier: MIT OR Apache-2.0
 // A triangle over the target from three vertex ids, for drawing a level of a chain from the level above.
 struct Corner { float4 position : SV_Position; float2 uv : UV; };
 Corner main(uint id : SV_VertexID) {

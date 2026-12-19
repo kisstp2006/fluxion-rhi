@@ -1,4 +1,5 @@
 #version 330 core
+// SPDX-License-Identifier: MIT OR Apache-2.0
 layout(location = 0) in vec3 position;
 layout(location = 1) in vec4 colour;
 out vec4 shade;

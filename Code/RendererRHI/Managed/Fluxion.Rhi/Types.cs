@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSL-1.0
+// SPDX-License-Identifier: MIT OR Apache-2.0
 // The values and layouts the C core shares, as fluxion_rhi.h has them. Every
 // struct here is blittable and crosses as it is; the ones with pointers are
 // filled by Device from managed arguments.

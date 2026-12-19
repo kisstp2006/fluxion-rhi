@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: BSL-1.0 */
+/* SPDX-License-Identifier: MIT OR Apache-2.0 */
 /* A frame's commands, recorded into the open list or a compute queue's
  * list: passes and their targets' states, barriers, bindings said only when
  * they change (a draw's to the graphics root arguments, a dispatch's to the

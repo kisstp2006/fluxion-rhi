@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: BSL-1.0 */
+/* SPDX-License-Identifier: MIT OR Apache-2.0 */
 /* What every backend's GPU timings keep the same way: a few frames' worth of
  * marks in a ring, so the one being recorded never waits on one the GPU has
  * not got to.

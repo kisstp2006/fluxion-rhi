@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSL-1.0
+// SPDX-License-Identifier: MIT OR Apache-2.0
 // What is the library's rather than a device's: its constants, the backends
 // this build has, and what formats measure.
 namespace Fluxion.Rhi;

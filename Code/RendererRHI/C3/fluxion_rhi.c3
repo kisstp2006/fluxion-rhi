@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSL-1.0
+// SPDX-License-Identifier: MIT OR Apache-2.0
 <*
  Fluxion RHI for C3: one way to draw over OpenGL, OpenGL ES, WebGL, Direct3D
  11 and 12 and Vulkan, through the C core (../fluxion_rhi.h). Link

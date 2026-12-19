@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: BSL-1.0 */
+/* SPDX-License-Identifier: MIT OR Apache-2.0 */
 /* Fluxion RHI's side for a backend: what one implements, and what it may ask
  * the device. The built-in backends are written against this, and a program
  * can bring its own through fx_rhi_device_open_with.

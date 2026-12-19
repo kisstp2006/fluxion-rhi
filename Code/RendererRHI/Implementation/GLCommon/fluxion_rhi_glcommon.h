@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: BSL-1.0 */
+/* SPDX-License-Identifier: MIT OR Apache-2.0 */
 /* What the OpenGL and the WebGL backends share: the GL tokens of each format
  * and state, the byte shuffling of an upload and a readback, and which images
  * of a texture a pass drew (stored bottom row first) rather than a write

@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: BSL-1.0 */
+/* SPDX-License-Identifier: MIT OR Apache-2.0 */
 /* Programs, the binaries of them kept between runs, and pipelines. */
 #include "fluxion_rhi_gl.h"
 

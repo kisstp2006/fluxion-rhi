@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 // Fluxion Shader's storage on every backend that dispatches: a readonly
 // buffer and a writable one of structs laid out under std430, counters
 // bumped by atomics, each buffer's length, and an image, at the slots the

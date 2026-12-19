@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: BSL-1.0 */
+/* SPDX-License-Identifier: MIT OR Apache-2.0 */
 /* A frame's commands, said to the context: passes, pipeline state said only
  * where it changed, vertex arrays pointed only where a binding moved. */
 #include "fluxion_rhi_gl.h"

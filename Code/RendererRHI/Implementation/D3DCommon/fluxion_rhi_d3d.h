@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: BSL-1.0 */
+/* SPDX-License-Identifier: MIT OR Apache-2.0 */
 /* What the Direct3D 11 and 12 backends share: DXGI (the factory, the card,
  * its name, presenting), the format table, the state enums both APIs number
  * alike, and HLSL compiled once and kept in the device's shader cache.

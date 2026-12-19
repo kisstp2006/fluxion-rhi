@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 // A position from vertex buffer slot 0, as it is: a draw's first vertex picks
 // which. (Not SV_VertexID, which counts from the first vertex on Vulkan and
 // from zero on Direct3D.)

@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: BSL-1.0 */
+/* SPDX-License-Identifier: MIT OR Apache-2.0 */
 /* The frame's list: recorded here and in place (fluxion_rhi.h), checked by
  * fx_rhi__validate, handed to the backend by submit. */
 #include "fluxion_rhi_internal.h"

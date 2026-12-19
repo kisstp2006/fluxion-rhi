@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSL-1.0
+// SPDX-License-Identifier: MIT OR Apache-2.0
 // The C ABI, one import a function. Plain DllImport: with runtime marshalling
 // off every signature is blittable, bool is the core's one byte and a handle
 // is its eight. The recording calls are short and never call back, so they

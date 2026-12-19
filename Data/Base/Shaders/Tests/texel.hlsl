@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 // Copies a sampled texture's texels, packed as RGBA8, into a storage buffer,
 // row after row of a 16x16 level: a texture read by a dispatch.
 #ifdef __spirv__

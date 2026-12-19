@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: BSL-1.0 */
+/* SPDX-License-Identifier: MIT OR Apache-2.0 */
 /* What a device does beyond drawing, on each backend and card this machine
  * has: dispatches and storage, indirect and mesh draws, bindless tables, the
  * compute queue, the pipeline cache and HDR surfaces, each read back where

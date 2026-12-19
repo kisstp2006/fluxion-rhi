@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: BSL-1.0 */
+/* SPDX-License-Identifier: MIT OR Apache-2.0 */
 /* Programs from GLSL ES 3.00, and the pipelines that draw with them. */
 #include "fluxion_rhi_webgl.h"
 

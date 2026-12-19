@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: BSL-1.0 */
+/* SPDX-License-Identifier: MIT OR Apache-2.0 */
 /* Opening a device on a backend, and what it says about itself. */
 #include "fluxion_rhi_internal.h"
 

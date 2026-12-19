@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSL-1.0
+// SPDX-License-Identifier: MIT OR Apache-2.0
 // The C3 module on the device that draws nothing: layouts, formats, resources,
 // a frame recorded in one call and the refusals. Run with
 // `zig build test-c3 -Dc3c=<path>`.

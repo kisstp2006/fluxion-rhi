@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: BSL-1.0 */
+/* SPDX-License-Identifier: MIT OR Apache-2.0 */
 /* A frame's commands, said to the immediate context. Each call goes through
  * the runtime, which checks it before the driver sees it, so what the context
  * already has is not said again; what is remembered is forgotten at every

@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: BSL-1.0 */
+/* SPDX-License-Identifier: MIT OR Apache-2.0 */
 /* The device as the core keeps it: the backend, the handle pools, the list
  * being recorded and the last thing worth reading. */
 #ifndef FLUXION_RHI_INTERNAL_H

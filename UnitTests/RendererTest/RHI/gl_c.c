@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: BSL-1.0 */
+/* SPDX-License-Identifier: MIT OR Apache-2.0 */
 /* The OpenGL backend without a GPU: the rules of both APIs, the books kept of
  * which images a pass drew, the byte shuffling, and caps from a driver that
  * is only a script. Anything that draws needs a window and lives in the

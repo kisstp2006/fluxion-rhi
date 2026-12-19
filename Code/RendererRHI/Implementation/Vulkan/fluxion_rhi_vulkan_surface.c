@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: BSL-1.0 */
+/* SPDX-License-Identifier: MIT OR Apache-2.0 */
 /* A window's swap chain: made for its size, present mode and colour space
  * when a pass first draws into the surface, made again when it no longer
  * fits; an image acquired by the first pass into it in a frame, shown by

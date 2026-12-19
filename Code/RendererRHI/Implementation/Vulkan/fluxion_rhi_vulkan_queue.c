@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: BSL-1.0 */
+/* SPDX-License-Identifier: MIT OR Apache-2.0 */
 /* Recording and waiting, what every submit, upload and readback is built
  * from; what is freed once the GPU is done with it, on both queues; memory;
  * staging; layout moves and barriers. */

@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: BSL-1.0 */
+/* SPDX-License-Identifier: MIT OR Apache-2.0 */
 /* Opening on the page's context, what it can do, and the canvas. */
 #include "fluxion_rhi_webgl.h"
 

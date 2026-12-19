@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 // A full-screen triangle whose pixels take their colour from the table,
 // through the material a readonly buffer holds, and count themselves.
 struct Material {

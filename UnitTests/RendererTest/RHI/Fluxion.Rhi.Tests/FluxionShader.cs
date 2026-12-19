@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSL-1.0
+// SPDX-License-Identifier: MIT OR Apache-2.0
 // Shaders Fluxion Shader compiles, run on each Direct3D and Vulkan card: the
 // .fxs files in Data/Base/Shaders/Tests, embedded, compiled here to HLSL 5.0
 // for Direct3D 11, DXIL for Direct3D 12 and SPIR-V for Vulkan. They bind at

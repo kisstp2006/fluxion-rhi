@@ -410,6 +410,6 @@ Zig library.
 
 ## Licence
 
-Boost Software License 1.0. See [LICENSE](LICENSE). AMD FidelityFX SDK 1.1.4, whose
+MIT OR Apache-2.0, at your option. See [LICENSE-MIT](LICENSE-MIT) and [LICENSE-APACHE](LICENSE-APACHE). AMD FidelityFX SDK 1.1.4, whose
 DLLs `-Dffx` installs and the C# layer copies, is MIT licensed by AMD; it is
 not part of this repository.

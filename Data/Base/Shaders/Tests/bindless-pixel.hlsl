@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 // Samples the texture and sampler a uniform picks from the bound bindless
 // table: space 1 in HLSL, set 3 in SPIR-V (samplers binding 0, textures 1).
 // The index is the same for the whole draw, so no NonUniformResourceIndex;

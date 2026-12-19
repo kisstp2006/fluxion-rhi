@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSL-1.0
+// SPDX-License-Identifier: MIT OR Apache-2.0
 // What a shader and a pipeline are made from, as managed values: strings,
 // arrays and spans, laid out for the core only for the one create call.
 namespace Fluxion.Rhi;

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 // Doubles every word of source into target.
 #ifdef __spirv__
 #define VK_BINDING(index, set) [[vk::binding(index, set)]]

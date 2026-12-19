@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: BSL-1.0 */
+/* SPDX-License-Identifier: MIT OR Apache-2.0 */
 /* The WebGL backend against Fluxion WebGL's recording stub: what it said to
  * the page, which way it flipped each rectangle, what it gave back, and the
  * values it works out before it calls (caps, sampler state, pointers moved

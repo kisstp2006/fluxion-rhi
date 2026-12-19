@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: BSL-1.0 */
+/* SPDX-License-Identifier: MIT OR Apache-2.0 */
 /* The Direct3D 12 backend, inside: feature level 11.0, a direct queue and,
  * beside it, a compute queue.
  *

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 // Counts the pixels drawn into a storage buffer's first word: storage in a
 // fragment shader, with an atomic.
 #ifdef __spirv__

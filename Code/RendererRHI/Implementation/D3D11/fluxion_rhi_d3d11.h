@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: BSL-1.0 */
+/* SPDX-License-Identifier: MIT OR Apache-2.0 */
 /* The Direct3D 11 backend, inside: feature level 11.0 and up, on the fastest
  * card or on WARP.
  *

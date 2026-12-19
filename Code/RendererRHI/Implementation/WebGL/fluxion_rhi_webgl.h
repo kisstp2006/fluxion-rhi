@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: BSL-1.0 */
+/* SPDX-License-Identifier: MIT OR Apache-2.0 */
 /* The WebGL 2 backend, inside: OpenGL ES 3.0 in a browser through Fluxion
  * WebGL, whose calls are the page's WebAssembly imports (and a recording
  * stub off a browser, which the tests run against).

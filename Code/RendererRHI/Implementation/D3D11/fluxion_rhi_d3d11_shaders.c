@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: BSL-1.0 */
+/* SPDX-License-Identifier: MIT OR Apache-2.0 */
 /* Shaders from HLSL (or the cache's bytecode) and the pipelines over them. */
 #include "fluxion_rhi_d3d11.h"
 

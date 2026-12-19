@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: BSL-1.0 */
+/* SPDX-License-Identifier: MIT OR Apache-2.0 */
 /* An OpenGL context on a hidden window, for the GPU tests and the benchmark
  * (Windows only): the hooks the GL backend opens with, or with es an OpenGL
  * ES 3.0 one (WGL_EXT_create_context_es2_profile) for the GLES backend.

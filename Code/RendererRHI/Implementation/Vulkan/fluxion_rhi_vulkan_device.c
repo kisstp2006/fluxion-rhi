@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: BSL-1.0 */
+/* SPDX-License-Identifier: MIT OR Apache-2.0 */
 /* Opening: the loader, an instance with every surface extension the loader
  * has (HDR colour spaces too), the device that draws best with dynamic
  * rendering (or uses least power, where asked), its graphics queue and a

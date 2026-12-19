@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 // Fluxion Shader's bools, mat2s and mat3s in buffers on every backend that
 // dispatches: a struct of them filled on the CPU under std430, read, and
 // written back whole, a bool as a word that is 0 or not.

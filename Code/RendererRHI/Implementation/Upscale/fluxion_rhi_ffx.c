@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: BSL-1.0 */
+/* SPDX-License-Identifier: MIT OR Apache-2.0 */
 /* AMD FidelityFX Super Resolution 3.1 through its libraries' C API: the
  * declarations here are this library's own, laid out as the API's headers
  * lay them out, with the numbers they give. */

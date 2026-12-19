@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: BSL-1.0 */
+/* SPDX-License-Identifier: MIT OR Apache-2.0 */
 /* A window's swap chain and its back buffer. */
 #include "fluxion_rhi_d3d11.h"
 

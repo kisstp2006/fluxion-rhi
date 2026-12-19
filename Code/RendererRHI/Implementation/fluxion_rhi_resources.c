@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: BSL-1.0 */
+/* SPDX-License-Identifier: MIT OR Apache-2.0 */
 /* Buffers, textures, samplers, shaders, pipelines and surfaces: each request
  * checked against what is wrong everywhere (INVALID_ARGUMENT), then against
  * what this device lacks (UNSUPPORTED), before its backend is asked. */

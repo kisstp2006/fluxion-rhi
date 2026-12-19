@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: BSL-1.0 */
+/* SPDX-License-Identifier: MIT OR Apache-2.0 */
 /* Draw calls, state changes, recording and uploads, timed on every backend
  * this machine opens.
  *

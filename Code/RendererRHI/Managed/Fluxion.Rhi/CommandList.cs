@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSL-1.0
+// SPDX-License-Identifier: MIT OR Apache-2.0
 // A frame's commands gathered in managed memory and handed to the core in one
 // call: no transition per draw, and no allocation once it has grown to fit.
 namespace Fluxion.Rhi;

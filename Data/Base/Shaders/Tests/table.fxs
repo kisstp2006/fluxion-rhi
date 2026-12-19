@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 // The table from a compute stage: each of its textures read at a texel, and
 // another sampled through one of its samplers.
 texture2d pictures[];

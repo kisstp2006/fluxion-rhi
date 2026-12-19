@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: BSL-1.0 */
+/* SPDX-License-Identifier: MIT OR Apache-2.0 */
 /* A window's swap chain on the queue, its two back buffers and their views,
  * which live in the device's RTV heap. */
 #include "fluxion_rhi_d3d12.h"

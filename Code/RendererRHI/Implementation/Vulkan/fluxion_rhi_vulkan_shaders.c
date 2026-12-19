@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: BSL-1.0 */
+/* SPDX-License-Identifier: MIT OR Apache-2.0 */
 /* Shaders from SPIR-V, and pipelines over them: drawing (from vertices or
  * meshlets), made for the formats their description names and again for a
  * swap chain's when it is not one; and dispatching. */

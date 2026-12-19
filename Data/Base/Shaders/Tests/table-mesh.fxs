@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 // A column a workgroup, its edges from a readonly buffer; each column's
 // pixels take their colour from the table, by the column's number, and
 // count themselves.

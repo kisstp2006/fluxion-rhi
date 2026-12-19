@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: BSL-1.0 */
+/* SPDX-License-Identifier: MIT OR Apache-2.0 */
 /* The handle pools, and the log a refusal or a compiler writes into. */
 #include <stdarg.h>
 

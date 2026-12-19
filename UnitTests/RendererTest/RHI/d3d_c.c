@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: BSL-1.0 */
+/* SPDX-License-Identifier: MIT OR Apache-2.0 */
 /* The Direct3D backends without a GPU: the readback kernels, the format
  * table, the state numbers, the HLSL cache's key, stages compiled ahead with
  * no device, and caps worked out from what a runtime might say. What draws is

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 // Writes the arguments of four draws (column n of columns-vertex.hlsl each),
 // how many of them to draw (two), and a dispatch of three groups.
 #ifdef __spirv__

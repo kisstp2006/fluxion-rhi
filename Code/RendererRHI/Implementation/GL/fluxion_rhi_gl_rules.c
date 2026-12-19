@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: BSL-1.0 */
+/* SPDX-License-Identifier: MIT OR Apache-2.0 */
 #include "fluxion_rhi_gl_rules.h"
 
 /* Core from a version (major * 10 + minor; 0 always, -1 never), or any one of

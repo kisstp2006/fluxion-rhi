@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: BSL-1.0 */
+/* SPDX-License-Identifier: MIT OR Apache-2.0 */
 /* A frame's commands, recorded onto the end of the open recording (or into
  * the compute queue's next one): passes as dynamic rendering with their
  * attachments' layouts moved around them in one barrier each side, bindings

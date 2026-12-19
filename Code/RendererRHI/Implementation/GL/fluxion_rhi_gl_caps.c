@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: BSL-1.0 */
+/* SPDX-License-Identifier: MIT OR Apache-2.0 */
 /* What the device can do: each format tried on the driver, the rules of
  * fluxion_rhi_gl_rules.c applied to what it said. */
 #include "fluxion_rhi_gl.h"

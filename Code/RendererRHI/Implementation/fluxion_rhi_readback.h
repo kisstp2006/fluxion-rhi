@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: BSL-1.0 */
+/* SPDX-License-Identifier: MIT OR Apache-2.0 */
 /* A texture's texels as RGBA8, top row first: what read_texture hands back on
  * every backend that reads a texture through a copy (Direct3D 11 and 12,
  * Vulkan). One kernel per way a texel is packed; how many channels a format

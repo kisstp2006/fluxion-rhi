@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSL-1.0
+// SPDX-License-Identifier: MIT OR Apache-2.0
 // The C# layer on the device that draws nothing: the layouts the C core
 // shares, formats, resources, a frame recorded as one list and the refusals;
 // then, in Compute.cs, what each card does beyond drawing. Run with

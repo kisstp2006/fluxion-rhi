@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: BSL-1.0 */
+/* SPDX-License-Identifier: MIT OR Apache-2.0 */
 /* Buffers (on the card and copied into, or renamed in host memory; read
  * back where shaders write them), textures (their views, uploads, readback
  * and chains of levels), samplers, bindless tables, and what an unbound slot

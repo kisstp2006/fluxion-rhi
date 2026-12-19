@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: BSL-1.0 */
+/* SPDX-License-Identifier: MIT OR Apache-2.0 */
 /* Everything about a list that is wrong on every backend, found before any
  * backend sees it, and what this device lacks for it. */
 #include "fluxion_rhi_internal.h"

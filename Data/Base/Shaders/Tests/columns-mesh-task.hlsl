@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 // columns-mesh.hlsl behind a task stage: group n draws column first + n.
 struct Vertex { float4 position : SV_POSITION; };
 struct Payload { uint first; };

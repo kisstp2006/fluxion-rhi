@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: BSL-1.0 */
+/* SPDX-License-Identifier: MIT OR Apache-2.0 */
 /* What each of the two APIs needs before it does something: a version that
  * has it in its core, or one of some extensions. Data for both, compiled
  * once, so the one test checks the desktop's rules and ES's whichever API a

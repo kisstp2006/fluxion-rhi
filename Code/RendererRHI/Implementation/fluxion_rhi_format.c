@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: BSL-1.0 */
+/* SPDX-License-Identifier: MIT OR Apache-2.0 */
 /* What each format is made of, and the sizes that follow from it. */
 #include "fluxion_rhi_internal.h"
 

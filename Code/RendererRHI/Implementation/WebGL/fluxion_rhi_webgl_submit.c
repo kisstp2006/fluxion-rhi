@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: BSL-1.0 */
+/* SPDX-License-Identifier: MIT OR Apache-2.0 */
 /* A frame's commands, said to the page: every call is one out of the module
  * and checked by the browser before the driver sees it, so state is said only
  * where it changed and attribute pointers only where a binding moved. */

@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: BSL-1.0 */
+/* SPDX-License-Identifier: MIT OR Apache-2.0 */
 /* Shaders from DXIL, or HLSL (or the cache's bytecode); pipeline states over
  * them, drawing, drawing meshlets or dispatching, kept in the pipeline
  * library between runs; and the one that draws a level of a chain from the

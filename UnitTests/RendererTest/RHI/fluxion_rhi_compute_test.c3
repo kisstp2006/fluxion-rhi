@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSL-1.0
+// SPDX-License-Identifier: MIT OR Apache-2.0
 // The C3 module beyond drawing, on each Direct3D and Vulkan card this machine
 // has: dispatches and storage, indirect and mesh draws, bindless tables, the
 // compute queue, the pipeline cache and HDR surfaces, each read back where the

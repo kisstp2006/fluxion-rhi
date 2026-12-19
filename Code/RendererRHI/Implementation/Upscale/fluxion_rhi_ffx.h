@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: BSL-1.0 */
+/* SPDX-License-Identifier: MIT OR Apache-2.0 */
 /* AMD FidelityFX Super Resolution 3.1 for the Direct3D 12 and Vulkan
  * backends, through the API the signed libraries of AMD's FidelityFX SDK
  * 1.1.4 (MIT) export: opened from the folder of the module this library is

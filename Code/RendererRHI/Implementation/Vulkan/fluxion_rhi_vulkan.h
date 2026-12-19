@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: BSL-1.0 */
+/* SPDX-License-Identifier: MIT OR Apache-2.0 */
 /* The Vulkan backend, inside: Vulkan 1.3, or 1.2 with VK_KHR_dynamic_rendering,
  * a graphics queue and, where there is one, a queue for compute beside it,
  * the loader opened at run time through Fluxion Vulkan.

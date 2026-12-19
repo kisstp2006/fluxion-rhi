@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: BSL-1.0 */
+/* SPDX-License-Identifier: MIT OR Apache-2.0 */
 /* The C API on the backend that needs no GPU: the books it keeps, and every
  * request and frame it refuses, with the reason. */
 #include <string.h>

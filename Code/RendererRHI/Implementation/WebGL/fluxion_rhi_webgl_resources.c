@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: BSL-1.0 */
+/* SPDX-License-Identifier: MIT OR Apache-2.0 */
 /* Buffers, textures (their uploads, the shared framebuffer and readback) and samplers. */
 #include "fluxion_rhi_webgl.h"
 
