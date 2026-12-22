@@ -25,7 +25,7 @@ static partial class Program
 
     static void Layouts()
     {
-        Check(Rhi.AbiVersion == 5, "the ABI version");
+        Check(Rhi.AbiVersion == 6, "the ABI version");
         Check(Unsafe.SizeOf<NativeDevice>() == 48, "the native device");
         Check(Unsafe.SizeOf<Command>() == 48 && Unsafe.SizeOf<ColorAttachment>() == 64 && Unsafe.SizeOf<PassDesc>() == 552, "commands and passes");
         Check(Unsafe.SizeOf<Caps>() == 208 && Unsafe.SizeOf<TextureDesc>() == 80 && Unsafe.SizeOf<DeviceDesc>() == 56, "caps and descriptions");

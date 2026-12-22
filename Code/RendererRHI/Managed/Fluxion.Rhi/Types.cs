@@ -179,6 +179,7 @@ internal struct ShaderDescNative
     public ShaderWordsNative Spirv;
     public ShaderBytesNative Dxil;
     public unsafe byte* Label;
+    public HlslOptimization HlslOptimization;
 }
 
 internal unsafe struct ComputePipelineDescNative

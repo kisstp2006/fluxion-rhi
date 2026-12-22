@@ -49,7 +49,7 @@ fx_rhi_result fx_rhi__d3d12_create_shader(void *impl, const fx_rhi_shader_desc *
                                              : "fluxion-rhi: the Direct3D 12 backend takes task and mesh stages as DXIL only");
             r = FX_RHI_SHADER_FAILED;
         } else {
-            r = fx_rhi_hlsl_stage(&d->hlsl, hlsl[i], target_of(i, hlsl[i]), log, &s->code[i]);
+            r = fx_rhi_hlsl_stage(&d->hlsl, hlsl[i], target_of(i, hlsl[i]), desc->hlsl_optimization, log, &s->code[i]);
         }
     }
     if (r) {
@@ -369,8 +369,8 @@ fx_rhi_result fx_rhi__d3d12_mip_pipeline(d3d12_device *d, fx_rhi_format format, 
     fx_rhi_log quiet = {0};
     fx_rhi_hlsl_code *pixel = layered ? &d->mip_layered : &d->mip_pixel;
     fx_rhi_result r = FX_RHI_OK;
-    if (!d->mip_vertex.bytes) r = fx_rhi_hlsl_stage(&d->hlsl, mip_vertex_source, "vs_5_0", &quiet, &d->mip_vertex);
-    if (!r && !pixel->bytes) r = fx_rhi_hlsl_stage(&d->hlsl, layered ? mip_layered_source : mip_pixel_source, "ps_5_0", &quiet, pixel);
+    if (!d->mip_vertex.bytes) r = fx_rhi_hlsl_stage(&d->hlsl, mip_vertex_source, "vs_5_0", FX_RHI_HLSL_FULL, &quiet, &d->mip_vertex);
+    if (!r && !pixel->bytes) r = fx_rhi_hlsl_stage(&d->hlsl, layered ? mip_layered_source : mip_pixel_source, "ps_5_0", FX_RHI_HLSL_FULL, &quiet, pixel);
     if (r) return r;
     D3D12_GRAPHICS_PIPELINE_STATE_DESC pd;
     plain_state(d, &pd, &d->mip_vertex, pixel);

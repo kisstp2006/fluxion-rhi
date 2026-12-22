@@ -74,7 +74,7 @@
 extern "C" {
 #endif
 
-#define FX_RHI_ABI_VERSION 5
+#define FX_RHI_ABI_VERSION 6
 #define FX_RHI_MAX_COLOR_ATTACHMENTS 8
 #define FX_RHI_MAX_VERTEX_BUFFERS 32
 #define FX_RHI_MAX_TEXTURE_SLOTS 16
@@ -312,15 +312,24 @@ typedef struct fx_rhi_shader_bytes {
     size_t mesh_size;
 } fx_rhi_shader_bytes;
 
+/* How Direct3D's HLSL compiler makes a stage: optimised, or as quickly as it
+ * can, which takes a fraction of the time over a large one and draws the same,
+ * slower. */
+typedef enum fx_rhi_hlsl_optimization { FX_RHI_HLSL_FULL = 0, FX_RHI_HLSL_FAST_COMPILE } fx_rhi_hlsl_optimization;
+
 /* The stages in every language a program has them in; each backend takes the
  * one it speaks (GLSL, GLSL ES, HLSL, SPIR-V) and says so if it is missing.
  * Direct3D 12 takes DXIL (shader model 6) before HLSL, and needs it for task
- * and mesh stages; a program's stages are all DXIL or all HLSL. */
+ * and mesh stages; a program's stages are all DXIL or all HLSL.
+ * hlsl_optimization is this shader's own: a quick one may draw until the
+ * optimised one is compiled beside it (fx_rhi_hlsl_precompile). A device opened
+ * for quick compiles makes them all so. */
 typedef struct fx_rhi_shader_desc {
     fx_rhi_shader_source glsl, glsl_es, hlsl;
     fx_rhi_shader_words spirv;
     fx_rhi_shader_bytes dxil;
     const char *label;
+    fx_rhi_hlsl_optimization hlsl_optimization;
 } fx_rhi_shader_desc;
 
 /* The stages a shader has, in any of its languages. */
@@ -524,8 +533,6 @@ typedef struct fx_rhi_surface_desc {
 } fx_rhi_surface_desc;
 
 /* ---- Opening a device --------------------------------------------------- */
-
-typedef enum fx_rhi_hlsl_optimization { FX_RHI_HLSL_FULL = 0, FX_RHI_HLSL_FAST_COMPILE } fx_rhi_hlsl_optimization;
 
 /* Which GPU, where there are two: the faster one, or the one that saves power. */
 typedef enum fx_rhi_adapter { FX_RHI_ADAPTER_HIGH_PERFORMANCE = 0, FX_RHI_ADAPTER_LOW_POWER } fx_rhi_adapter;

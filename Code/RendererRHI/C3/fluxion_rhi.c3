@@ -25,7 +25,7 @@
 *>
 module fluxion::rhi;
 
-const uint ABI_VERSION = 5;
+const uint ABI_VERSION = 6;
 const usz MAX_COLOR_ATTACHMENTS = 8;
 const usz MAX_VERTEX_BUFFERS = 32;
 const usz MAX_TEXTURE_SLOTS = 16;
@@ -228,6 +228,7 @@ struct ShaderDesc
 	ShaderWords spirv;
 	ShaderBytes dxil;
 	ZString label;
+	HlslOptimization hlsl_optimization;
 }
 
 constset Stage : inline uint { VERTEX = 1, FRAGMENT = 2, COMPUTE = 4, TASK = 8, MESH = 16 }

@@ -25,6 +25,9 @@ public sealed class ShaderSources
     public byte[]? DxilTask { get; init; }
     public byte[]? DxilMesh { get; init; }
     public string? Label { get; init; }
+    /// <summary>This shader's HLSL compiled so whatever the device was opened for: quickly, to draw with until the
+    /// optimised one is compiled beside it (<see cref="Device.PrecompileHlsl"/>).</summary>
+    public HlslOptimization HlslOptimization { get; init; }
 }
 
 public sealed class PipelineSetup

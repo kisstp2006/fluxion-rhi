@@ -33,8 +33,9 @@ public sealed unsafe class Device : IDisposable
     /// <summary>An HLSL stage compiled ahead into the shader cache this device was opened with, as the device would
     /// compile it: see <see cref="Rhi.PrecompileHlsl"/>. Unlike the rest of a device it may be called from any thread,
     /// as it uses only the cache and the options it was opened with; Unsupported where it was given no cache.</summary>
-    public Result PrecompileHlsl(string target, string source) =>
-        ShaderCache == 0 ? Result.Unsupported : Rhi.PrecompileHlsl(ShaderCache, target, source, hlslOptimization);
+    public Result PrecompileHlsl(string target, string source, HlslOptimization optimization = HlslOptimization.Full) =>
+        ShaderCache == 0 ? Result.Unsupported
+            : Rhi.PrecompileHlsl(ShaderCache, target, source, hlslOptimization == HlslOptimization.FastCompile ? hlslOptimization : optimization);
 
     /// <summary>The fx_rhi_shader_cache* the device was opened with (<see cref="DeviceDesc.ShaderCache"/>), 0 for none:
     /// for what compiles shaders for it, such as a DXIL compiler, to keep them in the same place.</summary>
@@ -246,6 +247,7 @@ public sealed unsafe class Device : IDisposable
                     Mesh = dm, MeshSize = (nuint)(sources.DxilMesh?.Length ?? 0),
                 },
                 Label = arena.Add(sources.Label),
+                HlslOptimization = sources.HlslOptimization,
             };
             Shader out_;
             Check(Interop.fx_rhi_create_shader(Live, &desc, &out_));

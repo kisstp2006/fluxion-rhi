@@ -296,13 +296,15 @@ static void log_blob(fx_rhi_log *log, void *blob) {
     fx_rhi_log_write(log, text, size);
 }
 
-fx_rhi_result fx_rhi_hlsl_stage(fx_rhi_hlsl *hlsl, const char *source, const char *target, fx_rhi_log *log, fx_rhi_hlsl_code *out) {
+fx_rhi_result fx_rhi_hlsl_stage(fx_rhi_hlsl *hlsl, const char *source, const char *target, fx_rhi_hlsl_optimization optimization,
+                                fx_rhi_log *log, fx_rhi_hlsl_code *out) {
+    if (hlsl->optimization == FX_RHI_HLSL_FAST_COMPILE) optimization = FX_RHI_HLSL_FAST_COMPILE;
     memset(out, 0, sizeof *out);
     size_t size = strlen(source);
     uint8_t key[32];
     fx_rhi_shader_cache *cache = hlsl->has_cache ? &hlsl->cache : NULL;
     if (cache) {
-        fx_rhi_hlsl_key(source, size, target, hlsl->optimization, key);
+        fx_rhi_hlsl_key(source, size, target, optimization, key);
         /* What it was made from, beside it: what a warm-up compiles ahead. */
         if (cache->keep_source) cache->keep_source(cache->context, key, target, source, size);
         const void *bytes;
@@ -322,7 +324,7 @@ fx_rhi_result fx_rhi_hlsl_stage(fx_rhi_hlsl *hlsl, const char *source, const cha
         }
         hlsl->compiler_loaded = true;
     }
-    fx_d3d_output o = compile_stage(&hlsl->compiler, source, size, target, hlsl->optimization);
+    fx_d3d_output o = compile_stage(&hlsl->compiler, source, size, target, optimization);
     if (FX_D3D_FAILED(o.result) || !o.code) {
         fx_rhi_log_print(log, "%s did not compile:\n", target);
         log_blob(log, o.messages);

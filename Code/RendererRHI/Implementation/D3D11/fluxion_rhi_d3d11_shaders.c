@@ -9,7 +9,7 @@ static fx_rhi_result create_compute(d3d11_device *d, const fx_rhi_shader_desc *d
         return FX_RHI_SHADER_FAILED;
     }
     fx_rhi_hlsl_code code = {0};
-    fx_rhi_result r = fx_rhi_hlsl_stage(&d->hlsl, desc->hlsl.compute, "cs_5_0", log, &code);
+    fx_rhi_result r = fx_rhi_hlsl_stage(&d->hlsl, desc->hlsl.compute, "cs_5_0", desc->hlsl_optimization, log, &code);
     if (!r && FAILED(ID3D11Device_CreateComputeShader(d->device, code.bytes, code.size, NULL, &s->compute))) r = FX_RHI_SHADER_FAILED;
     fx_rhi_hlsl_release(&d->hlsl, &code);
     return r;
@@ -32,8 +32,8 @@ fx_rhi_result fx_rhi__d3d11_create_shader(void *impl, const fx_rhi_shader_desc *
     d3d11_shader *s = calloc(1, sizeof *s);
     if (!s) return FX_RHI_OUT_OF_MEMORY;
     fx_rhi_hlsl_code pixel = {0};
-    fx_rhi_result r = fx_rhi_hlsl_stage(&d->hlsl, desc->hlsl.vertex, "vs_5_0", log, &s->vertex_code);
-    if (!r) r = fx_rhi_hlsl_stage(&d->hlsl, desc->hlsl.fragment, "ps_5_0", log, &pixel);
+    fx_rhi_result r = fx_rhi_hlsl_stage(&d->hlsl, desc->hlsl.vertex, "vs_5_0", desc->hlsl_optimization, log, &s->vertex_code);
+    if (!r) r = fx_rhi_hlsl_stage(&d->hlsl, desc->hlsl.fragment, "ps_5_0", desc->hlsl_optimization, log, &pixel);
     if (!r && FAILED(ID3D11Device_CreateVertexShader(d->device, s->vertex_code.bytes, s->vertex_code.size, NULL, &s->vertex))) r = FX_RHI_SHADER_FAILED;
     if (!r && FAILED(ID3D11Device_CreatePixelShader(d->device, pixel.bytes, pixel.size, NULL, &s->pixel))) r = FX_RHI_SHADER_FAILED;
     fx_rhi_hlsl_release(&d->hlsl, &pixel);

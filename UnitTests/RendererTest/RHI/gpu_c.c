@@ -382,6 +382,11 @@ static void hlsl_compiled_ahead_is_found(bool software) {
         fx_rhi_shader shader;
         FX_CHECK(fx_rhi_create_shader(device, &sd, &shader) == FX_RHI_OK);
         FX_CHECK(kept.stores == 2 && kept.hits == 2);
+        /* A quick one is a stage of its own, found the same way. */
+        FX_CHECK(fx_rhi_hlsl_precompile(&cache, FX_RHI_HLSL_FAST_COMPILE, "ps_5_0", hlsl_fragment) == FX_RHI_OK && kept.stores == 3);
+        sd.hlsl_optimization = FX_RHI_HLSL_FAST_COMPILE;
+        FX_CHECK(fx_rhi_create_shader(device, &sd, &shader) == FX_RHI_OK);
+        FX_CHECK(kept.stores == 4 && kept.hits == 3);
         fx_rhi_device_close(device);
     }
     for (int i = 0; i < kept.count; i++) free(kept.bytes[i]);

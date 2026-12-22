@@ -107,7 +107,8 @@ void fx_rhi_hlsl_key(const char *source, size_t size, const char *target, fx_rhi
 /* A DXBC container as far as its header goes: "DXBC" and its own length. */
 bool fx_rhi_hlsl_is_dxbc(const void *bytes, size_t size);
 /* source for target ("vs_5_0"), from the cache or compiled and kept there. */
-fx_rhi_result fx_rhi_hlsl_stage(fx_rhi_hlsl *hlsl, const char *source, const char *target, fx_rhi_log *log, fx_rhi_hlsl_code *out);
+fx_rhi_result fx_rhi_hlsl_stage(fx_rhi_hlsl *hlsl, const char *source, const char *target, fx_rhi_hlsl_optimization optimization,
+                                fx_rhi_log *log, fx_rhi_hlsl_code *out);
 void fx_rhi_hlsl_release(fx_rhi_hlsl *hlsl, fx_rhi_hlsl_code *code);
 
 #endif
