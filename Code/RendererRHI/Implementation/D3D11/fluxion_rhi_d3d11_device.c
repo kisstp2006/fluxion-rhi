@@ -128,9 +128,11 @@ static void close_device(void *impl) {
         for (uint32_t i = 0; i < D3D11_UNIFORM_SLOTS; i++) D3D11_RELEASE(d->range_buffers[stage][i]);
     D3D11_RELEASE(d->context1);
     D3D11_RELEASE(d->context);
-    D3D11_RELEASE(d->device);
+    /* An outside image's owner may outlive this device and then keeps Direct3D's
+     * alive: its library stays loaded for the owner's last release. */
+    bool gone = !d->device || !ID3D11Device_Release(d->device);
     fx_rhi_hlsl_close(&d->hlsl);
-    fx_d3d_d3d11_unload(&d->lib);
+    if (gone) fx_d3d_d3d11_unload(&d->lib);
     fx_rhi_dxgi_close(&d->dxgi);
     free(d);
 }

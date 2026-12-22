@@ -234,14 +234,16 @@ static void close_device(void *impl) {
     D3D12_RELEASE(d->graphics_list);
     D3D12_RELEASE(d->queue);
     D3D12_RELEASE(d->device2);
-    D3D12_RELEASE(d->device);
+    /* An outside image's owner may outlive this device and then keeps Direct3D's
+     * alive: its library stays loaded for the owner's last release. */
+    bool gone = !d->device || !ID3D12Device_Release(d->device);
     free(d->srv_slots.free);
     free(d->sampler_slots.free);
     free(d->rtv_slots.free);
     free(d->dsv_slots.free);
     free(d->storage_views.free);
     fx_rhi_hlsl_close(&d->hlsl);
-    fx_d3d_d3d12_unload(&d->lib);
+    if (gone) fx_d3d_d3d12_unload(&d->lib);
     fx_rhi_dxgi_close(&d->dxgi);
     free(d);
 }
@@ -316,7 +318,10 @@ static uintptr_t texture_native(void *impl, void *texture) {
 /* The open list executed, as a present does first, and the next submit
  * records into the next slot. Every submit ended by handing its outside
  * textures back, so the list leaves them as they came. */
-static fx_rhi_result flush(void *impl) { return fx_rhi__d3d12_flush(impl); }
+static fx_rhi_result flush(void *impl) {
+    fx_rhi__d3d12_frame_shown(impl);
+    return fx_rhi__d3d12_flush(impl);
+}
 
 static const fx_rhi_backend_vtable vtable = {
     .close = close_device,

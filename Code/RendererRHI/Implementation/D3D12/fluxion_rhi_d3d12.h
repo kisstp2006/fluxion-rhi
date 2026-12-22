@@ -423,6 +423,7 @@ fx_rhi_result fx_rhi__d3d12_mip_pipeline(d3d12_device *d, fx_rhi_format format, 
 UINT fx_rhi__d3d12_format_bits(ID3D12Device *device, DXGI_FORMAT format);
 void fx_rhi__d3d12_open_library(d3d12_device *d, const fx_rhi_shader_cache *cache);
 void fx_rhi__d3d12_save_library(d3d12_device *d);
+void fx_rhi__d3d12_frame_shown(d3d12_device *d);
 
 #define D3D12_SAMPLED (D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)
 /* What a storage or indirect buffer is read as between its writes: all a

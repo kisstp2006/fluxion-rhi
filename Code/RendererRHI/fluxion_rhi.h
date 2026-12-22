@@ -928,7 +928,9 @@ FX_RHI_API fx_rhi_result fx_rhi_wait_fence(fx_rhi_device *device, fx_rhi_fence f
 /* Hands everything submitted so far to the GPU's queue now, without waiting
  * for it and without a surface: what an XR runtime needs before a swapchain
  * image goes back to it. Nothing is recorded or left open; the next submit
- * starts afresh. OK on a backend that hands work over as it is submitted. */
+ * starts afresh. As a present does, it counts toward keeping the pipelines
+ * compiled so far in the shader cache. OK on a backend that hands work over
+ * as it is submitted. */
 FX_RHI_API fx_rhi_result fx_rhi_flush(fx_rhi_device *device);
 
 FX_RHI_API void fx_rhi_cmd_begin_pass(fx_rhi_device *device, const fx_rhi_pass_desc *pass);

@@ -67,13 +67,19 @@ void fx_rhi__d3d12_surface_size(void *impl, void *native, uint32_t size[2]) {
     size[0] = s->width, size[1] = s->height;
 }
 
-/* What was recorded for the frame goes first: a present is queued behind it.
- * The pipeline library is kept once enough frames go by with no new
+/* The pipeline library is kept once enough frames go by with no new
  * pipeline: a program is often stopped without being closed. */
+void fx_rhi__d3d12_frame_shown(d3d12_device *d) {
+    if (!d->pipelines_unsaved || ++d->quiet_frames < D3D12_QUIET_FRAMES) return;
+    d->quiet_frames = 0;
+    fx_rhi__d3d12_save_library(d);
+}
+
+/* What was recorded for the frame goes first: a present is queued behind it. */
 fx_rhi_result fx_rhi__d3d12_present(void *impl, void *native, fx_rhi_present_mode mode) {
     d3d12_device *d = impl;
     d3d12_surface *s = native;
-    if (d->pipelines_unsaved && ++d->quiet_frames >= D3D12_QUIET_FRAMES) d->quiet_frames = 0, fx_rhi__d3d12_save_library(d);
+    fx_rhi__d3d12_frame_shown(d);
     fx_rhi_result r = fx_rhi__d3d12_flush(d);
     return r ? r : fx_rhi_dxgi_present((IDXGISwapChain1 *)s->chain, s->flags, mode);
 }

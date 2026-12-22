@@ -345,6 +345,28 @@ static void hlsl_is_kept_and_found(bool software) {
     for (int i = 0; i < kept.count; i++) free(kept.bytes[i]);
 }
 
+/* A program that never presents, as one shown only in a headset does not,
+ * still keeps the pipelines it compiled before it closes. */
+static void a_flush_keeps_the_pipeline_cache(fx_rhi_backend backend) {
+    enum { MORE_FLUSHES_THAN_ARE_QUIET = 200 };
+    memory_cache kept = {0};
+    fx_rhi_shader_cache cache = {.context = &kept, .load = cache_load, .store = cache_store};
+    fx_rhi_device_desc desc = {.backend = backend, .shader_cache = &cache};
+    fx_rhi_device *device;
+    if (fx_rhi_device_open(&desc, &device) != FX_RHI_OK) return;
+    fx_rhi_shader shader;
+    fx_rhi_pipeline pipeline;
+    FX_REQUIRE(fx_rhi_create_shader(device, &tint_stages, &shader) == FX_RHI_OK);
+    fx_rhi_pipeline_desc pd = {.shader = shader, .attributes = &position_attribute, .attribute_count = 1, .buffers = &position_layout, .buffer_count = 1,
+                               .uniform_blocks = tint_block, .uniform_block_count = 1, .color_formats = {FX_RHI_RGBA8_UNORM}};
+    FX_REQUIRE(fx_rhi_create_pipeline(device, &pd, &pipeline) == FX_RHI_OK);
+    int before = kept.stores;
+    for (int i = 0; i < MORE_FLUSHES_THAN_ARE_QUIET; i++) FX_CHECK(fx_rhi_flush(device) == FX_RHI_OK);
+    FX_CHECK(kept.stores > before);
+    fx_rhi_device_close(device);
+    for (int i = 0; i < kept.count; i++) free(kept.bytes[i]);
+}
+
 /* Compiled ahead with no device, and found there by Direct3D 11: nothing is
  * compiled again. */
 static void hlsl_compiled_ahead_is_found(bool software) {
@@ -1361,6 +1383,7 @@ static void on(fx_rhi_backend backend, const fx_rhi_gl_hooks *gl, bool software)
 }
 
 int main(void) {
+    setvbuf(stdout, NULL, _IONBF, 0); /* what ran is known when a driver crashes */
     rhi_gl_window window;
     if (rhi_gl_window_open(&window, SIDE, false)) {
         on(FX_RHI_GL, &window.hooks, false);
@@ -1380,6 +1403,8 @@ int main(void) {
     hlsl_is_kept_and_found(true);
     hlsl_compiled_ahead_is_found(false);
     hlsl_compiled_ahead_is_found(true);
+    a_flush_keeps_the_pipeline_cache(FX_RHI_D3D12);
+    a_flush_keeps_the_pipeline_cache(FX_RHI_VULKAN);
 #endif
     return fx_test_result("fluxion_rhi on the GPU");
 }

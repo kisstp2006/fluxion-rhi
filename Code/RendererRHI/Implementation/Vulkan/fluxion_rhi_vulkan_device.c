@@ -7,6 +7,10 @@
 #include "fluxion_rhi_vulkan.h"
 
 #include <math.h>
+#if defined(_WIN32)
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#endif
 
 static const VkFormat formats[FX_RHI_FORMAT_COUNT] = {
     [FX_RHI_R8_UNORM] = VK_FORMAT_R8_UNORM,
@@ -186,7 +190,10 @@ static uintptr_t texture_native(void *impl, void *texture) {
 /* The open recording handed to the queue, as a present does first, and the
  * next submit records into the next slot. Every submit ended by handing its
  * outside textures back, so the recording leaves them as they came. */
-static fx_rhi_result flush(void *impl) { return fx_rhi__vk_flush(impl); }
+static fx_rhi_result flush(void *impl) {
+    fx_rhi__vk_frame_shown(impl);
+    return fx_rhi__vk_flush(impl);
+}
 
 /* The frame being recorded closed and handed over, and the newest done read
  * back, without waiting. A set's queries are reset at its first mark. */
@@ -358,6 +365,23 @@ static const fx_rhi_backend_vtable vtable = {
 
 enum { MOST_EXTENSIONS = 512, MOST_DEVICES = 16 };
 
+/* AMD's layer for laptops with two cards hides one of them from a program,
+ * and in some drivers names cards that are not there. The device is picked
+ * here, so the layer is turned off by its own switch while an instance is
+ * made, unless the program or the player has set that switch. */
+#if defined(_WIN32)
+static const char amd_layer_switch[] = "DISABLE_LAYER_AMD_SWITCHABLE_GRAPHICS_1";
+static bool turn_amd_layer_off(void) {
+    return !GetEnvironmentVariableA(amd_layer_switch, NULL, 0) && SetEnvironmentVariableA(amd_layer_switch, "1");
+}
+static void turn_amd_layer_back(bool off) {
+    if (off) SetEnvironmentVariableA(amd_layer_switch, NULL);
+}
+#else
+static bool turn_amd_layer_off(void) { return false; }
+static void turn_amd_layer_back(bool off) { (void)off; }
+#endif
+
 /* VK_KHR_surface and every VK_KHR_*_surface the loader has (so no platform
  * of its own here), the colour spaces past sRGB, portability enumeration
  * where there is one (MoltenVK), and the validation layer when asked for
@@ -395,6 +419,7 @@ static fx_rhi_result make_instance(vkr_device *d, bool debug, const fx_rhi_vulka
                              version < VK_API_VERSION_1_3 ? version : VK_API_VERSION_1_3};
     VkInstanceCreateInfo ci = {VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, NULL, flags, &app, validate, &layer, n, names};
     VkResult r;
+    bool layer_off = turn_amd_layer_off();
     if (hooks && hooks->create_instance) {
         uintptr_t made = 0;
         r = hooks->create_instance(hooks->context, (const void *)d->loader.get_instance_proc_addr, &ci, &made);
@@ -403,6 +428,7 @@ static fx_rhi_result make_instance(vkr_device *d, bool debug, const fx_rhi_vulka
     } else {
         r = d->g.createInstance(&ci, NULL, &d->instance);
     }
+    turn_amd_layer_back(layer_off);
     free(have);
     if (r) return r == VK_ERROR_INCOMPATIBLE_DRIVER ? FX_RHI_NO_DEVICE : fx_rhi__vk_result(r);
     return fx_vk_load_instance(&d->in, d->loader.get_instance_proc_addr, d->instance, NULL) ? FX_RHI_NO_DEVICE : FX_RHI_OK;
@@ -472,8 +498,13 @@ static fx_rhi_result pick_device(vkr_device *d, const fx_rhi_device_desc *desc, 
         return usable(d, (VkPhysicalDevice)named, chosen) ? FX_RHI_OK : FX_RHI_NO_DEVICE;
     }
     VkPhysicalDevice all[MOST_DEVICES];
-    uint32_t count = MOST_DEVICES;
-    VkResult r = d->in.enumeratePhysicalDevices(d->instance, &count, all);
+    /* The count first: a layer that breaks the list says so here (AMD's
+     * answers VK_INCOMPLETE to a count alone), before a card is touched. */
+    uint32_t count = 0;
+    VkResult r = d->in.enumeratePhysicalDevices(d->instance, &count, NULL);
+    if (r || !count) return FX_RHI_NO_DEVICE;
+    if (count > MOST_DEVICES) count = MOST_DEVICES;
+    r = d->in.enumeratePhysicalDevices(d->instance, &count, all);
     if (r && r != VK_INCOMPLETE) return fx_rhi__vk_result(r);
     static const int rank[] = {[VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU] = 4, [VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU] = 3,
                                [VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU] = 2, [VK_PHYSICAL_DEVICE_TYPE_CPU] = 1, [VK_PHYSICAL_DEVICE_TYPE_OTHER] = 1};
