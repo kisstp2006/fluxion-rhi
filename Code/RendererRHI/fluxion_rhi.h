@@ -484,9 +484,11 @@ typedef struct fx_rhi_pass_desc {
     /* None: every pixel is shaded. Otherwise an FX_RHI_USAGE_SHADING_RATE
      * texture, in READ, with a texel for every tile of the target; it alone
      * sets the rate of the pass's draws, and only of this pass's. Depth and
-     * coverage stay a pixel's (a sample's) own. A discard throws away all the
-     * pixels its run of the shader colours, and a depth the shader writes is
-     * either all of theirs or turns the coarse rates off, as the card has it. */
+     * coverage stay a pixel's (a sample's) own; a multisampled target may be
+     * shaded finer than the picture says, and its depth differ in the last
+     * bits from that of a pass with none. A discard throws away all the pixels
+     * its run of the shader colours, and a depth the shader writes is either
+     * all of theirs or turns the coarse rates off, as the card has it. */
     fx_rhi_texture shading_rate;
 } fx_rhi_pass_desc;
 

@@ -181,12 +181,17 @@ and a compute shader may write the picture too, made with
 decides, whatever rate a vertex or mesh stage gives, and the rate ends with
 the pass; a pass that names no picture shades every pixel, on every backend.
 Depth, stencil and coverage stay a pixel's own (a sample's, multisampled), so
-edges are as sharp as before. A `discard` throws away all the pixels its run
-would have coloured, so cut-out shapes get coarse edges. A depth the shader
-writes itself is one for all of them on some devices (WARP), and makes others
-(NVIDIA's) shade every pixel. What a shader counts or writes to storage, it
-does once a run. `FX_RHI_R8_UINT` is read and written, never filtered,
-blended or drawn into, and OpenGL and WebGL do not have it.
+edges are as sharp as before. A multisampled target may be shaded more finely
+than the picture says, as a run takes only so many samples (at 4 samples WARP
+and a GTX 1660 Ti go no coarser than four pixels a run). Its depth may also
+differ, in the last bits, from the same draw's in a pass with no picture (it
+does on WARP): where one pass tests `EQUAL` against another's depth, give both
+a picture, of `1X1` where every pixel is to be shaded. A `discard` throws away
+all the pixels its run would have coloured, so cut-out shapes get coarse
+edges. A depth the shader writes itself is one for all of them on some devices
+(WARP), and makes others (NVIDIA's) shade every pixel. What a shader counts or
+writes to storage, it does once a run. `FX_RHI_R8_UINT` is read and written,
+never filtered, blended or drawn into, and OpenGL and WebGL do not have it.
 
 ## Sharing the device with an XR runtime
 

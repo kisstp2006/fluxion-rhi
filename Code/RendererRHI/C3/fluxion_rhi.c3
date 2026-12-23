@@ -365,8 +365,10 @@ struct PassDesc
 	<*
 	 None: every pixel is shaded. Otherwise a Usage.SHADING_RATE texture, in READ, with a ShadingRate for
 	 every tile of Limits.shading_rate_tile pixels a side of the target; it alone sets the rate of the pass's
-	 draws, and only of this pass's. Depth and coverage stay a pixel's own; a discard throws away all the
-	 pixels its run of the shader colours.
+	 draws, and only of this pass's. Depth and coverage stay a pixel's own; a multisampled target may be
+	 shaded finer than the picture says, and its depth differ in the last bits from that of a pass
+	 with none. A discard throws away all the pixels its run of the shader colours, and a depth the shader
+	 writes is either all of theirs or turns the coarse rates off, as the card has it.
 	*>
 	Texture shading_rate;
 }

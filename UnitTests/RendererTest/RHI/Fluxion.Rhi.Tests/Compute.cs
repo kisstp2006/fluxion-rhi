@@ -2,8 +2,9 @@
 // The C# layer beyond drawing, on each Direct3D and Vulkan card this machine
 // has: dispatches and storage, indirect and mesh draws, bindless tables, the
 // compute queue, shading rates from a picture, the pipeline cache and HDR
-// surfaces, each read back where the caps say the device has it and refused where they say it has not. The
-// shaders are the files in Data/Base/Shaders/Tests, embedded.
+// surfaces, each read back where the caps say the device has it and refused
+// where they say it has not. The shaders are the files in
+// Data/Base/Shaders/Tests, embedded.
 using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
