@@ -192,7 +192,7 @@ fx_rhi_result fx_rhi__d3d12_storage_view(d3d12_device *d, d3d12_buffer *b, uint3
         d3d12_view *grown = realloc(b->views, (b->view_count + 1) * sizeof *grown);
         if (!grown) return FX_RHI_OUT_OF_MEMORY;
         b->views = grown;
-        if (!fx_rhi__d3d12_take(&d->storage_views, &index)) return FX_RHI_OUT_OF_MEMORY;
+        if (!fx_rhi__take(&d->storage_views, &index)) return FX_RHI_OUT_OF_MEMORY;
         D3D12_UNORDERED_ACCESS_VIEW_DESC view = {DXGI_FORMAT_R32_TYPELESS, D3D12_UAV_DIMENSION_BUFFER,
                                                  .Buffer = {offset / WORD, size / WORD, 0, 0, D3D12_BUFFER_UAV_FLAG_RAW}};
         ID3D12Device_CreateUnorderedAccessView(d->device, b->local, NULL, &view, d3d12_at(d->ring_srv_cpu, D3D12_VISIBLE_STORAGE + index, d->srv_step));
@@ -371,9 +371,9 @@ static void release_texture(d3d12_device *d, d3d12_texture *t) {
         fx_rhi__d3d12_wait_idle(d);
         fx_rhi__ffx_forget(d->upscaler, t->history);
     }
-    if (t->srv_index >= D3D12_FIRST_SRV) fx_rhi__d3d12_give(&d->srv_slots, t->srv_index);
-    if (t->rtv_index >= 0) fx_rhi__d3d12_give(&d->rtv_slots, (uint32_t)t->rtv_index);
-    if (t->dsv_index >= 0) fx_rhi__d3d12_give(&d->dsv_slots, (uint32_t)t->dsv_index);
+    if (t->srv_index >= D3D12_FIRST_SRV) fx_rhi__give(&d->srv_slots, t->srv_index);
+    if (t->rtv_index >= 0) fx_rhi__give(&d->rtv_slots, (uint32_t)t->rtv_index);
+    if (t->dsv_index >= 0) fx_rhi__give(&d->dsv_slots, (uint32_t)t->dsv_index);
     for (uint32_t i = 0; t->outside && i < d->outside_count; i++)
         if (d->outside[i] == t) {
             d->outside[i] = d->outside[--d->outside_count];
@@ -390,13 +390,13 @@ static fx_rhi_result make_views(d3d12_device *d, d3d12_texture *t, const fx_rhi_
      * and an outside one not made for sampling, read as nothing. */
     t->srv = d->srv_start;
     if (t->samples == 1 && (!depth || t->readable) && (!t->outside || (usage & FX_RHI_USAGE_SAMPLED))) {
-        if (!fx_rhi__d3d12_take(&d->srv_slots, &t->srv_index)) return FX_RHI_OUT_OF_MEMORY;
+        if (!fx_rhi__take(&d->srv_slots, &t->srv_index)) return FX_RHI_OUT_OF_MEMORY;
         t->srv = d3d12_at(d->srv_start, t->srv_index, d->srv_step);
         write_srv(d, t, n->srv);
     }
     if (!(usage & FX_RHI_USAGE_RENDER_TARGET)) return FX_RHI_OK;
     uint32_t index;
-    if (!fx_rhi__d3d12_take(depth ? &d->dsv_slots : &d->rtv_slots, &index)) return FX_RHI_OUT_OF_MEMORY;
+    if (!fx_rhi__take(depth ? &d->dsv_slots : &d->rtv_slots, &index)) return FX_RHI_OUT_OF_MEMORY;
     if (depth) {
         t->dsv_index = (int32_t)index, t->dsv = d3d12_at(d->dsv_start, index, d->dsv_step);
         fx_rhi__d3d12_write_dsv(d, t, 0, 0, t->dsv);
@@ -542,7 +542,7 @@ fx_rhi_result fx_rhi__d3d12_create_sampler(void *impl, const fx_rhi_sampler_desc
     d3d12_device *d = impl;
     d3d12_sampler *s = malloc(sizeof *s);
     if (!s) return FX_RHI_OUT_OF_MEMORY;
-    if (!fx_rhi__d3d12_take(&d->sampler_slots, &s->index)) return free(s), FX_RHI_OUT_OF_MEMORY;
+    if (!fx_rhi__take(&d->sampler_slots, &s->index)) return free(s), FX_RHI_OUT_OF_MEMORY;
     s->cpu = d3d12_at(d->sampler_start, s->index, d->sampler_step);
     bool top_only = desc->mip_filter == FX_RHI_MIP_NONE;
     D3D12_SAMPLER_DESC sd = {
@@ -565,7 +565,7 @@ fx_rhi_result fx_rhi__d3d12_create_sampler(void *impl, const fx_rhi_sampler_desc
 void fx_rhi__d3d12_destroy_sampler(void *impl, void *native) {
     d3d12_device *d = impl;
     d3d12_sampler *s = native;
-    fx_rhi__d3d12_give(&d->sampler_slots, s->index);
+    fx_rhi__give(&d->sampler_slots, s->index);
     free(s);
 }
 

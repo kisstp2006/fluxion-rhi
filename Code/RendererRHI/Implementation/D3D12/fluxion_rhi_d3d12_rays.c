@@ -154,8 +154,7 @@ static fx_rhi_result open_sizes(d3d12_device *d) {
     d3d12_rays *rays = &d->rays;
     enum { BYTES = D3D12_COMPACT_SIZES * sizeof(uint64_t) };
     if (rays->sizes_mapped) return FX_RHI_OK;
-    if (!rays->size_slots.free && !(rays->size_slots.free = malloc(D3D12_COMPACT_SIZES * sizeof *rays->size_slots.free))) return FX_RHI_OUT_OF_MEMORY;
-    rays->size_slots.limit = D3D12_COMPACT_SIZES;
+    if (!rays->size_slots.free && !fx_rhi__make_slots(&rays->size_slots, 0, D3D12_COMPACT_SIZES)) return FX_RHI_OUT_OF_MEMORY;
     fx_rhi_result r = FX_RHI_OK;
     if (!rays->sizes)
         r = fx_rhi__d3d12_committed_buffer(d, D3D12_HEAP_TYPE_DEFAULT, BYTES, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON, &rays->sizes);
@@ -167,7 +166,7 @@ static fx_rhi_result open_sizes(d3d12_device *d) {
 
 static void release_mesh(d3d12_device *d, d3d12_ray_mesh *m) {
     fx_rhi__d3d12_bury(d, m->structure.resource);
-    if (m->compactable) fx_rhi__d3d12_give(&d->rays.size_slots, m->size_index);
+    if (m->compactable) fx_rhi__give(&d->rays.size_slots, m->size_index);
     free(m->geometry);
     free(m->ranges);
     free(m);
@@ -195,7 +194,7 @@ fx_rhi_result fx_rhi__d3d12_create_ray_mesh(void *impl, const fx_rhi_ray_mesh_de
         };
     }
     if (!r && (desc->flags & FX_RHI_RAY_COMPACTABLE) && !(r = open_sizes(d))) {
-        m->compactable = fx_rhi__d3d12_take(&d->rays.size_slots, &m->size_index);
+        m->compactable = fx_rhi__take(&d->rays.size_slots, &m->size_index);
         if (!m->compactable) r = FX_RHI_OUT_OF_MEMORY;
     }
     if (!r) {

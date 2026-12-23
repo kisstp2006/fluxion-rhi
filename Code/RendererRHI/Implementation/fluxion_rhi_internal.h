@@ -34,6 +34,19 @@ void *fx_rhi__pool_remove(fx_rhi__pool *pool, uint64_t handle);
 /* The next live item from *cursor on, or NULL. */
 void *fx_rhi__pool_next(const fx_rhi__pool *pool, uint32_t *cursor);
 
+/* Which places of something of a fixed size are free: from next up to limit,
+ * never taken, and those given back. */
+typedef struct fx_rhi__slots {
+    uint32_t next, limit, free_count;
+    uint32_t *free;
+} fx_rhi__slots;
+
+/* The places from first up to limit, all free; false out of memory. */
+bool fx_rhi__make_slots(fx_rhi__slots *slots, uint32_t first, uint32_t limit);
+/* A free place, or false when each is taken. */
+bool fx_rhi__take(fx_rhi__slots *slots, uint32_t *index);
+void fx_rhi__give(fx_rhi__slots *slots, uint32_t index);
+
 typedef struct fx_rhi__native { void *native; } fx_rhi__native;
 typedef struct fx_rhi__shader_entry { void *native; uint32_t stages; } fx_rhi__shader_entry;
 /* A buffer's bytes on their way back: the backend's copy, or the core's own where they were read at once. */

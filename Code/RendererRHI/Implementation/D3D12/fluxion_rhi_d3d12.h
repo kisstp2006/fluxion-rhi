@@ -266,12 +266,6 @@ typedef struct d3d12_slot {
  * NULL) a storage view to give back. */
 typedef struct d3d12_grave { uint64_t value[D3D12_QUEUES]; IUnknown *what; uint32_t view; } d3d12_grave;
 
-/* A free list over one of the fixed heaps. */
-typedef struct d3d12_slots {
-    uint32_t next, limit, free_count;
-    uint32_t *free;
-} d3d12_slots;
-
 /* A part of the slot's arena, or a staging buffer of its own. */
 typedef struct d3d12_staging { ID3D12Resource *resource; uint64_t offset; uint8_t *mapped; } d3d12_staging;
 
@@ -329,7 +323,7 @@ typedef struct d3d12_rays {
     ID3D12Resource *sizes, *sizes_landing; /* a uint64 a compactable mesh, on the card and where the CPU reads it */
     uint64_t sizes_list;         /* the last list that copied them, by its fence value */
     const uint64_t *sizes_mapped;
-    d3d12_slots size_slots;
+    fx_rhi__slots size_slots;
     d3d12_ray_mesh **built;      /* the compactable meshes this submit built */
     uint32_t built_count, built_capacity;
 } d3d12_rays;
@@ -388,7 +382,7 @@ typedef struct d3d12_device {
     UINT srv_step, sampler_step, rtv_step, dsv_step;
     D3D12_CPU_DESCRIPTOR_HANDLE srv_start, sampler_start, rtv_start, dsv_start, ring_srv_cpu, ring_sampler_cpu;
     D3D12_GPU_DESCRIPTOR_HANDLE ring_srv_gpu, ring_sampler_gpu;
-    d3d12_slots srv_slots, sampler_slots, rtv_slots, dsv_slots, storage_views;
+    fx_rhi__slots srv_slots, sampler_slots, rtv_slots, dsv_slots, storage_views;
     d3d12_spans bindless_textures, bindless_samplers;
     uint32_t ring_srv_used, ring_sampler_used;
 
@@ -472,8 +466,6 @@ fx_rhi_result fx_rhi__d3d12_staging(d3d12_device *d, uint64_t size, uint64_t ali
 fx_rhi_result fx_rhi__d3d12_mapped_upload(d3d12_device *d, uint64_t size, ID3D12Resource **out, uint8_t **mapped);
 fx_rhi_result fx_rhi__d3d12_committed_buffer(d3d12_device *d, D3D12_HEAP_TYPE heap, uint64_t size, D3D12_RESOURCE_FLAGS flags, D3D12_RESOURCE_STATES state,
                                              ID3D12Resource **out);
-bool fx_rhi__d3d12_take(d3d12_slots *slots, uint32_t *index);
-void fx_rhi__d3d12_give(d3d12_slots *slots, uint32_t index);
 bool fx_rhi__d3d12_compute_done(d3d12_device *d, uint64_t value);
 fx_rhi_result fx_rhi__d3d12_land(d3d12_device *d, uint64_t size);
 

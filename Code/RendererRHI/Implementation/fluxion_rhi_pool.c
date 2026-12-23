@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MIT OR Apache-2.0 */
-/* The handle pools, and the log a refusal or a compiler writes into. */
+/* The handle pools, the free places of something of a fixed size, and the
+ * log a refusal or a compiler writes into. */
 #include <stdarg.h>
 
 #include "fluxion_rhi_internal.h"
@@ -64,6 +65,20 @@ void *fx_rhi__pool_next(const fx_rhi__pool *pool, uint32_t *cursor) {
     *cursor = pool->count;
     return NULL;
 }
+
+bool fx_rhi__make_slots(fx_rhi__slots *slots, uint32_t first, uint32_t limit) {
+    slots->next = first, slots->limit = limit;
+    return (slots->free = malloc(limit * sizeof *slots->free)) != NULL;
+}
+
+bool fx_rhi__take(fx_rhi__slots *slots, uint32_t *index) {
+    if (slots->free_count) return *index = slots->free[--slots->free_count], true;
+    if (slots->next >= slots->limit) return false;
+    *index = slots->next++;
+    return true;
+}
+
+void fx_rhi__give(fx_rhi__slots *slots, uint32_t index) { slots->free[slots->free_count++] = index; }
 
 /* ---- The log ------------------------------------------------------------ */
 

@@ -100,7 +100,7 @@ void fx_rhi__d3d12_collect(d3d12_device *d) {
             continue;
         }
         if (d->graves[i].what) IUnknown_Release(d->graves[i].what);
-        else fx_rhi__d3d12_give(&d->storage_views, d->graves[i].view);
+        else fx_rhi__give(&d->storage_views, d->graves[i].view);
         d->graves[i] = d->graves[--d->grave_count];
     }
 }
@@ -109,7 +109,7 @@ void fx_rhi__d3d12_collect(d3d12_device *d) {
  * open list, which may use it too; at once where they already are. */
 static void lay_to_rest(d3d12_device *d, IUnknown *what, uint32_t view) {
     if (what) IUnknown_Release(what);
-    else fx_rhi__d3d12_give(&d->storage_views, view);
+    else fx_rhi__give(&d->storage_views, view);
 }
 
 static void bury(d3d12_device *d, IUnknown *what, uint32_t view) {
@@ -243,12 +243,3 @@ fx_rhi_result fx_rhi__d3d12_land(d3d12_device *d, uint64_t size) {
     d->landing = landing, d->landing_size = size;
     return FX_RHI_OK;
 }
-
-bool fx_rhi__d3d12_take(d3d12_slots *slots, uint32_t *index) {
-    if (slots->free_count) return *index = slots->free[--slots->free_count], true;
-    if (slots->next >= slots->limit) return false;
-    *index = slots->next++;
-    return true;
-}
-
-void fx_rhi__d3d12_give(d3d12_slots *slots, uint32_t index) { slots->free[slots->free_count++] = index; }

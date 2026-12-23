@@ -84,11 +84,6 @@ static ID3D12DescriptorHeap *make_heap(d3d12_device *d, D3D12_DESCRIPTOR_HEAP_TY
     return SUCCEEDED(ID3D12Device_CreateDescriptorHeap(d->device, &desc, &fx_rhi_iid_d3d12_heap, (void **)&heap)) ? heap : NULL;
 }
 
-static bool make_slots(d3d12_slots *s, uint32_t first, uint32_t limit) {
-    s->next = first, s->limit = limit;
-    return (s->free = malloc(limit * sizeof *s->free)) != NULL;
-}
-
 static D3D12_ROOT_PARAMETER table_of(const D3D12_DESCRIPTOR_RANGE *range) {
     return (D3D12_ROOT_PARAMETER){.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE, .DescriptorTable = {1, range}};
 }
@@ -177,9 +172,11 @@ static bool make_heaps(d3d12_device *d) {
     ID3D12Device_CreateSampler(d->device, &plain, d3d12_at(d->sampler_start, D3D12_PLAIN_SAMPLER, d->sampler_step));
     plain.MaxLOD = FLT_MAX;
     ID3D12Device_CreateSampler(d->device, &plain, d3d12_at(d->sampler_start, D3D12_MIP_SAMPLER, d->sampler_step));
-    return make_slots(&d->srv_slots, D3D12_FIRST_SRV, D3D12_SRV_DESCRIPTORS) && make_slots(&d->sampler_slots, D3D12_FIRST_SAMPLER, D3D12_SAMPLER_DESCRIPTORS) &&
-           make_slots(&d->rtv_slots, D3D12_FIRST_RTV, D3D12_RTV_DESCRIPTORS) && make_slots(&d->dsv_slots, D3D12_FIRST_DSV, D3D12_DSV_DESCRIPTORS) &&
-           make_slots(&d->storage_views, 0, D3D12_STORAGE_VIEWS);
+    return fx_rhi__make_slots(&d->srv_slots, D3D12_FIRST_SRV, D3D12_SRV_DESCRIPTORS) &&
+           fx_rhi__make_slots(&d->sampler_slots, D3D12_FIRST_SAMPLER, D3D12_SAMPLER_DESCRIPTORS) &&
+           fx_rhi__make_slots(&d->rtv_slots, D3D12_FIRST_RTV, D3D12_RTV_DESCRIPTORS) &&
+           fx_rhi__make_slots(&d->dsv_slots, D3D12_FIRST_DSV, D3D12_DSV_DESCRIPTORS) &&
+           fx_rhi__make_slots(&d->storage_views, 0, D3D12_STORAGE_VIEWS);
 }
 
 /* Best-effort: a queue that keeps no time is timed by nothing. */

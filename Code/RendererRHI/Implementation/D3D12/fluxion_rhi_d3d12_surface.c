@@ -24,7 +24,7 @@ static void let_go(d3d12_device *d, d3d12_surface *s) {
 static void release_surface(d3d12_device *d, d3d12_surface *s) {
     let_go(d, s);
     for (uint32_t i = 0; i < 2; i++)
-        if (s->rtv_index[i] >= 0) fx_rhi__d3d12_give(&d->rtv_slots, (uint32_t)s->rtv_index[i]);
+        if (s->rtv_index[i] >= 0) fx_rhi__give(&d->rtv_slots, (uint32_t)s->rtv_index[i]);
     D3D12_RELEASE(s->chain);
     free(s);
 }
@@ -40,7 +40,7 @@ fx_rhi_result fx_rhi__d3d12_create_surface(void *impl, const fx_rhi_surface_desc
     D3D12_RELEASE(chain);
     for (uint32_t i = 0; i < 2 && !r; i++) {
         uint32_t index;
-        if (!fx_rhi__d3d12_take(&d->rtv_slots, &index)) r = FX_RHI_OUT_OF_MEMORY;
+        if (!fx_rhi__take(&d->rtv_slots, &index)) r = FX_RHI_OUT_OF_MEMORY;
         else s->rtv_index[i] = (int32_t)index, s->rtvs[i] = d3d12_at(d->rtv_start, index, d->rtv_step);
     }
     if (!r) r = attach_back_buffers(d, s);
