@@ -31,12 +31,13 @@ static void set_rect(d3d12_device *d, LONG left, LONG top, LONG right, LONG bott
 }
 
 /* A pass's rates from its picture alone, whatever a vertex or mesh stage
- * says, and with none every pixel again. A picture's texel is what Direct3D
+ * says, and with none every pixel again. The combiners are said each time,
+ * as a list given none keeps those it has. A picture's texel is what Direct3D
  * reads, so nothing is converted. */
 static void set_shading_rate(d3d12_device *d, d3d12_texture *picture) {
-    static const D3D12_SHADING_RATE_COMBINER picture_decides[D3D12_RS_SET_SHADING_RATE_COMBINER_COUNT] = {D3D12_SHADING_RATE_COMBINER_PASSTHROUGH,
-                                                                                                          D3D12_SHADING_RATE_COMBINER_OVERRIDE};
-    ID3D12GraphicsCommandList5_RSSetShadingRate(d->list5, D3D12_SHADING_RATE_1X1, picture ? picture_decides : NULL);
+    D3D12_SHADING_RATE_COMBINER combiners[D3D12_RS_SET_SHADING_RATE_COMBINER_COUNT] = {
+        D3D12_SHADING_RATE_COMBINER_PASSTHROUGH, picture ? D3D12_SHADING_RATE_COMBINER_OVERRIDE : D3D12_SHADING_RATE_COMBINER_PASSTHROUGH};
+    ID3D12GraphicsCommandList5_RSSetShadingRate(d->list5, D3D12_SHADING_RATE_1X1, combiners);
     ID3D12GraphicsCommandList5_RSSetShadingRateImage(d->list5, picture ? picture->resource : NULL);
 }
 
