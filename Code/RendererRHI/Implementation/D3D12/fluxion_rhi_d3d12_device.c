@@ -345,6 +345,7 @@ static const fx_rhi_backend_vtable vtable = {
     .create_shader = fx_rhi__d3d12_create_shader,
     .destroy_shader = fx_rhi__d3d12_destroy_shader,
     .create_pipeline = fx_rhi__d3d12_create_pipeline,
+    .pipelines_on_any_thread = true,
     .destroy_pipeline = fx_rhi__d3d12_destroy_pipeline,
     .create_surface = fx_rhi__d3d12_create_surface,
     .destroy_surface = fx_rhi__d3d12_destroy_surface,

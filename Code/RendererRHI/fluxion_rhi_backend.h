@@ -209,6 +209,8 @@ typedef struct fx_rhi_backend_vtable {
     fx_rhi_result (*create_ray_scene)(void *impl, const fx_rhi_ray_scene_desc *desc, void **native);
     void (*destroy_ray_scene)(void *impl, void *native);
     void (*ray_scene_info)(void *impl, void *native, fx_rhi_ray_info *out);
+
+    bool pipelines_on_any_thread; /* create_pipeline may be called from any, while the device is used from its own */
 } fx_rhi_backend_vtable;
 
 struct fx_rhi_opener {

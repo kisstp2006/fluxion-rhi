@@ -400,7 +400,7 @@ typedef struct d3d12_device {
     bool has_cache;
     fx_rhi_shader_cache cache;
     uint8_t library_key[32];
-    uint32_t pipelines_unsaved, quiet_frames;
+    _Atomic uint32_t pipelines_unsaved, quiet_frames; /* a pipeline may be made on any thread */
 
     /* What readbacks land in, kept and grown: one at a time, as each waits. */
     ID3D12Resource *landing;

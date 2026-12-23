@@ -61,6 +61,10 @@ static partial class Program
             ColorFormats = [Format.Rgba8Unorm],
             Blend = BlendState.Alpha,
         });
+        PipelineSetup Setup(params Format[] formats) => new() { Shader = shader, Attributes = [new VertexAttribute(0, VertexFormat.Float2)], Buffers = [new VertexBufferLayout(8)], ColorFormats = formats };
+        Check(Fails(() => device.BeginPipeline(Setup())) == Result.InvalidArgument, "a pipeline that draws into nothing, refused as it is begun");
+        PipelineInMaking making = device.BeginPipeline(Setup(Format.Rgba8Unorm));
+        device.Destroy(making.Finish());
         GpuBuffer quad = device.CreateBuffer<float>(BufferKind.Vertex, [0, 0, 1, 0, 0, 1, 1, 1]);
         device.UpdateBuffer<float>(quad, 8, [2, 2]);
         Texture target = device.CreateTexture(new TextureDesc { Width = 8, Height = 8, Format = Format.Rgba8Unorm, Usage = Usage.RenderTarget | Usage.Sampled });

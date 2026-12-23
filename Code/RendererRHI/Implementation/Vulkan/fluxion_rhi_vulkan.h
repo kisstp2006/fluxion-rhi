@@ -381,7 +381,7 @@ typedef struct vkr_device {
     fx_rhi_shader_cache cache;
     bool has_cache;
     uint8_t cache_key[32];
-    uint32_t pipelines_unsaved, quiet_frames;
+    _Atomic uint32_t pipelines_unsaved, quiet_frames; /* a pipeline may be made on any thread */
 
     vkr_version landing;       /* readbacks land here, kept and grown */
     uint64_t landing_size;

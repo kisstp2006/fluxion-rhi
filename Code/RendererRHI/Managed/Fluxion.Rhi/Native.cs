@@ -101,6 +101,9 @@ internal static unsafe class Native
     [DllImport(Lib, ExactSpelling = true)] internal static extern Result fx_rhi_create_shader(void* device, ShaderDescNative* desc, Shader* out_);
     [DllImport(Lib, ExactSpelling = true)] internal static extern void fx_rhi_destroy_shader(void* device, Shader shader);
     [DllImport(Lib, ExactSpelling = true)] internal static extern Result fx_rhi_create_pipeline(void* device, PipelineDescNative* desc, Pipeline* out_);
+    [DllImport(Lib, ExactSpelling = true)] internal static extern Result fx_rhi_begin_pipeline(void* device, PipelineDescNative* desc, void** out_);
+    [DllImport(Lib, ExactSpelling = true)] internal static extern void fx_rhi_make_pipeline(void* work);
+    [DllImport(Lib, ExactSpelling = true)] internal static extern Result fx_rhi_finish_pipeline(void* device, void* work, Pipeline* out_);
     [DllImport(Lib, ExactSpelling = true)] internal static extern Result fx_rhi_create_compute_pipeline(void* device, ComputePipelineDescNative* desc, Pipeline* out_);
     [DllImport(Lib, ExactSpelling = true)] internal static extern void fx_rhi_destroy_pipeline(void* device, Pipeline pipeline);
     [DllImport(Lib, ExactSpelling = true)] internal static extern Result fx_rhi_create_bindless(void* device, BindlessDescNative* desc, Bindless* out_);

@@ -938,6 +938,20 @@ FX_RHI_API fx_rhi_result fx_rhi_create_pipeline(fx_rhi_device *device, const fx_
 FX_RHI_API fx_rhi_result fx_rhi_create_compute_pipeline(fx_rhi_device *device, const fx_rhi_compute_pipeline_desc *desc, fx_rhi_pipeline *out);
 FX_RHI_API void fx_rhi_destroy_pipeline(fx_rhi_device *device, fx_rhi_pipeline pipeline);
 
+/* A pipeline made beside the frames, where a driver takes tens of
+ * milliseconds for a large shader's. fx_rhi_begin_pipeline refuses what
+ * fx_rhi_create_pipeline does, and copies what it needs of the description;
+ * fx_rhi_make_pipeline then does the slow part, on any one thread, while the
+ * device is used on its own; fx_rhi_finish_pipeline, back on the device's
+ * thread and once that has returned, gives the pipeline or why there is none,
+ * and frees the work. Every work begun is finished, and before its shader is
+ * destroyed or the device closed. Direct3D 12 and Vulkan make it where they
+ * are asked to; the others already in fx_rhi_begin_pipeline. */
+typedef struct fx_rhi_pipeline_work fx_rhi_pipeline_work;
+FX_RHI_API fx_rhi_result fx_rhi_begin_pipeline(fx_rhi_device *device, const fx_rhi_pipeline_desc *desc, fx_rhi_pipeline_work **out);
+FX_RHI_API void fx_rhi_make_pipeline(fx_rhi_pipeline_work *work);
+FX_RHI_API fx_rhi_result fx_rhi_finish_pipeline(fx_rhi_device *device, fx_rhi_pipeline_work *work, fx_rhi_pipeline *out);
+
 FX_RHI_API fx_rhi_result fx_rhi_create_bindless(fx_rhi_device *device, const fx_rhi_bindless_desc *desc, fx_rhi_bindless *out);
 FX_RHI_API void fx_rhi_destroy_bindless(fx_rhi_device *device, fx_rhi_bindless table);
 /* Put a sampled texture (or none) at an index; a texture destroyed later

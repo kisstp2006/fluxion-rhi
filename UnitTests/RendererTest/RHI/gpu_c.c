@@ -158,8 +158,14 @@ static void a_draw_lands_where_the_viewport_says(fx_rhi_device *device) {
     FX_REQUIRE(fx_rhi_create_shader(device, &tint_stages, &shader) == FX_RHI_OK);
     fx_rhi_pipeline_desc pd = {.shader = shader, .attributes = &position_attribute, .attribute_count = 1, .buffers = &position_layout, .buffer_count = 1,
                                .uniform_blocks = tint_block, .uniform_block_count = 1, .color_formats = {FX_RHI_RGBA8_UNORM}};
-    fx_rhi_pipeline pipeline;
-    FX_REQUIRE(fx_rhi_create_pipeline(device, &pd, &pipeline) == FX_RHI_OK);
+    fx_rhi_pipeline pipeline, plain;
+    FX_REQUIRE(fx_rhi_create_pipeline(device, &pd, &plain) == FX_RHI_OK);
+    fx_rhi_destroy_pipeline(device, plain);
+    /* The same, in the steps another thread takes its part in. */
+    fx_rhi_pipeline_work *work;
+    FX_REQUIRE(fx_rhi_begin_pipeline(device, &pd, &work) == FX_RHI_OK);
+    fx_rhi_make_pipeline(work);
+    FX_REQUIRE(fx_rhi_finish_pipeline(device, work, &pipeline) == FX_RHI_OK);
     static const float corners[] = {9, 9, -1, -1, 3, -1, -1, 3}; /* one vertex not drawn, then one big triangle */
     static const float green[4] = {0, 1, 0, 1};
     static const uint16_t indices[] = {0, 1, 2};

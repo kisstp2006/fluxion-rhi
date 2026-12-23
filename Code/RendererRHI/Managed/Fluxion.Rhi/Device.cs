@@ -259,6 +259,31 @@ public sealed unsafe class Device : IDisposable
 
     public Pipeline CreatePipeline(PipelineSetup setup)
     {
+        Pipeline made;
+        Make(setup, &made, null);
+        return made;
+    }
+
+    /// <summary>A pipeline made on another thread while this one goes on, for a shader the driver takes long over;
+    /// <see cref="PipelineInMaking.Finish"/> gives it. Its shader stays until then. Where only the device's own thread makes
+    /// pipelines, on Direct3D 11 and OpenGL, it is made before this returns.</summary>
+    public PipelineInMaking BeginPipeline(PipelineSetup setup)
+    {
+        void* work;
+        Make(setup, null, &work);
+        return new PipelineInMaking(this, (nint)work);
+    }
+
+    internal Pipeline Finish(nint work)
+    {
+        Pipeline made;
+        Check(Interop.fx_rhi_finish_pipeline(Live, (void*)work, &made));
+        return made;
+    }
+
+    /// <summary>The pipeline, or where <paramref name="work"/> asks for that instead, the work of making it.</summary>
+    private void Make(PipelineSetup setup, Pipeline* made, void** work)
+    {
         if (setup.ColorFormats.Length > Rhi.MaxColorAttachments) throw new ArgumentException("more colour formats than attachments", nameof(setup));
         using var arena = new Utf8Arena();
         fixed (VertexAttribute* attributes = setup.Attributes)
@@ -275,9 +300,7 @@ public sealed unsafe class Device : IDisposable
                 DepthFormat = setup.DepthFormat, Samples = setup.Samples, Label = arena.Add(setup.Label),
             };
             setup.ColorFormats.CopyTo(desc.ColorFormats);
-            Pipeline out_;
-            Check(Interop.fx_rhi_create_pipeline(Live, &desc, &out_));
-            return out_;
+            Check(work == null ? Interop.fx_rhi_create_pipeline(Live, &desc, made) : Interop.fx_rhi_begin_pipeline(Live, &desc, work));
         }
     }
 

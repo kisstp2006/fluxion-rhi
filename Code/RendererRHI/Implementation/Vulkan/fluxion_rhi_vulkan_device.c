@@ -335,6 +335,7 @@ static const fx_rhi_backend_vtable vtable = {
     .create_shader = fx_rhi__vk_create_shader,
     .destroy_shader = fx_rhi__vk_destroy_shader,
     .create_pipeline = fx_rhi__vk_create_pipeline,
+    .pipelines_on_any_thread = true,
     .create_compute_pipeline = fx_rhi__vk_create_compute_pipeline,
     .destroy_pipeline = fx_rhi__vk_destroy_pipeline,
     .create_ray_mesh = fx_rhi__vk_create_ray_mesh,

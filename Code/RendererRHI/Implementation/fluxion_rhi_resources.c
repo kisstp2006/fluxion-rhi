@@ -403,11 +403,11 @@ void fx_rhi_destroy_shader(fx_rhi_device *device, fx_rhi_shader shader) {
     if (entry) device->vt->destroy_shader(device->impl, entry->native);
 }
 
-fx_rhi_result fx_rhi_create_pipeline(fx_rhi_device *device, const fx_rhi_pipeline_desc *in, fx_rhi_pipeline *out) {
-    out->bits = 0;
-    fx_rhi__shader_entry *shader = fx_rhi__pool_get(&device->shaders, in->shader.bits);
+/* A description looked over, its defaults filled in, and what is kept of its pipeline but the native one. */
+static fx_rhi_result check_pipeline(fx_rhi_device *device, fx_rhi_pipeline_desc *out, void **shader_native, fx_rhi_pipeline_entry *entry) {
+    fx_rhi_pipeline_desc desc = *out;
+    fx_rhi__shader_entry *shader = fx_rhi__pool_get(&device->shaders, desc.shader.bits);
     if (!shader) return FX_RHI_INVALID_HANDLE;
-    fx_rhi_pipeline_desc desc = *in;
     if (!desc.samples) desc.samples = 1;
     if (shader->stages & FX_RHI_STAGE_COMPUTE) return FX_RHI_REFUSE(device, "create_pipeline: a compute shader's pipeline is made by create_compute_pipeline");
     if (shader->stages & FX_RHI_STAGE_MESH) {
@@ -437,18 +437,97 @@ fx_rhi_result fx_rhi_create_pipeline(fx_rhi_device *device, const fx_rhi_pipelin
     if (desc.samples & (desc.samples - 1)) return FX_RHI_REFUSE(device, "create_pipeline: samples must be a power of two");
     if (desc.depth.compare == FX_RHI_COMPARE_DEFAULT) desc.depth.compare = FX_RHI_LESS;
 
-    fx_rhi__clear_log(device);
-    fx_rhi_pipeline_entry entry = {0};
-    fx_rhi_result r = device->vt->create_pipeline(device->impl, &desc, shader->native, &device->log, &entry.native);
+    memset(entry, 0, sizeof *entry);
+    entry->stages = shader->stages;
+    entry->topology = desc.topology;
+    entry->buffer_slots = slots;
+    entry->color_count = colors;
+    memcpy(entry->color_formats, desc.color_formats, sizeof entry->color_formats);
+    entry->depth_format = desc.depth_format;
+    entry->samples = desc.samples;
+    *shader_native = shader->native;
+    *out = desc;
+    return FX_RHI_OK;
+}
+
+fx_rhi_result fx_rhi_create_pipeline(fx_rhi_device *device, const fx_rhi_pipeline_desc *in, fx_rhi_pipeline *out) {
+    out->bits = 0;
+    fx_rhi_pipeline_desc desc = *in;
+    void *shader;
+    fx_rhi_pipeline_entry entry;
+    fx_rhi_result r = check_pipeline(device, &desc, &shader, &entry);
     if (r) return r;
-    entry.stages = shader->stages;
-    entry.topology = desc.topology;
-    entry.buffer_slots = slots;
-    entry.color_count = colors;
-    memcpy(entry.color_formats, desc.color_formats, sizeof entry.color_formats);
-    entry.depth_format = desc.depth_format;
-    entry.samples = desc.samples;
+    fx_rhi__clear_log(device);
+    if ((r = device->vt->create_pipeline(device->impl, &desc, shader, &device->log, &entry.native))) return r;
     return keep(device, &device->pipelines, &entry, device->vt->destroy_pipeline, &out->bits);
+}
+
+/* ---- Pipelines made on another thread ----------------------------------- */
+
+enum { WORK_LOG = 512 };
+
+/* What the backend reads is copied: the caller's is gone by then. */
+struct fx_rhi_pipeline_work {
+    const fx_rhi_backend_vtable *vt;
+    void *impl, *shader;
+    fx_rhi_pipeline_desc desc;
+    fx_rhi_vertex_attribute *attributes;
+    fx_rhi_vertex_buffer_layout *buffers;
+    fx_rhi_pipeline_entry entry;
+    fx_rhi_result result;
+    bool done;
+    fx_rhi_log log;
+    char log_text[WORK_LOG];
+};
+
+static void free_work(fx_rhi_pipeline_work *work) {
+    free(work->attributes);
+    free(work->buffers);
+    free(work);
+}
+
+static bool copy_array(void **out, const void *from, size_t count, size_t size) {
+    if (!count) return true;
+    if ((*out = malloc(count * size))) memcpy(*out, from, count * size);
+    return *out != NULL;
+}
+
+fx_rhi_result fx_rhi_begin_pipeline(fx_rhi_device *device, const fx_rhi_pipeline_desc *in, fx_rhi_pipeline_work **out) {
+    *out = NULL;
+    fx_rhi_pipeline_work *work = calloc(1, sizeof *work);
+    if (!work) return FX_RHI_OUT_OF_MEMORY;
+    work->vt = device->vt, work->impl = device->impl, work->desc = *in;
+    work->log = (fx_rhi_log){work->log_text, 0, sizeof work->log_text};
+    fx_rhi_result r = check_pipeline(device, &work->desc, &work->shader, &work->entry);
+    if (!r && !device->vt->pipelines_on_any_thread) fx_rhi_make_pipeline(work);
+    else if (!r) {
+        if (copy_array((void **)&work->attributes, in->attributes, in->attribute_count, sizeof *in->attributes) &&
+            copy_array((void **)&work->buffers, in->buffers, in->buffer_count, sizeof *in->buffers)) {
+            work->desc.attributes = work->attributes, work->desc.buffers = work->buffers;
+            work->desc.uniform_blocks = work->desc.textures = NULL, work->desc.label = NULL;
+            work->desc.uniform_block_count = work->desc.texture_count = 0;
+        } else r = FX_RHI_OUT_OF_MEMORY;
+    }
+    if (r) free_work(work);
+    else *out = work;
+    return r;
+}
+
+void fx_rhi_make_pipeline(fx_rhi_pipeline_work *work) {
+    if (work->done) return;
+    work->result = work->vt->create_pipeline(work->impl, &work->desc, work->shader, &work->log, &work->entry.native);
+    work->done = true;
+}
+
+fx_rhi_result fx_rhi_finish_pipeline(fx_rhi_device *device, fx_rhi_pipeline_work *work, fx_rhi_pipeline *out) {
+    out->bits = 0;
+    fx_rhi_make_pipeline(work);
+    fx_rhi__clear_log(device);
+    fx_rhi_result r = work->result;
+    if (r) fx_rhi_log_print(&device->log, "%s", work->log_text);
+    else r = keep(device, &device->pipelines, &work->entry, device->vt->destroy_pipeline, &out->bits);
+    free_work(work);
+    return r;
 }
 
 fx_rhi_result fx_rhi_create_compute_pipeline(fx_rhi_device *device, const fx_rhi_compute_pipeline_desc *desc, fx_rhi_pipeline *out) {

@@ -197,6 +197,57 @@ static unsafe partial class Program
         device.Destroy(texture);
     }
 
+    /// <summary>Pipelines made on other threads while this one submits, each drawn with once it is finished.</summary>
+    static void PipelinesAreMadeBesideTheFrames(Device device, CommandList list)
+    {
+        const int Made = 8;
+        if (!Has(device, Features.GraphicsStorage)) return;
+        Texture texture = Target(device);
+        GpuBuffer counter = Storage<uint>(device, [0, 0, 0, 0]);
+        GpuBuffer corners = device.CreateBuffer<float>(BufferKind.Vertex, [0, 0, 1, 0, 0, 1]);
+        Shader shader = device.CreateShader(new ShaderSources
+        {
+            HlslVertex = Hlsl("fullscreen-vertex"), HlslFragment = Hlsl("count-pixel"),
+            SpirvVertex = Spirv("fullscreen-vertex"), SpirvFragment = Spirv("count-pixel"),
+        });
+        var making = new PipelineInMaking[Made];
+        for (int at = 0; at < Made; at++)
+            making[at] = device.BeginPipeline(new PipelineSetup
+            {
+                Shader = shader, ColorFormats = [Format.Rgba8Unorm], Cull = at % 2 == 0 ? Cull.None : Cull.Back, Depth = new DepthState { Bias = at },
+                Attributes = [new VertexAttribute(0, VertexFormat.Float2)], Buffers = [new VertexBufferLayout(8)],
+            });
+        for (int frame = 0; frame < Made; frame++)
+        {
+            list.Clear();
+            list.BeginPass(PassDesc.To(texture));
+            list.EndPass();
+            device.Submit(list);
+        }
+        for (int at = 0; at < Made; at += 2)
+        {
+            Pipeline pipeline = making[at].Finish();
+            Check(making[at].IsReady, "a pipeline finished is made");
+            list.Clear();
+            list.Barrier(counter, Access.Storage);
+            list.BeginPass(PassDesc.To(texture));
+            list.SetPipeline(pipeline);
+            list.SetVertexBuffer(0, corners);
+            list.SetStorageBuffer(0, counter);
+            list.Draw(3);
+            list.EndPass();
+            list.Barrier(counter, Access.Read);
+            device.Submit(list);
+            Check(ReadWord(device, counter) == Side * Side * (uint)(at / 2 + 1), "a pipeline made beside the frames draws");
+            device.Destroy(pipeline);
+            device.Destroy(making[at + 1].Finish());
+        }
+        device.Destroy(shader);
+        device.Destroy(corners);
+        device.Destroy(counter);
+        device.Destroy(texture);
+    }
+
     // ---- Indirect ------------------------------------------------------------
 
     /// <summary>Six vertices a column, the columns one after another: a draw's first vertex picks its column.</summary>
@@ -760,6 +811,7 @@ static unsafe partial class Program
                 ADispatchFillsABuffer(device, list);
                 ADispatchWritesATexture(device, list);
                 ADrawWritesStorage(device, list);
+                PipelinesAreMadeBesideTheFrames(device, list);
                 IndirectCommandsReadTheirArguments(device, list);
                 MeshletsDraw(device, list);
                 ATablePicksByIndex(device, list);
