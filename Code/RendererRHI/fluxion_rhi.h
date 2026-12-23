@@ -48,10 +48,10 @@
  * pipelines and dispatches, storage buffers and textures, indirect and
  * multi-draw indirect draws, task and mesh pipelines, bindless tables, a
  * second queue for compute with fences, pipelines kept between runs, HDR
- * surfaces, and ray meshes and scenes for shaders to trace rays through. A
- * resource a shader writes is in STORAGE or READ, as the barriers recorded
- * say; the core checks every use against that, and the backends make the
- * barriers.
+ * surfaces, a picture that sets a pass's shading rate, and ray meshes and
+ * scenes for shaders to trace rays through. A resource a shader writes is in
+ * STORAGE or READ, as the barriers recorded say; the core checks every use
+ * against that, and the backends make the barriers.
  *
  * One thread: a device is used from the thread that opened it. */
 #ifndef FLUXION_RHI_H
@@ -75,7 +75,7 @@
 extern "C" {
 #endif
 
-#define FX_RHI_ABI_VERSION 6
+#define FX_RHI_ABI_VERSION 7
 #define FX_RHI_MAX_COLOR_ATTACHMENTS 8
 #define FX_RHI_MAX_VERTEX_BUFFERS 32
 #define FX_RHI_MAX_TEXTURE_SLOTS 16
@@ -178,6 +178,7 @@ typedef enum fx_rhi_format {
     FX_RHI_ASTC_6X6_UNORM_SRGB,
     FX_RHI_ASTC_8X8_UNORM,
     FX_RHI_ASTC_8X8_UNORM_SRGB,
+    FX_RHI_R8_UINT, /* read with Load or written by shaders; never filtered, blended or drawn into */
     FX_RHI_FORMAT_COUNT,
 } fx_rhi_format;
 
@@ -225,8 +226,10 @@ typedef struct fx_rhi_buffer_desc {
 typedef enum fx_rhi_dimension { FX_RHI_D2 = 0, FX_RHI_CUBE, FX_RHI_D3, FX_RHI_D2_ARRAY } fx_rhi_dimension;
 
 /* usage zero is FX_RHI_USAGE_SAMPLED. STORAGE: shaders write it, a level at a
- * time, where the format's support has FX_RHI_FORMAT_STORAGE. */
-enum { FX_RHI_USAGE_SAMPLED = 1, FX_RHI_USAGE_RENDER_TARGET = 2, FX_RHI_USAGE_STORAGE = 4 };
+ * time, where the format's support has FX_RHI_FORMAT_STORAGE. SHADING_RATE:
+ * a pass's fx_rhi_pass_desc.shading_rate, where the device has
+ * FX_RHI_FEATURE_SHADING_RATE; FX_RHI_R8_UINT, D2, one level, one sample. */
+enum { FX_RHI_USAGE_SAMPLED = 1, FX_RHI_USAGE_RENDER_TARGET = 2, FX_RHI_USAGE_STORAGE = 4, FX_RHI_USAGE_SHADING_RATE = 8 };
 
 typedef struct fx_rhi_texture_desc {
     fx_rhi_dimension dimension;
@@ -547,10 +550,35 @@ typedef struct fx_rhi_depth_attachment {
     uint8_t clear_stencil;
 } fx_rhi_depth_attachment;
 
+/* How many pixels, width by height, one run of the fragment shader colours:
+ * a texel of a shading rate picture, for the tile of limits.shading_rate_tile
+ * pixels a side it lies over. Two bits of the height's power of two, then two
+ * of the width's, which is what the APIs read too, so nothing is converted
+ * and a shader may write it. limits.shading_rates has the rates there are; a
+ * texel of any other value shades as the driver likes. */
+typedef enum fx_rhi_shading_rate {
+    FX_RHI_SHADE_1X1 = 0,
+    FX_RHI_SHADE_1X2 = 1,
+    FX_RHI_SHADE_2X1 = 4,
+    FX_RHI_SHADE_2X2 = 5,
+    FX_RHI_SHADE_2X4 = 6,
+    FX_RHI_SHADE_4X2 = 9,
+    FX_RHI_SHADE_4X4 = 10,
+} fx_rhi_shading_rate;
+
 typedef struct fx_rhi_pass_desc {
     uint32_t color_count;
     fx_rhi_color_attachment colors[FX_RHI_MAX_COLOR_ATTACHMENTS];
     fx_rhi_depth_attachment depth;
+    /* None: every pixel is shaded. Otherwise an FX_RHI_USAGE_SHADING_RATE
+     * texture, in READ, with a texel for every tile of the target; it alone
+     * sets the rate of the pass's draws, and only of this pass's. Depth and
+     * coverage stay a pixel's (a sample's) own; a multisampled target may be
+     * shaded finer than the picture says, and its depth differ in the last
+     * bits from that of a pass with none. A discard throws away all the pixels
+     * its run of the shader colours, and a depth the shader writes is either
+     * all of theirs or turns the coarse rates off, as the card has it. */
+    fx_rhi_texture shading_rate;
 } fx_rhi_pass_desc;
 
 static inline fx_rhi_color_attachment fx_rhi_color_to_texture(fx_rhi_texture texture) {
@@ -701,6 +729,8 @@ typedef struct fx_rhi_limits {
     uint32_t max_storage_buffers, max_storage_textures; /* slots, in compute and, with GRAPHICS_STORAGE, drawing */
     uint32_t max_dispatch;                              /* workgroups along each axis of a dispatch or mesh draw */
     uint32_t max_bindless_textures, max_bindless_samplers;
+    uint32_t shading_rate_tile; /* the side, in pixels, of what one texel of a shading rate picture covers; 0 without SHADING_RATE */
+    uint32_t shading_rates;     /* bit 1 << fx_rhi_shading_rate for each rate the device has */
 } fx_rhi_limits;
 
 enum {
@@ -733,6 +763,9 @@ enum {
     FX_RHI_FEATURE_RAY_STRUCTURES = 32768,
     /* ...and traced from compute and fragment shaders. */
     FX_RHI_FEATURE_RAY_QUERIES = 65536,
+    /* fx_rhi_pass_desc.shading_rate: Direct3D 12 with variable shading rate
+     * tier 2. */
+    FX_RHI_FEATURE_SHADING_RATE = 131072,
 };
 
 typedef struct fx_rhi_caps {

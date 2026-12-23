@@ -65,6 +65,7 @@
 static const GUID fx_rhi_iid_d3d12_resource = {0x696442be, 0xa72e, 0x4059, {0xbc, 0x79, 0x5b, 0x5c, 0x98, 0x04, 0x0f, 0xad}};
 static const GUID fx_rhi_iid_d3d12_allocator = {0x6102dee4, 0xaf59, 0x4b09, {0xb9, 0x99, 0xb4, 0x4d, 0x73, 0xf0, 0x9b, 0x24}};
 static const GUID fx_rhi_iid_d3d12_list = {0x5b160d0f, 0xac1b, 0x4185, {0x8b, 0xa8, 0xb3, 0xae, 0x42, 0xa5, 0xa4, 0x55}};
+static const GUID fx_rhi_iid_d3d12_list5 = {0x55050859, 0x4024, 0x474c, {0x87, 0xf5, 0x64, 0x72, 0xea, 0xee, 0x44, 0xea}};
 static const GUID fx_rhi_iid_d3d12_list6 = {0xc3827890, 0xe548, 0x4cfa, {0x96, 0xcf, 0x56, 0x89, 0xa9, 0x37, 0x0f, 0x80}};
 static const GUID fx_rhi_iid_d3d12_fence = {0x0a753dcf, 0xc4d8, 0x4b91, {0xad, 0xf6, 0xbe, 0x5a, 0x60, 0xd9, 0x5a, 0x76}};
 static const GUID fx_rhi_iid_d3d12_root_signature = {0xc54a6b66, 0x72df, 0x4ee8, {0x8b, 0xe5, 0xa9, 0x46, 0xa1, 0x42, 0x92, 0x14}};
@@ -244,7 +245,8 @@ typedef struct d3d12_target {
     bool has_dsv;
     D3D12_CPU_DESCRIPTOR_HANDLE dsv;
     d3d12_texture *depth;
-    D3D12_RESOURCE_STATES states[FX_RHI_MAX_COLOR_ATTACHMENTS], depth_state; /* where each texture was before, and goes back to */
+    d3d12_texture *rate; /* its shading rate picture, or NULL */
+    D3D12_RESOURCE_STATES states[FX_RHI_MAX_COLOR_ATTACHMENTS], depth_state, rate_state; /* where each texture was before, and goes back to */
     uint32_t width, height;
 } d3d12_target;
 
@@ -355,7 +357,9 @@ typedef struct d3d12_device {
     ID3D12CommandQueue *queue;
     ID3D12GraphicsCommandList *list; /* the compute queue's while one of its submits is recorded */
     ID3D12GraphicsCommandList *graphics_list;
+    ID3D12GraphicsCommandList5 *list5; /* the graphics list's, where a picture sets the shading rate */
     ID3D12GraphicsCommandList6 *list6; /* the graphics list's, where there are mesh shaders */
+    uint32_t rate_tile, rates;         /* the caps' shading_rate_tile and shading_rates */
     d3d12_slot slots[D3D12_SLOTS];
     uint32_t at;
     ID3D12Fence *fence;

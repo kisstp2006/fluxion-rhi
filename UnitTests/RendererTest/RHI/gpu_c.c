@@ -11,12 +11,11 @@
 #include "fluxion_rhi.h"
 #include "fluxion_test.h"
 #include "fluxion_vulkan.h"
+#include "rhi_d3d12_messages.h"
 #include "rhi_gl_window.h"
 
 #if defined(_WIN32)
-# define COBJMACROS
 # include <d3d11.h>
-# include "d3d12_messages.h"
 #endif
 
 enum {

@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // The C3 module beyond drawing, on each Direct3D and Vulkan card this machine
 // has: dispatches and storage, indirect and mesh draws, bindless tables, the
-// compute queue, the pipeline cache and HDR surfaces, each read back where the
-// caps say the device has it and refused where they say it has not. The
-// shaders are the files in Data/Base/Shaders/Tests. Run with
+// compute queue, shading rates from a picture, the pipeline cache and HDR
+// surfaces, each read back where the caps say the device has it and refused
+// where they say it has not. The shaders are the files in
+// Data/Base/Shaders/Tests. Run with
 // `zig build test-c3 -Dc3c=<path>`.
 module fluxion::rhi::compute_tests;
 import fluxion::rhi;
@@ -717,11 +718,59 @@ fn void rays_meet_a_triangle_on_the_software_device() @test
 	device.destroy_ray_mesh(mesh);
 }
 
+// ---- Shading rates -------------------------------------------------------------
+
+// count-pixel runs once for four pixels under a picture of 2x2, and for each in the pass after, which names none.
+fn void a_picture_sets_the_shading_rate(rhi::Device device)
+{
+	const uint MOST_TILES = SIDE / 8;
+	uint tile = device.caps().limits.shading_rate_tile;
+	rhi::TextureDesc desc = { .width = 1, .height = 1, .format = rhi::Format.R8_UINT, .usage = rhi::Usage.SHADING_RATE };
+	if (!has(device, rhi::Feature.SHADING_RATE))
+	{
+		assert(tile == 0 && @catch(device.create_texture(&desc)) == rhi::UNSUPPORTED);
+		return;
+	}
+	assert(device.caps().limits.shading_rates & 1 << rhi::ShadingRate.SHADE_2X2);
+	char[MOST_TILES * MOST_TILES] rates;
+	foreach (&rate : rates) *rate = rhi::ShadingRate.SHADE_2X2;
+	desc.width = desc.height = (SIDE + tile - 1) / tile;
+	assert(desc.width <= MOST_TILES);
+	desc.data = &rates;
+	desc.data_size = (usz)desc.width * desc.height;
+	rhi::Texture picture = device.create_texture(&desc)!!;
+	defer device.destroy_texture(picture);
+	rhi::Texture texture = target(device);
+	defer device.destroy_texture(texture);
+	rhi::Pipeline count = draw_pipeline(device, &&(rhi::ShaderDesc){
+		.hlsl = { .vertex = (ZString)&FULLSCREEN_VERTEX_HLSL, .fragment = (ZString)&COUNT_PIXEL_HLSL } });
+	defer device.destroy_pipeline(count);
+	uint zero;
+	rhi::Buffer coarse = storage(device, uint::size, data: &zero);
+	defer device.destroy_buffer(coarse);
+	rhi::Buffer fine = storage(device, uint::size, data: &zero);
+	defer device.destroy_buffer(fine);
+	rhi::PassDesc plain = rhi::pass_to_texture(texture);
+	rhi::PassDesc rated = plain;
+	rated.shading_rate = picture;
+	device.begin();
+	device.record(&&(rhi::Command[*]){
+		rhi::barrier_buffer(coarse, rhi::Access.STORAGE), rhi::barrier_buffer(fine, rhi::Access.STORAGE),
+		rhi::begin_pass(&rated), rhi::set_pipeline(count), rhi::set_storage_buffer(0, coarse), rhi::draw(3), rhi::end_pass(),
+		rhi::begin_pass(&plain), rhi::set_pipeline(count), rhi::set_storage_buffer(0, fine), rhi::draw(3), rhi::end_pass(),
+		rhi::barrier_buffer(coarse, rhi::Access.READ), rhi::barrier_buffer(fine, rhi::Access.READ),
+	});
+	device.submit()!!;
+	assert(read_word(device, coarse) == SIDE * SIDE / 4);
+	assert(read_word(device, fine) == SIDE * SIDE);
+}
+
 // ---- Each card ---------------------------------------------------------------
 
 fn void beyond_drawing_on_each_card() @test
 {
-	String[*] names = { "compute", "graphics-storage", "indirect", "indirect-count", "mesh", "bindless", "async-compute", "pipeline-cache", "hdr" };
+	String[*] names = { "compute", "graphics-storage", "indirect", "indirect-count", "mesh", "bindless", "async-compute", "pipeline-cache", "hdr",
+	                    "upscale", "shading-rate" };
 	foreach (backend : (rhi::Backend[*]){ rhi::Backend.D3D11, rhi::Backend.D3D12, rhi::Backend.VULKAN })
 	{
 		foreach (adapter : (rhi::Adapter[*]){ rhi::Adapter.HIGH_PERFORMANCE, rhi::Adapter.LOW_POWER })
@@ -745,6 +794,7 @@ fn void beyond_drawing_on_each_card() @test
 			meshlets_draw(device);
 			a_table_picks_by_index(device);
 			the_compute_queue_runs_beside(device);
+			a_picture_sets_the_shading_rate(device);
 			a_surface_changes_colour_space(device);
 			bool caches = has(device, rhi::Feature.PIPELINE_CACHE);
 			device.close();

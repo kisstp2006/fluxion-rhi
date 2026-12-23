@@ -97,7 +97,8 @@ static void the_caps_are_the_contexts_and_what_the_binding_lacks(void) {
     fx_rhi_format_support depth = caps->formats[FX_RHI_DEPTH32_FLOAT];
     FX_CHECK(flags(depth, FX_RHI_FORMAT_SAMPLED | FX_RHI_FORMAT_FILTERABLE | FX_RHI_FORMAT_RENDER_TARGET));
     FX_CHECK(!(depth.dimensions >> FX_RHI_D3 & 1) && depth.dimensions >> FX_RHI_D2_ARRAY & 1);
-    /* No extension switched on: no compressed format. */
+    /* No extension switched on: no compressed format; no whole numbers at all. */
+    FX_CHECK(caps->formats[FX_RHI_R8_UINT].flags == 0 && caps->formats[FX_RHI_R8_UINT].dimensions == 0);
     FX_CHECK(caps->formats[FX_RHI_BC1_RGBA_UNORM].flags == 0 && caps->formats[FX_RHI_ASTC_4X4_UNORM].flags == 0);
     fx_rhi_device_close(device);
 }

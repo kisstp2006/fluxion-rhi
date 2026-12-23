@@ -15,7 +15,7 @@
 #include "fluxion_rhi.h"
 #include "fluxion_test.h"
 #if defined(_WIN32)
-# include "d3d12_messages.h"
+# include "rhi_d3d12_messages.h"
 #endif
 
 static const unsigned char ray_query_dxil[] = {

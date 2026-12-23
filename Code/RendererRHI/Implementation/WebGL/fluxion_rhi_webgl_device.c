@@ -100,6 +100,7 @@ static void compute_caps(webgl_device *wgl, const fx_webgl_context *ctx) {
     for (int f = 1; f < FX_RHI_FORMAT_COUNT; f++) {
         fx_rhi_format format = (fx_rhi_format)f;
         const fx_rhi_gl_format *n = fx_rhi_gl_format_of(format);
+        if (!n) continue;
         const char *extension = fx_rhi__webgl_extension_of(format);
         bool on = extension && fx_webgl_extension(extension);
         bool draws = !extension && texture && fbo && renders(format, n, texture);

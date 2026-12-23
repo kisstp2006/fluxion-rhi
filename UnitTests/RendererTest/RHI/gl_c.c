@@ -27,14 +27,14 @@ static bool has(fx_rhi_format_support s, uint8_t flag) { return (s.flags & flag)
 static bool shape(fx_rhi_format_support s, fx_rhi_dimension d) { return s.dimensions >> d & 1; }
 
 static void every_format_has_a_row_gl_can_be_given(void) {
-    for (int f = 1; f < FX_RHI_FORMAT_COUNT; f++) {
+    for (int f = 1; f < FX_RHI_R8_UINT; f++) {
         const fx_rhi_gl_format *row = fx_rhi_gl_format_of((fx_rhi_format)f);
         FX_REQUIRE(row && row->internal);
         if (fx_rhi_format_is_compressed((fx_rhi_format)f)) FX_CHECK(row->format == 0 && row->kind == 0);
         else FX_CHECK(row->format && row->kind);
         if (row->swap_rb) FX_CHECK(fx_rhi_format_describe((fx_rhi_format)f)->block_bytes == 4);
     }
-    FX_CHECK(fx_rhi_gl_format_of(FX_RHI_FORMAT_NONE) == NULL);
+    FX_CHECK(fx_rhi_gl_format_of(FX_RHI_FORMAT_NONE) == NULL && fx_rhi_gl_format_of(FX_RHI_R8_UINT) == NULL);
     /* The two BGRA formats are stored as their RGBA twin. */
     FX_CHECK(fx_rhi_gl_format_of(FX_RHI_BGRA8_UNORM)->swap_rb);
     FX_CHECK(fx_rhi_gl_format_of(FX_RHI_BGRA8_UNORM)->internal == fx_rhi_gl_format_of(FX_RHI_RGBA8_UNORM)->internal);
@@ -327,8 +327,9 @@ static void caps_hold_together(void) {
     for (int f = 1; f < FX_RHI_FORMAT_COUNT; f++) {
         fx_rhi_format_support s = caps->formats[f];
         const fx_rhi_format_info *info = fx_rhi_format_describe((fx_rhi_format)f);
-        /* With those three and a 4.6 core every format is here. */
-        FX_CHECK(sampled(s));
+        /* With those three and a 4.6 core every format is here but the one GL is not given. */
+        FX_CHECK(sampled(s) == (f != FX_RHI_R8_UINT));
+        if (!sampled(s)) continue;
         if (has(s, FX_RHI_FORMAT_BLENDABLE | FX_RHI_FORMAT_GENERATE_MIPS)) FX_CHECK(has(s, FX_RHI_FORMAT_RENDER_TARGET));
         if (fx_rhi_format_is_compressed((fx_rhi_format)f)) FX_CHECK(!has(s, FX_RHI_FORMAT_RENDER_TARGET));
         if (info->depth) FX_CHECK(!has(s, FX_RHI_FORMAT_BLENDABLE | FX_RHI_FORMAT_GENERATE_MIPS));

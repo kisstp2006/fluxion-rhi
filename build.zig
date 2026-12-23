@@ -194,6 +194,7 @@ pub fn build(b: *std.Build) void {
     // alone; test-gpu runs them on each card too.
     const rays_mod = b.createModule(.{ .target = target, .optimize = optimize, .link_libc = true });
     includes(b, rays_mod, own);
+    rays_mod.addIncludePath(b.path("Tools/Common"));
     rays_mod.addCSourceFile(.{ .file = b.path(test_dir ++ "rays_c.c"), .flags = embed_flags });
     rays_mod.linkLibrary(static);
     const rays_test = b.addExecutable(.{ .name = "fluxion-rhi-rays-tests", .root_module = rays_mod });

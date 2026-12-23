@@ -35,11 +35,23 @@ static void set_rect(d3d12_device *d, LONG left, LONG top, LONG right, LONG bott
     ID3D12GraphicsCommandList_RSSetScissorRects(d->list, 1, &d->scissor);
 }
 
+/* A pass's rates from its picture alone, whatever a vertex or mesh stage
+ * says, and with none every pixel again. The combiners are said each time,
+ * as a list given none keeps those it has. A picture's texel is what Direct3D
+ * reads, so nothing is converted. */
+static void set_shading_rate(d3d12_device *d, d3d12_texture *picture) {
+    D3D12_SHADING_RATE_COMBINER combiners[D3D12_RS_SET_SHADING_RATE_COMBINER_COUNT] = {
+        D3D12_SHADING_RATE_COMBINER_PASSTHROUGH, picture ? D3D12_SHADING_RATE_COMBINER_OVERRIDE : D3D12_SHADING_RATE_COMBINER_PASSTHROUGH};
+    ID3D12GraphicsCommandList5_RSSetShadingRate(d->list5, D3D12_SHADING_RATE_1X1, combiners);
+    ID3D12GraphicsCommandList5_RSSetShadingRateImage(d->list5, picture ? picture->resource : NULL);
+}
+
 static void bind_target(d3d12_device *d) {
     const d3d12_target *tg = &d->target;
     ID3D12GraphicsCommandList_OMSetRenderTargets(d->list, tg->count, tg->count ? tg->rtvs : NULL, FALSE, tg->has_dsv ? &tg->dsv : NULL);
     ID3D12GraphicsCommandList_RSSetViewports(d->list, 1, &d->viewport);
     ID3D12GraphicsCommandList_RSSetScissorRects(d->list, 1, &d->scissor);
+    if (tg->rate) set_shading_rate(d, tg->rate);
 }
 
 static void bindless_tables(d3d12_device *d, uint32_t side, const d3d12_bindless *t) {
@@ -273,6 +285,12 @@ static fx_rhi_result begin_pass(d3d12_device *d, fx_rhi_device *device, const fx
         if (!tg->width) tg->width = fx_rhi_mip_extent(t->width, depth->mip_level), tg->height = fx_rhi_mip_extent(t->height, depth->mip_level);
     }
     if (!tg->width) return FX_RHI_INVALID_ARGUMENT;
+    if (pass->shading_rate.bits) {
+        tg->rate = texture_native(device, pass->shading_rate);
+        tg->rate_state = tg->rate->state;
+        /* The pass's draws may sample it too. */
+        fx_rhi__d3d12_transition(d, tg->rate, D3D12_SAMPLED | D3D12_RESOURCE_STATE_SHADING_RATE_SOURCE);
+    }
     d->viewport = (D3D12_VIEWPORT){0, 0, (float)tg->width, (float)tg->height, 0, 1};
     d->scissor = (D3D12_RECT){0, 0, (LONG)tg->width, (LONG)tg->height};
     bind_target(d);
@@ -308,6 +326,10 @@ void fx_rhi__d3d12_end_target(d3d12_device *d) {
         else fx_rhi__d3d12_barrier(d, tg->resources[i], D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT);
     }
     if (tg->depth) fx_rhi__d3d12_transition(d, tg->depth, tg->depth_state);
+    if (tg->rate) {
+        set_shading_rate(d, NULL);
+        fx_rhi__d3d12_transition(d, tg->rate, tg->rate_state);
+    }
     memset(tg, 0, sizeof *tg);
     d->in_pass = false;
 }
