@@ -296,7 +296,7 @@ typedef struct d3d12_structure {
     uint64_t full;               /* what a build of its shape needs */
     uint64_t build_scratch, refit_scratch;
     D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS flags;
-    uint64_t written;            /* the run of builds, d3d12_rays' run, that wrote it last */
+    uint64_t written;            /* the run of builds, d3d12_rays' run, that wrote it last; 0: its memory holds nothing */
 } d3d12_structure;
 
 typedef struct d3d12_ray_mesh {
@@ -325,6 +325,7 @@ typedef struct d3d12_rays {
     bool wrote, read;
     uint64_t run;                /* the builds since the last barrier, numbered from 1 */
     ID3D12Resource *sizes, *sizes_landing; /* a uint64 a compactable mesh, on the card and where the CPU reads it */
+    uint64_t sizes_list;         /* the last list that copied them, by its fence value */
     const uint64_t *sizes_mapped;
     d3d12_slots size_slots;
     d3d12_ray_mesh **built;      /* the compactable meshes this submit built */

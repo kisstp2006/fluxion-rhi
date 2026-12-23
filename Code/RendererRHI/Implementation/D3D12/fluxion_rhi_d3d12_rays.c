@@ -74,7 +74,7 @@ static void wrote(d3d12_device *d, d3d12_structure *s) {
 static fx_rhi_result scratch(d3d12_device *d, uint64_t size, D3D12_GPU_VIRTUAL_ADDRESS *out) {
     d3d12_rays *rays = &d->rays;
     size = (size + SCRATCH_ALIGNMENT - 1) / SCRATCH_ALIGNMENT * SCRATCH_ALIGNMENT;
-    if (size > rays->scratch_size) {
+    if (size > rays->scratch_size || !rays->scratch) { /* a refit may need none, and still wants an address */
         bool own = size > SCRATCH_MOST;
         uint64_t grown = SCRATCH_LEAST;
         while (grown < size) grown *= 2;
@@ -101,7 +101,7 @@ static fx_rhi_result structure_memory(d3d12_device *d, uint64_t bytes, d3d12_str
                                                      D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE, &made);
     if (r) return r;
     fx_rhi__d3d12_bury(d, s->resource);
-    s->resource = made, s->address = ID3D12Resource_GetGPUVirtualAddress(made), s->bytes = bytes;
+    s->resource = made, s->address = ID3D12Resource_GetGPUVirtualAddress(made), s->bytes = bytes, s->written = 0;
     return FX_RHI_OK;
 }
 
@@ -232,9 +232,11 @@ static fx_rhi_result remember_built(d3d12_rays *rays, d3d12_ray_mesh *m) {
 }
 
 /* From nothing, a mesh compacted before has its full size again; refitted, in
- * place. A refit leaves the size a compaction needs as it was. */
+ * place. A refit leaves the size a compaction needs as it was. Memory left
+ * empty by a build that failed after it was made holds nothing to refit: it
+ * is built. */
 fx_rhi_result fx_rhi__d3d12_build_ray_mesh(d3d12_device *d, d3d12_ray_mesh *m, d3d12_buffer *vertices, d3d12_buffer *indices, const fx_rhi_command *c) {
-    bool refit = c->slot == FX_RHI_RAY_REFIT;
+    bool refit = c->slot == FX_RHI_RAY_REFIT && m->structure.written;
     fx_rhi_result r = FX_RHI_OK;
     if (!refit && m->structure.bytes < m->structure.full) r = structure_memory(d, m->structure.full, &m->structure);
     if (!r && !refit && m->compactable) m->size_told = m->compacted = 0, m->moved = false, r = remember_built(&d->rays, m);
@@ -266,11 +268,15 @@ fx_rhi_result fx_rhi__d3d12_compact_ray_mesh(d3d12_device *d, d3d12_ray_mesh *m)
 
 /* The sizes the meshes this submit built could have, worked out on the GPU
  * and copied where the CPU reads them once the list is done. The sizes'
- * buffer is written from COMMON, or where the copy before left it. */
+ * buffer is where this list's last copy left it, or else COMMON, as every
+ * buffer is once its list is done. */
 fx_rhi_result fx_rhi__d3d12_ask_sizes(d3d12_device *d) {
     d3d12_rays *rays = &d->rays;
     if (!rays->built_count) return FX_RHI_OK;
     if (rays->wrote) settle(d);
+    uint64_t list = d3d12_next(d, D3D12_GRAPHICS);
+    D3D12_RESOURCE_STATES from = rays->sizes_list == list ? D3D12_RESOURCE_STATE_COPY_SOURCE : D3D12_RESOURCE_STATE_COMMON;
+    fx_rhi__d3d12_barrier(d, rays->sizes, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, from, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     D3D12_GPU_VIRTUAL_ADDRESS sizes = ID3D12Resource_GetGPUVirtualAddress(rays->sizes);
     for (uint32_t i = 0; i < rays->built_count; i++) {
         const d3d12_ray_mesh *m = rays->built[i];
@@ -284,9 +290,9 @@ fx_rhi_result fx_rhi__d3d12_ask_sizes(d3d12_device *d) {
         d3d12_ray_mesh *m = rays->built[i];
         uint64_t at = m->size_index * sizeof(uint64_t);
         ID3D12GraphicsCommandList_CopyBufferRegion(d->list, rays->sizes_landing, at, rays->sizes, at, sizeof(uint64_t));
-        m->size_told = d3d12_next(d, D3D12_GRAPHICS);
+        m->size_told = list;
     }
-    fx_rhi__d3d12_barrier(d, rays->sizes, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    rays->sizes_list = list;
     rays->built_count = 0;
     return FX_RHI_OK;
 }
