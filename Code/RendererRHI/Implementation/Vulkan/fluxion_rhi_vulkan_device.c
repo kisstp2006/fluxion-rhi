@@ -569,6 +569,7 @@ static void choose_features(vkr_device *d, const vkr_candidate *c, vkr_enabled *
             .textureCompressionASTC_LDR = has->textureCompressionASTC_LDR,
             .fragmentStoresAndAtomics = has->fragmentStoresAndAtomics,
             .vertexPipelineStoresAndAtomics = has->vertexPipelineStoresAndAtomics,
+            .shaderStorageImageExtendedFormats = has->shaderStorageImageExtendedFormats, /* AMD's upscaler stores into them */
             .shaderStorageImageReadWithoutFormat = has->shaderStorageImageReadWithoutFormat,
             .shaderStorageImageWriteWithoutFormat = has->shaderStorageImageWriteWithoutFormat,
             .shaderInt16 = has->shaderInt16,

@@ -32,10 +32,20 @@ typedef struct fx_rhi__ffx_image {
 
 enum { FX_RHI__FFX_COLOR = 0, FX_RHI__FFX_DEPTH, FX_RHI__FFX_MOTION, FX_RHI__FFX_OUTPUT, FX_RHI__FFX_IMAGES };
 
-/* An output's frames before: the library's context, and what it was made for. */
+/* How many upscales of one history the library bears unfinished, the one
+ * being recorded among them. It never waits: on Vulkan, recording one lets go
+ * of the views the third before it reads, and a little later writes over the
+ * descriptors and constants of older ones. */
+enum { FX_RHI__FFX_AHEAD = 3 };
+
+/* An output's frames before: the library's context, what it was made for,
+ * and the serials of the recordings its last upscales went into, which a
+ * backend that batches submits keeps here, the oldest of them next. */
 typedef struct fx_rhi__ffx_history {
     void *context;
     uint32_t flags, render_width, render_height, output_width, output_height;
+    uint64_t serials[FX_RHI__FFX_AHEAD];
+    uint32_t next;
 } fx_rhi__ffx_history;
 
 /* The library for the API, or NULL where it is not beside this module, lacks

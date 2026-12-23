@@ -236,7 +236,8 @@ static fx_rhi_result history_for(fx_rhi__ffx *ffx, const fx_rhi__ffx_device *dev
         h->context = NULL;
         return FX_RHI_FAILED;
     }
-    *h = (fx_rhi__ffx_history){h->context, flags, render_width, render_height, output_width, output_height};
+    *h = (fx_rhi__ffx_history){.context = h->context, .flags = flags, .render_width = render_width, .render_height = render_height,
+                                .output_width = output_width, .output_height = output_height};
     *made = true;
     return FX_RHI_OK;
 }

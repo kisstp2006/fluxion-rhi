@@ -463,6 +463,16 @@ static void barrier(vkr_device *d, fx_rhi_device *device, const fx_rhi_command *
 
 /* ---- Upscaling ---------------------------------------------------------- */
 
+/* Room for one more upscale of a history: each in a recording of its own,
+ * so the GPU has the ones before while this one is recorded, and the oldest
+ * the library still bears unfinished waited for. */
+static fx_rhi_result keep_near(vkr_device *d, const fx_rhi__ffx_history *h) {
+    if (!h) return FX_RHI_OK;
+    uint64_t latest = h->serials[(h->next + FX_RHI__FFX_AHEAD - 1) % FX_RHI__FFX_AHEAD];
+    fx_rhi_result r = latest == vkr_serial(d) ? restart(d) : FX_RHI_OK;
+    return r ? r : fx_rhi__vk_wait_for(d, h->serials[h->next]);
+}
+
 /* AMD's library records into the open recording with pipelines and sets of
  * its own, colour, depth and motion where shaders read them and the output
  * in the general layout, as they wait; it leaves them there again. What was
@@ -482,6 +492,8 @@ static fx_rhi_result upscale(vkr_device *d, fx_rhi_device *device, const fx_rhi_
         images[i] = (fx_rhi__ffx_image){(void *)t->image, t->format, t->width, t->height};
     }
     vkr_texture *output = textures[FX_RHI__FFX_OUTPUT];
+    fx_rhi_result r = keep_near(d, output->history);
+    if (r) return r;
     if (!fx_rhi__ffx_fits(output->history, u, images)) {
         fx_rhi__vk_wait_idle(d);
         fx_rhi__ffx_forget(d->upscaler, output->history);
@@ -491,7 +503,12 @@ static fx_rhi_result upscale(vkr_device *d, fx_rhi_device *device, const fx_rhi_
     fx_rhi__vk_memory_barrier(d, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, written, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                               VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
     fx_rhi__ffx_device told = {(void *)d->device, (void *)d->physical, (void (*(*)(void *, const char *))(void))d->in.getDeviceProcAddr};
-    fx_rhi_result r = fx_rhi__ffx_upscale(d->upscaler, &told, &output->history, (void *)d->cmd, u, images);
+    r = fx_rhi__ffx_upscale(d->upscaler, &told, &output->history, (void *)d->cmd, u, images);
+    if (output->history) {
+        fx_rhi__ffx_history *h = output->history;
+        h->serials[h->next] = vkr_serial(d);
+        h->next = (h->next + 1) % FX_RHI__FFX_AHEAD;
+    }
     fx_rhi__vk_memory_barrier(d, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
                               VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
     for (uint32_t which = 0; which < 2; which++) {
