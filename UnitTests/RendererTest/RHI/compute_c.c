@@ -1,8 +1,8 @@
 /* SPDX-License-Identifier: MIT OR Apache-2.0 */
 /* What a device does beyond drawing, on each backend and card this machine
  * has: dispatches and storage, indirect and mesh draws, bindless tables, the
- * compute queue, the pipeline cache and HDR surfaces, each read back where
- * the caps say the device has it, and refused as FX_RHI_UNSUPPORTED where
+ * compute queue, shading rates from a picture, the pipeline cache and HDR
+ * surfaces, each read back where the caps say the device has it, and refused as FX_RHI_UNSUPPORTED where
  * they say it has not. The shaders are the files in Data/Base/Shaders/Tests,
  * their SPIR-V and DXIL built by Tools/Shaders/compile-test-shaders.ps1. */
 #include <stdio.h>
@@ -11,6 +11,7 @@
 
 #include "fluxion_rhi.h"
 #include "fluxion_test.h"
+#include "rhi_d3d12_messages.h"
 #include "rhi_gl_window.h"
 
 enum {
@@ -108,6 +109,22 @@ static _Alignas(4) const unsigned char columns_mesh_task_spv[] = {
 static const unsigned char columns_mesh_task_dxil[] = {
 #embed "../../../Data/Base/Shaders/Tests/columns-mesh-task.dxil"
 };
+
+static const char coarse_pixel_hlsl[] = {
+#embed "../../../Data/Base/Shaders/Tests/coarse-pixel.hlsl"
+    , 0};
+static const char rates_hlsl[] = {
+#embed "../../../Data/Base/Shaders/Tests/rates.hlsl"
+    , 0};
+static const char slope_vertex_hlsl[] = {
+#embed "../../../Data/Base/Shaders/Tests/slope-vertex.hlsl"
+    , 0};
+static const char discard_pixel_hlsl[] = {
+#embed "../../../Data/Base/Shaders/Tests/discard-pixel.hlsl"
+    , 0};
+static const char depth_pixel_hlsl[] = {
+#embed "../../../Data/Base/Shaders/Tests/depth-pixel.hlsl"
+    , 0};
 
 #define WORDS(a) (const uint32_t *)(const void *)(a), sizeof(a) / 4
 #define BYTES(a) (const void *)(a), sizeof(a)
@@ -792,6 +809,223 @@ static void the_compute_queue_runs_beside(fx_rhi_device *device) {
     fx_rhi_destroy_pipeline(device, scale);
 }
 
+/* ---- Shading rates ------------------------------------------------------ */
+
+enum { MOST_TILES = SIDE / 8, REPEATS = 64 }; /* tiles are 8, 16 or 32 pixels a side */
+
+/* How many pixels a rate's run colours, across or down. */
+static uint32_t rate_width(uint32_t rate) { return 1u << (rate >> 2); }
+static uint32_t rate_height(uint32_t rate) { return 1u << (rate & 3); }
+
+/* A picture over the whole target, every texel the same rate. */
+static fx_rhi_texture picture_of(fx_rhi_device *device, uint32_t tiles, fx_rhi_shading_rate rate) {
+    uint8_t texels[MOST_TILES * MOST_TILES];
+    memset(texels, (int)rate, sizeof texels);
+    fx_rhi_texture_desc desc = {.width = tiles, .height = tiles, .format = FX_RHI_R8_UINT, .usage = FX_RHI_USAGE_SHADING_RATE, .data = texels, .data_size = (size_t)tiles * tiles};
+    fx_rhi_texture picture = {0};
+    FX_REQUIRE(said(device, fx_rhi_create_texture(device, &desc, &picture), "create_texture") == FX_RHI_OK);
+    return picture;
+}
+
+static fx_rhi_pipeline rate_pipeline(fx_rhi_device *device, const char *vertex, const char *fragment, fx_rhi_depth_state depth) {
+    fx_rhi_shader shader = shader_of(device, &(fx_rhi_shader_desc){.hlsl = {.vertex = vertex, .fragment = fragment}});
+    fx_rhi_pipeline_desc pd = {.shader = shader, .color_formats = {FX_RHI_RGBA8_UNORM}, .depth = depth, .depth_format = depth.test ? FX_RHI_DEPTH32_FLOAT : FX_RHI_FORMAT_NONE};
+    fx_rhi_pipeline pipeline = {0};
+    FX_REQUIRE(said(device, fx_rhi_create_pipeline(device, &pd, &pipeline), "create_pipeline") == FX_RHI_OK);
+    fx_rhi_destroy_shader(device, shader);
+    return pipeline;
+}
+
+/* One draw of three vertices in a pass of its own; the runs a shader that
+ * counts them took, and the target in pixels. */
+static uint32_t runs_of(fx_rhi_device *device, const fx_rhi_pass_desc *pass, fx_rhi_pipeline pipeline) {
+    static const uint32_t zero;
+    fx_rhi_buffer counter = storage(device, 0, sizeof zero, &zero);
+    fx_rhi_begin(device);
+    fx_rhi_cmd_barrier_buffer(device, counter, FX_RHI_ACCESS_STORAGE);
+    fx_rhi_cmd_begin_pass(device, pass);
+    fx_rhi_cmd_set_pipeline(device, pipeline);
+    fx_rhi_cmd_set_storage_buffer(device, 0, counter, 0, 0);
+    fx_rhi_cmd_draw(device, 3, 1, 0);
+    fx_rhi_cmd_end_pass(device);
+    fx_rhi_cmd_barrier_buffer(device, counter, FX_RHI_ACCESS_READ);
+    FX_CHECK(submit(device) == FX_RHI_OK && read_back(device, pass->colors[0].texture));
+    uint32_t runs = read_word(device, counter, 0);
+    fx_rhi_destroy_buffer(device, counter);
+    return runs;
+}
+
+static uint32_t drawn_pixels(void) {
+    uint32_t count = 0;
+    for (uint32_t i = 0; i < SIDE * SIDE; i++) count += pixels[i * 4 + 3] != 0;
+    return count;
+}
+
+/* Each tile of a picture written by a dispatch is shaded at its own rate,
+ * draw after draw, sampled by the same draws; the passes before and after it
+ * in the list, which name no picture, shade every pixel and come out the same
+ * to the bit. */
+static void a_tile_has_its_own_rate(fx_rhi_device *device, uint32_t tile, uint32_t tiles) {
+    static const uint8_t every_rate[] = {FX_RHI_SHADE_1X1, FX_RHI_SHADE_1X2, FX_RHI_SHADE_2X1, FX_RHI_SHADE_2X2, FX_RHI_SHADE_2X4, FX_RHI_SHADE_4X2, FX_RHI_SHADE_4X4};
+    static const uint32_t zero[3];
+    uint32_t had = fx_rhi_device_caps(device)->limits.shading_rates, texels[MOST_TILES * MOST_TILES], runs = 0;
+    for (uint32_t i = 0, at = 0; i < tiles * tiles; i++) {
+        while (!(had & 1u << every_rate[at % sizeof every_rate])) at++;
+        texels[i] = every_rate[at++ % sizeof every_rate];
+        runs += tile * tile / (rate_width(texels[i]) * rate_height(texels[i]));
+    }
+    fx_rhi_texture_desc desc = {.width = tiles, .height = tiles, .format = FX_RHI_R8_UINT, .usage = FX_RHI_USAGE_SHADING_RATE | FX_RHI_USAGE_STORAGE | FX_RHI_USAGE_SAMPLED};
+    fx_rhi_texture picture;
+    FX_REQUIRE(said(device, fx_rhi_create_texture(device, &desc, &picture), "create_texture") == FX_RHI_OK);
+    fx_rhi_buffer wanted = storage(device, 0, sizeof texels, texels), counters[3];
+    for (int i = 0; i < 3; i++) counters[i] = storage(device, 0, 4, zero);
+    fx_rhi_pipeline write = compute_pipeline(device, rates_hlsl, NULL, 0);
+    fx_rhi_pipeline coarse = rate_pipeline(device, fullscreen_vertex_hlsl, coarse_pixel_hlsl, (fx_rhi_depth_state){0});
+    fx_rhi_sampler samplers[2];
+    for (int i = 0; i < 2; i++) FX_REQUIRE(fx_rhi_create_sampler(device, &(fx_rhi_sampler_desc){.wrap_u = i ? FX_RHI_REPEAT : FX_RHI_CLAMP}, &samplers[i]) == FX_RHI_OK);
+    fx_rhi_texture targets[3] = {target(device), target(device), target(device)};
+
+    fx_rhi_begin(device);
+    fx_rhi_cmd_barrier_buffer(device, wanted, FX_RHI_ACCESS_STORAGE);
+    fx_rhi_cmd_barrier_texture(device, picture, FX_RHI_ACCESS_STORAGE);
+    fx_rhi_cmd_set_pipeline(device, write);
+    fx_rhi_cmd_set_storage_buffer(device, 0, wanted, 0, 0);
+    fx_rhi_cmd_set_storage_texture(device, 0, picture, 0);
+    fx_rhi_cmd_dispatch(device, tiles, tiles, 1);
+    fx_rhi_cmd_barrier_texture(device, picture, FX_RHI_ACCESS_READ);
+    for (int i = 0; i < 3; i++) {
+        fx_rhi_pass_desc pass = clear_to_black(targets[i]);
+        if (i == 1) pass.shading_rate = picture;
+        fx_rhi_cmd_barrier_buffer(device, counters[i], FX_RHI_ACCESS_STORAGE);
+        fx_rhi_cmd_begin_pass(device, &pass);
+        fx_rhi_cmd_set_pipeline(device, coarse);
+        fx_rhi_cmd_set_storage_buffer(device, 0, counters[i], 0, 0);
+        /* Tables enough that a backend with a ring of them starts another list in the pass. */
+        for (int repeat = 0; repeat < REPEATS; repeat++) {
+            fx_rhi_cmd_set_texture(device, 0, picture, samplers[repeat % 2]);
+            fx_rhi_cmd_draw(device, 3, 1, 0);
+        }
+        fx_rhi_cmd_end_pass(device);
+        fx_rhi_cmd_barrier_buffer(device, counters[i], FX_RHI_ACCESS_READ);
+    }
+    FX_CHECK(submit(device) == FX_RHI_OK);
+    FX_CHECK(read_word(device, counters[0], 0) == SIDE * SIDE * REPEATS);
+    FX_CHECK(read_word(device, counters[1], 0) == runs * REPEATS);
+    FX_CHECK(read_word(device, counters[2], 0) == SIDE * SIDE * REPEATS);
+
+    static uint8_t before[sizeof pixels];
+    FX_CHECK(read_back(device, targets[0]));
+    memcpy(before, pixels, sizeof pixels);
+    FX_CHECK(read_back(device, targets[2]) && !memcmp(before, pixels, sizeof pixels));
+    FX_CHECK(read_back(device, targets[1]));
+    int fine = 0, coarser = 0;
+    for (uint32_t y = 0; y < SIDE; y++)
+        for (uint32_t x = 0; x < SIDE; x++) {
+            uint32_t rate = texels[y / tile * tiles + x / tile], w = rate_width(rate), h = rate_height(rate);
+            const uint8_t *full = before + (y * SIDE + x) * 4, *p = pixel(x, y, SIDE);
+            fine += full[0] == 2 * x + 1 && full[1] == 2 * y + 1 && full[2] == rate;
+            coarser += p[0] == 2 * (x & ~(w - 1)) + w && p[1] == 2 * (y & ~(h - 1)) + h && p[2] == rate;
+        }
+    FX_CHECK(fine == SIDE * SIDE);
+    FX_CHECK(coarser == SIDE * SIDE);
+
+    /* The picture as the dispatch left it, a byte a tile. */
+    static uint8_t left[MOST_TILES * MOST_TILES * 4];
+    FX_CHECK(said(device, fx_rhi_read_texture(device, picture, NULL, left, sizeof left), "read_texture") == FX_RHI_OK);
+    for (uint32_t i = 0; i < tiles * tiles; i++) FX_CHECK(left[i * 4] == texels[i]);
+
+    fx_rhi_destroy_pipeline(device, write);
+    fx_rhi_destroy_pipeline(device, coarse);
+    fx_rhi_destroy_buffer(device, wanted);
+    fx_rhi_destroy_texture(device, picture);
+    for (int i = 0; i < 2; i++) fx_rhi_destroy_sampler(device, samplers[i]);
+    for (int i = 0; i < 3; i++) fx_rhi_destroy_buffer(device, counters[i]), fx_rhi_destroy_texture(device, targets[i]);
+}
+
+/* A triangle's edges and the depth it leaves are a pixel's own at a coarse
+ * rate: drawn again at the full one, only where the depth is the same, it
+ * covers what it did. */
+static void a_coarse_rate_keeps_edges_and_depth(fx_rhi_device *device, fx_rhi_texture picture) {
+    fx_rhi_depth_state writes = {.test = true, .write = true, .compare = FX_RHI_LESS}, equals = {.test = true, .compare = FX_RHI_EQUAL};
+    fx_rhi_pipeline draw = rate_pipeline(device, slope_vertex_hlsl, count_pixel_hlsl, writes);
+    fx_rhi_pipeline again = rate_pipeline(device, slope_vertex_hlsl, count_pixel_hlsl, equals);
+    fx_rhi_texture_desc dd = {.width = SIDE, .height = SIDE, .format = FX_RHI_DEPTH32_FLOAT, .usage = FX_RHI_USAGE_RENDER_TARGET};
+    fx_rhi_texture t = target(device), depth;
+    FX_REQUIRE(fx_rhi_create_texture(device, &dd, &depth) == FX_RHI_OK);
+    fx_rhi_pass_desc pass = clear_to_black(t);
+    pass.colors[0].clear_color[3] = 0;
+    pass.depth = fx_rhi_depth_to(depth);
+    static uint8_t full[sizeof pixels];
+    uint32_t runs = runs_of(device, &pass, draw), covered = drawn_pixels();
+    memcpy(full, pixels, sizeof full);
+    FX_CHECK(runs == covered && covered > SIDE * SIDE / 4 && covered < SIDE * SIDE);
+    pass.shading_rate = picture;
+    FX_CHECK(runs_of(device, &pass, draw) < runs / 2 && !memcmp(full, pixels, sizeof full));
+    pass.shading_rate.bits = 0;
+    pass.depth.load = FX_RHI_LOAD_KEEP;
+    FX_CHECK(runs_of(device, &pass, again) == runs && !memcmp(full, pixels, sizeof full));
+    fx_rhi_destroy_pipeline(device, draw);
+    fx_rhi_destroy_pipeline(device, again);
+    fx_rhi_destroy_texture(device, depth);
+    fx_rhi_destroy_texture(device, t);
+}
+
+/* A discard throws a whole run's pixels away. A depth the shader writes
+ * turns coarse rates off, or is one for them all. */
+static void a_coarse_run_discards_and_writes_depth_as_one(fx_rhi_device *device, fx_rhi_texture picture) {
+    fx_rhi_pipeline discards = rate_pipeline(device, fullscreen_vertex_hlsl, discard_pixel_hlsl, (fx_rhi_depth_state){0});
+    fx_rhi_texture t = target(device);
+    fx_rhi_pass_desc pass = clear_to_black(t);
+    pass.colors[0].clear_color[3] = 0;
+    runs_of(device, &pass, discards);
+    FX_CHECK(drawn_pixels() == SIDE * SIDE * 3 / 4 && !pixel(0, 0, SIDE)[3] && pixel(1, 0, SIDE)[3]);
+    pass.shading_rate = picture;
+    runs_of(device, &pass, discards);
+    FX_CHECK(drawn_pixels() == SIDE * SIDE / 2 && !pixel(0, 0, SIDE)[3] && !pixel(1, 0, SIDE)[3] && pixel(2, 0, SIDE)[3]);
+
+    fx_rhi_depth_state writes = {.test = true, .write = true, .compare = FX_RHI_ALWAYS};
+    fx_rhi_pipeline deep = rate_pipeline(device, fullscreen_vertex_hlsl, depth_pixel_hlsl, writes);
+    fx_rhi_texture_desc dd = {.width = SIDE, .height = SIDE, .format = FX_RHI_DEPTH32_FLOAT, .usage = FX_RHI_USAGE_RENDER_TARGET};
+    fx_rhi_texture depth;
+    FX_REQUIRE(fx_rhi_create_texture(device, &dd, &depth) == FX_RHI_OK);
+    pass.depth = fx_rhi_depth_to(depth);
+    uint32_t runs = runs_of(device, &pass, deep);
+    printf("    a shader that writes depth ran %u times over %u pixels at 2x2\n", (unsigned)runs, (unsigned)(SIDE * SIDE));
+    FX_CHECK(runs == SIDE * SIDE || runs == SIDE * SIDE / 4);
+    fx_rhi_destroy_pipeline(device, discards);
+    fx_rhi_destroy_pipeline(device, deep);
+    fx_rhi_destroy_texture(device, depth);
+    fx_rhi_destroy_texture(device, t);
+}
+
+static void a_picture_sets_the_shading_rate(fx_rhi_device *device) {
+    const fx_rhi_limits *limits = &fx_rhi_device_caps(device)->limits;
+    if (!has(device, FX_RHI_FEATURE_SHADING_RATE)) {
+        fx_rhi_texture_desc desc = {.width = 1, .height = 1, .format = FX_RHI_R8_UINT, .usage = FX_RHI_USAGE_SHADING_RATE};
+        fx_rhi_texture picture;
+        FX_CHECK(fx_rhi_create_texture(device, &desc, &picture) == FX_RHI_UNSUPPORTED);
+        FX_CHECK(!limits->shading_rate_tile && !limits->shading_rates);
+        return;
+    }
+    static const uint32_t always = 1u << FX_RHI_SHADE_1X1 | 1u << FX_RHI_SHADE_1X2 | 1u << FX_RHI_SHADE_2X1 | 1u << FX_RHI_SHADE_2X2;
+    uint32_t tile = limits->shading_rate_tile;
+    printf("    shading rates 0x%x, a tile of %u\n", (unsigned)limits->shading_rates, (unsigned)tile);
+    FX_CHECK((limits->shading_rates & always) == always);
+    FX_REQUIRE(tile && SIDE % tile == 0 && SIDE / tile <= MOST_TILES);
+    uint32_t tiles = SIDE / tile;
+#if defined(_WIN32)
+    ID3D12InfoQueue *messages = messages_of(device);
+#endif
+    a_tile_has_its_own_rate(device, tile, tiles);
+    fx_rhi_texture halves = picture_of(device, tiles, FX_RHI_SHADE_2X2);
+    a_coarse_rate_keeps_edges_and_depth(device, halves);
+    a_coarse_run_discards_and_writes_depth_as_one(device, halves);
+    fx_rhi_destroy_texture(device, halves);
+#if defined(_WIN32)
+    if (messages) FX_CHECK(errors_among(messages) == 0);
+#endif
+}
+
 /* ---- The pipeline cache ------------------------------------------------- */
 
 /* A cache in memory, which tells what the backend keeps there of its own
@@ -922,7 +1156,8 @@ static void a_surface_never_drawn_into_closes(const fx_rhi_device_desc *desc) {
 /* ---- Each device -------------------------------------------------------- */
 
 static void features_line(fx_rhi_device *device) {
-    static const char *const names[] = {"compute", "graphics-storage", "indirect", "indirect-count", "mesh", "bindless", "async-compute", "pipeline-cache", "hdr"};
+    static const char *const names[] = {"compute", "graphics-storage", "indirect", "indirect-count", "mesh", "bindless", "async-compute", "pipeline-cache", "hdr",
+                                        "upscale", "shading-rate"};
     printf("    has:");
     for (uint32_t bit = 0; bit < sizeof names / sizeof names[0]; bit++)
         if (has(device, FX_RHI_FEATURE_COMPUTE << bit)) printf(" %s", names[bit]);
@@ -967,6 +1202,7 @@ static void on(fx_rhi_backend backend, const fx_rhi_gl_hooks *gl, bool software,
     meshlets_draw(device);
     a_table_picks_by_index(device);
     the_compute_queue_runs_beside(device);
+    a_picture_sets_the_shading_rate(device);
 #if defined(_WIN32)
     a_surface_changes_colour_space(device);
 #endif

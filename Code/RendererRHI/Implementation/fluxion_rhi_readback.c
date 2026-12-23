@@ -5,7 +5,8 @@
 
 fx_rhi_decode fx_rhi_decode_of(fx_rhi_format format) {
     switch (format) {
-    case FX_RHI_R8_UNORM: case FX_RHI_RG8_UNORM: case FX_RHI_RGBA8_UNORM: case FX_RHI_RGBA8_UNORM_SRGB: return FX_RHI_DECODE_UNORM8;
+    case FX_RHI_R8_UNORM: case FX_RHI_RG8_UNORM: case FX_RHI_RGBA8_UNORM: case FX_RHI_RGBA8_UNORM_SRGB:
+    case FX_RHI_R8_UINT: return FX_RHI_DECODE_UNORM8; /* the byte as it is */
     case FX_RHI_BGRA8_UNORM: case FX_RHI_BGRA8_UNORM_SRGB: return FX_RHI_DECODE_BGRA8;
     case FX_RHI_R16_FLOAT: case FX_RHI_RG16_FLOAT: case FX_RHI_RGBA16_FLOAT: return FX_RHI_DECODE_FLOAT16;
     case FX_RHI_R32_FLOAT: case FX_RHI_RG32_FLOAT: case FX_RHI_RGBA32_FLOAT: return FX_RHI_DECODE_FLOAT32;

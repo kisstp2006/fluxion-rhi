@@ -174,8 +174,16 @@ static fx_rhi_result resolve_texture(fx_rhi_device *device, fx_rhi_texture_desc 
     const fx_rhi_format_info *f = fx_rhi_format_describe(desc.format);
     bool compressed = f->block_width > 1, target = desc.usage & FX_RHI_USAGE_RENDER_TARGET, sampled = desc.usage & FX_RHI_USAGE_SAMPLED;
     bool storage = desc.usage & FX_RHI_USAGE_STORAGE;
-    if (desc.usage & ~(uint32_t)(FX_RHI_USAGE_SAMPLED | FX_RHI_USAGE_RENDER_TARGET | FX_RHI_USAGE_STORAGE)) return REFUSE_TEXTURE("no such usage");
-    if (!sampled && !target && !storage) return REFUSE_TEXTURE("a texture that is not sampled, drawn into or written");
+    bool rate = desc.usage & FX_RHI_USAGE_SHADING_RATE;
+    if (desc.usage & ~(uint32_t)(FX_RHI_USAGE_SAMPLED | FX_RHI_USAGE_RENDER_TARGET | FX_RHI_USAGE_STORAGE | FX_RHI_USAGE_SHADING_RATE))
+        return REFUSE_TEXTURE("no such usage");
+    if (rate) {
+        if (desc.format != FX_RHI_R8_UINT) return REFUSE_TEXTURE("a shading rate picture is FX_RHI_R8_UINT");
+        if (desc.dimension != FX_RHI_D2 || desc.mip_levels != 1) return REFUSE_TEXTURE("a shading rate picture is D2, with one mip level");
+        if (target) return REFUSE_TEXTURE("a shading rate picture is filled from memory or by shaders, not drawn into");
+        if (!has(device, FX_RHI_FEATURE_SHADING_RATE)) return TEXTURE_LACKS("this device takes no shading rate from a picture");
+    }
+    if (!sampled && !target && !storage && !rate) return REFUSE_TEXTURE("a texture that is not sampled, drawn into or written");
     if (storage) {
         if (compressed || f->depth) return REFUSE_TEXTURE("a compressed or depth format cannot be a storage texture");
         if (desc.samples != 1) return REFUSE_TEXTURE("a storage texture is not multisampled");

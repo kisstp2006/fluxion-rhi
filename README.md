@@ -11,7 +11,8 @@ answer on every backend, and a list a backend can take for granted.
 
 Beyond drawing, where the card has it: compute and storage, indirect and mesh
 draws, bindless tables, a second queue with fences, pipelines kept between
-runs and HDR surfaces, with the caps saying which device has what.
+runs, HDR surfaces and a picture that sets a pass's shading rate, with the
+caps saying which device has what.
 
 ## Use
 
@@ -155,6 +156,37 @@ not, there is no upscaler. AMD's Vulkan library takes what a device lists as
 turned on, so a Vulkan device turns on the half floats, 16-bit integers and
 storage, subgroup sizes, and the old names of the memory requirements and
 dedicated allocations wherever it lists them.
+
+A pass may be shaded more coarsely in some places than others, as a small
+picture says, a byte for each tile of `limits.shading_rate_tile` pixels a
+side:
+
+```c
+uint32_t tile = fx_rhi_device_caps(device)->limits.shading_rate_tile;   /* 0 where there are no rates */
+fx_rhi_texture_desc desc = {.width = (width + tile - 1) / tile, .height = (height + tile - 1) / tile,
+                            .format = FX_RHI_R8_UINT, .usage = FX_RHI_USAGE_SHADING_RATE,
+                            .data = rates, .data_size = sizeof rates};  /* a byte a tile: an fx_rhi_shading_rate */
+fx_rhi_create_texture(device, &desc, &picture);
+pass.shading_rate = picture;                                            /* of this pass alone */
+```
+
+`FX_RHI_SHADE_2X4` is two pixels across and four down for each run of the
+fragment shader, and so on for `1X1`, `1X2`, `2X1`, `2X2`, `4X2` and `4X4`;
+`limits.shading_rates` has a bit for each the device has (the three with a
+four in them are not everywhere). The byte is the height's power of two in
+its low two bits and the width's in the next two: Direct3D 12's own, and the
+one Vulkan's fragment shading rate attachments read, so nothing is converted,
+and a compute shader may write the picture too, made with
+`FX_RHI_USAGE_STORAGE` and moved to `READ` before the pass. The picture alone
+decides, whatever rate a vertex or mesh stage gives, and the rate ends with
+the pass; a pass that names no picture shades every pixel, on every backend.
+Depth, stencil and coverage stay a pixel's own (a sample's, multisampled), so
+edges are as sharp as before. A `discard` throws away all the pixels its run
+would have coloured, so cut-out shapes get coarse edges. A depth the shader
+writes itself is one for all of them on some devices (WARP), and makes others
+(NVIDIA's) shade every pixel. What a shader counts or writes to storage, it
+does once a run. `FX_RHI_R8_UINT` is read and written, never filtered,
+blended or drawn into, and OpenGL and WebGL do not have it.
 
 ## Sharing the device with an XR runtime
 
@@ -310,6 +342,7 @@ least power where there are two.
 | `PIPELINE_CACHE` | No | A pipeline library | A pipeline cache |
 | `HDR`: scRGB and HDR10 surfaces | Where the display takes them | Where the display takes them | With `VK_EXT_swapchain_colorspace`, where the display takes them |
 | `UPSCALE`: AMD FSR 3.1 | No | With `amd_fidelityfx_dx12.dll` beside this library, on Windows | With `amd_fidelityfx_vk.dll` beside this library, on Windows |
+| `SHADING_RATE`: a picture sets a pass's rates | No | With variable shading rate tier 2 | No: Fluxion Vulkan has no `vkGetPhysicalDeviceFragmentShadingRatesKHR` to ask which rates there are |
 
 ## Speed
 
@@ -382,7 +415,7 @@ function added reads 46.5 µs, so most of that is where the code lands.
 | `Code/RendererRHI/` | The C headers (`fluxion_rhi.h`, and `fluxion_rhi_backend.h` for a backend of one's own), the C3 module (`C3/`) and the C# layer (`Managed/Fluxion.Rhi/`). |
 | `Code/RendererRHI/Implementation/` | The core (the device, handles, recording, validation, readback and timing), the backend that draws nothing (`Null/`), and each API's part: `GLCommon/` (what OpenGL and WebGL share), `GL/`, `WebGL/`, `D3DCommon/` (what Direct3D 11 and 12 share), `D3D11/`, `D3D12/` and `Vulkan/`. |
 | `UnitTests/RendererTest/RHI/` | The C tests (on `none`, against scripted drivers, and on this machine's GPU), the C3 and the C# tests. |
-| `Tools/Bench/`, `Tools/Common/` | The benchmark, and the hidden OpenGL (or ES) window it and the GPU tests draw on. |
+| `Tools/Bench/`, `Tools/Common/` | The benchmark, the hidden OpenGL (or ES) window it and the GPU tests draw on, and the Direct3D 12 debug layer's messages the GPU tests check. |
 | `Data/Base/Shaders/` | The shaders the code embeds: Direct3D 12's mipmaps, the benchmark's and the tests'. |
 | `Tools/Shaders/` | `compile-test-shaders.ps1`, which builds the tests' SPIR-V (glslang) and DXIL (the Windows SDK's dxc). |
 

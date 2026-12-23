@@ -15,6 +15,8 @@ static void a_texel_of_each_packing_reads_as_rgba8(void) {
     uint8_t out[4];
     texel(FX_RHI_R8_UNORM, (uint8_t[]){77}, out);
     FX_CHECK(same(out, 77, 77, 77, 255)); /* one channel is grey */
+    texel(FX_RHI_R8_UINT, (uint8_t[]){10}, out);
+    FX_CHECK(same(out, 10, 10, 10, 255));
     texel(FX_RHI_RG8_UNORM, (uint8_t[]){1, 2}, out);
     FX_CHECK(same(out, 1, 2, 0, 255));
     texel(FX_RHI_BGRA8_UNORM, (uint8_t[]){1, 2, 3, 4}, out);
@@ -49,7 +51,7 @@ static void rows_are_read_at_their_pitch(void) {
 static void every_format_direct3d_has_has_a_row(void) {
     for (int f = 1; f < FX_RHI_FORMAT_COUNT; f++) {
         const fx_rhi_d3d_format *n = fx_rhi_d3d_format_of((fx_rhi_format)f);
-        bool phone_only = f >= FX_RHI_ETC2_RGB8_UNORM;
+        bool phone_only = f >= FX_RHI_ETC2_RGB8_UNORM && f <= FX_RHI_ASTC_8X8_UNORM_SRGB;
         FX_CHECK(phone_only ? n == NULL : n && n->resource && n->srv && n->target);
         if (n && fx_rhi_format_describe((fx_rhi_format)f)->depth) FX_CHECK(n->resource != n->srv && n->srv != n->target);
     }

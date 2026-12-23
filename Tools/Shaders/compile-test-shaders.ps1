@@ -4,7 +4,8 @@
 # SPIR-V, Vulkan 1.2; the Windows SDK's dxc for DXIL: shader model 6.5,
 # which Direct3D 12 needs for task and mesh stages, and a 6.0 compute stage
 # the pipeline cache test makes without compiling. Direct3D 11 and 12 compile
-# the rest of the HLSL themselves at run time.
+# the rest of the HLSL themselves at run time; the shading rate tests' shaders,
+# which only Direct3D 12 runs, are HLSL alone.
 param(
     [string]$Glslang = 'C:\Tools\RenderDoc\plugins\spirv\glslangValidator.exe',
     [string]$Dxc = (Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\dxc.exe" | Sort-Object FullName | Select-Object -Last 1).FullName

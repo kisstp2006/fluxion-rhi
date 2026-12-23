@@ -30,6 +30,8 @@ enum {
 #define PLAIN(i, f, k) {i, f, k, false}
 #define BLOCKS(i) {i, 0, 0, false}
 
+/* FX_RHI_R8_UINT has no row: its one use here would be a shading rate
+ * picture, which neither API reads. */
 static const fx_rhi_gl_format formats[FX_RHI_FORMAT_COUNT] = {
     [FX_RHI_R8_UNORM] = PLAIN(R8, RED, UNSIGNED_BYTE),
     [FX_RHI_RG8_UNORM] = PLAIN(RG8, RG, UNSIGNED_BYTE),

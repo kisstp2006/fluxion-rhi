@@ -160,6 +160,7 @@ fx_rhi_result fx_rhi_dxgi_set_color_space(IDXGISwapChain1 *chain, uint32_t flags
 #define PLAIN(f) {f, f, f}
 static const fx_rhi_d3d_format formats[FX_RHI_FORMAT_COUNT] = {
     [FX_RHI_R8_UNORM] = PLAIN(DXGI_FORMAT_R8_UNORM),
+    [FX_RHI_R8_UINT] = PLAIN(DXGI_FORMAT_R8_UINT),
     [FX_RHI_RG8_UNORM] = PLAIN(DXGI_FORMAT_R8G8_UNORM),
     [FX_RHI_RGBA8_UNORM] = PLAIN(DXGI_FORMAT_R8G8B8A8_UNORM),
     [FX_RHI_RGBA8_UNORM_SRGB] = PLAIN(DXGI_FORMAT_R8G8B8A8_UNORM_SRGB),

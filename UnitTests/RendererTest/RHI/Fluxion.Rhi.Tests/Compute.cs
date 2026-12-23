@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // The C# layer beyond drawing, on each Direct3D and Vulkan card this machine
 // has: dispatches and storage, indirect and mesh draws, bindless tables, the
-// compute queue, the pipeline cache and HDR surfaces, each read back where the
-// caps say the device has it and refused where they say it has not. The
+// compute queue, shading rates from a picture, the pipeline cache and HDR
+// surfaces, each read back where the caps say the device has it and refused where they say it has not. The
 // shaders are the files in Data/Base/Shaders/Tests, embedded.
 using System.Reflection;
 using System.Runtime.CompilerServices;
@@ -689,9 +689,53 @@ static unsafe partial class Program
         device.Destroy(target);
     }
 
+    /// <summary>count-pixel runs once for four pixels under a picture of 2x2, and for each in the pass after, which names none.</summary>
+    static void APictureSetsTheShadingRate(Device device, CommandList list)
+    {
+        Limits limits = device.Caps.Limits;
+        if (!Has(device, Features.ShadingRate))
+        {
+            Check(limits.ShadingRateTile == 0 && Fails(() => device.CreateTexture(new TextureDesc { Width = 1, Height = 1, Format = Format.R8Uint, Usage = Usage.ShadingRate })) == Result.Unsupported, "a shading rate picture, refused");
+            return;
+        }
+        Check(limits.HasRate(ShadingRate.Shade1x1) && limits.HasRate(ShadingRate.Shade2x2), "every device with rates has these");
+        uint tiles = (Side + limits.ShadingRateTile - 1) / limits.ShadingRateTile;
+        var rates = new ShadingRate[tiles * tiles];
+        Array.Fill(rates, ShadingRate.Shade2x2);
+        Texture picture = device.CreateTexture(new TextureDesc { Width = tiles, Height = tiles, Format = Format.R8Uint, Usage = Usage.ShadingRate }, MemoryMarshal.AsBytes(rates.AsSpan()));
+        Texture texture = Target(device);
+        Pipeline count = DrawPipeline(device, new ShaderSources { HlslVertex = Hlsl("fullscreen-vertex"), HlslFragment = Hlsl("count-pixel") });
+        GpuBuffer coarse = Storage<uint>(device, [0]), fine = Storage<uint>(device, [0]);
+        PassDesc pass = PassDesc.To(texture);
+        pass.ShadingRate = picture;
+        list.Clear();
+        list.Barrier(coarse, Access.Storage);
+        list.Barrier(fine, Access.Storage);
+        list.BeginPass(pass);
+        list.SetPipeline(count);
+        list.SetStorageBuffer(0, coarse);
+        list.Draw(3);
+        list.EndPass();
+        list.BeginPass(PassDesc.To(texture));
+        list.SetPipeline(count);
+        list.SetStorageBuffer(0, fine);
+        list.Draw(3);
+        list.EndPass();
+        list.Barrier(coarse, Access.Read);
+        list.Barrier(fine, Access.Read);
+        device.Submit(list);
+        Check(ReadWord(device, coarse) == Side * Side / 4, "a picture of 2x2 shades four pixels at once");
+        Check(ReadWord(device, fine) == Side * Side, "the pass after it shades each");
+        device.Destroy(coarse);
+        device.Destroy(fine);
+        device.Destroy(count);
+        device.Destroy(picture);
+        device.Destroy(texture);
+    }
+
     static void BeyondDrawingOnEachCard()
     {
-        string[] names = ["compute", "graphics-storage", "indirect", "indirect-count", "mesh", "bindless", "async-compute", "pipeline-cache", "hdr"];
+        string[] names = ["compute", "graphics-storage", "indirect", "indirect-count", "mesh", "bindless", "async-compute", "pipeline-cache", "hdr", "upscale", "shading-rate"];
         var list = new CommandList(32);
         foreach (Backend backend in (ReadOnlySpan<Backend>)[Backend.D3D11, Backend.D3D12, Backend.Vulkan])
             foreach (Adapter adapter in (ReadOnlySpan<Adapter>)[Adapter.HighPerformance, Adapter.LowPower])
@@ -719,6 +763,7 @@ static unsafe partial class Program
                 MeshletsDraw(device, list);
                 ATablePicksByIndex(device, list);
                 TheComputeQueueRunsBeside(device, list);
+                APictureSetsTheShadingRate(device, list);
                 FluxionShaderOnThisCard(device, list);
                 ASurfaceChangesColourSpace(device, list);
                 bool caches = Has(device, Features.PipelineCache);

@@ -103,6 +103,10 @@ fx_rhi_result fx_rhi_device_open_with(const fx_rhi_device_desc *desc, const fx_r
     device->name = opener->name;
     device->clip = opener->clip;
     device->vt->caps(device->impl, &device->caps);
+    /* Whole numbers are not filtered or blended, and a clear colour is not one. */
+    fx_rhi_format_support *whole = &device->caps.formats[FX_RHI_R8_UINT];
+    whole->flags &= FX_RHI_FORMAT_SAMPLED | FX_RHI_FORMAT_STORAGE;
+    whole->sample_counts &= 1;
     fx_rhi__pool_init(&device->buffers, sizeof(fx_rhi_buffer_entry));
     fx_rhi__pool_init(&device->textures, sizeof(fx_rhi_texture_entry));
     fx_rhi__pool_init(&device->samplers, sizeof(fx_rhi__native));

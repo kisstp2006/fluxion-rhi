@@ -27,8 +27,8 @@ static partial class Program
     {
         Check(Rhi.AbiVersion == 6, "the ABI version");
         Check(Unsafe.SizeOf<NativeDevice>() == 48, "the native device");
-        Check(Unsafe.SizeOf<Command>() == 48 && Unsafe.SizeOf<ColorAttachment>() == 64 && Unsafe.SizeOf<PassDesc>() == 552, "commands and passes");
-        Check(Unsafe.SizeOf<Caps>() == 208 && Unsafe.SizeOf<TextureDesc>() == 80 && Unsafe.SizeOf<DeviceDesc>() == 56, "caps and descriptions");
+        Check(Unsafe.SizeOf<Command>() == 48 && Unsafe.SizeOf<ColorAttachment>() == 64 && Unsafe.SizeOf<PassDesc>() == 560, "commands and passes");
+        Check(Unsafe.SizeOf<Caps>() == 220 && Unsafe.SizeOf<TextureDesc>() == 80 && Unsafe.SizeOf<DeviceDesc>() == 56, "caps and descriptions");
         Check(Unsafe.SizeOf<SamplerDesc>() == 48 && Unsafe.SizeOf<SurfaceDesc>() == 48 && Unsafe.SizeOf<Timings>() == 264, "samplers, surfaces, timings");
         Check(Unsafe.SizeOf<DrawIndexedArguments>() == 20 && Unsafe.SizeOf<DispatchArguments>() == 12, "indirect arguments");
         Check(Unsafe.SizeOf<UpscaleDesc>() == 80, "an upscale's description");
@@ -101,6 +101,16 @@ static partial class Program
         device.Begin();
         device.CmdUpscale(upscale);
         Check(Fails(() => device.Submit()) == Result.Unsupported, "an upscale without an upscaler, one at a time");
+
+        // A picture of shading rates where the device takes none, and a pass that names one.
+        Check((device.Caps.Features & Features.ShadingRate) == 0 && device.Caps.Limits.ShadingRateTile == 0 && !device.Caps.Limits.HasRate(ShadingRate.Shade1x1), "no shading rates where nothing draws");
+        Check(Fails(() => device.CreateTexture(new TextureDesc { Width = 1, Height = 1, Format = Format.R8Uint, Usage = Usage.ShadingRate })) == Result.Unsupported, "a shading rate picture without the feature");
+        PassDesc rated = PassDesc.To(target);
+        rated.ShadingRate = target;
+        list.Clear();
+        list.BeginPass(rated);
+        list.EndPass();
+        Check(Fails(() => device.Submit(list)) == Result.Unsupported && device.Diagnostics.Contains("shading rate"), "a pass with a shading rate picture without the feature");
 
         // One at a time, too.
         device.Begin();

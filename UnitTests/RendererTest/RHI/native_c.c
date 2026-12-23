@@ -461,7 +461,7 @@ static void a_texture_that_does_not_add_up_is_named(void) {
         {TEX(.dimension = FX_RHI_D3, .width = 8, .height = 8, .depth_or_layers = 8, .samples = 4, .usage = RT), "only a D2"},
         {TEX(.width = 8, .height = 8, .samples = 4, .mip_levels = 2, .usage = RT), "one mip level"},
         {TEX(.width = 99999, .height = 8), "max_texture_2d"},
-        {TEX(.width = 8, .height = 8, .usage = 8), "no such usage"},
+        {TEX(.width = 8, .height = 8, .usage = 16), "no such usage"},
         {TEX(.width = 8, .height = 8, .format = FX_RHI_DEPTH32_FLOAT, .usage = FX_RHI_USAGE_STORAGE), "storage texture"},
     };
     for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
@@ -740,6 +740,86 @@ static void an_upscale_is_checked_and_copied(void) {
     fx_rhi_device_close(device);
 }
 
+/* ---- A picture of shading rates ------------------------------------------ */
+
+enum { TILE = 16, TARGET_SIDE = 40, TILES = 3 }; /* the last tile of a row or column hangs over the target's edge */
+
+/* The rates and tile of a Direct3D 12 device of tier 2. */
+static void shading_rate_caps(fx_rhi_caps *caps) {
+    caps->features |= FX_RHI_FEATURE_SHADING_RATE | FX_RHI_FEATURE_COMPUTE;
+    caps->limits.shading_rate_tile = TILE;
+    caps->formats[FX_RHI_R8_UINT].flags |= FX_RHI_FORMAT_STORAGE;
+}
+
+#define RATE(...) TEX(.format = FX_RHI_R8_UINT, .usage = FX_RHI_USAGE_SHADING_RATE, __VA_ARGS__)
+
+static void a_shading_rate_picture_is_checked(void) {
+    /* A texel is the API's own: the height's power of two, and the width's two bits up. */
+    FX_CHECK(FX_RHI_SHADE_1X2 == (0 << 2 | 1) && FX_RHI_SHADE_2X1 == (1 << 2 | 0) && FX_RHI_SHADE_2X2 == (1 << 2 | 1));
+    FX_CHECK(FX_RHI_SHADE_2X4 == (1 << 2 | 2) && FX_RHI_SHADE_4X2 == (2 << 2 | 1) && FX_RHI_SHADE_4X4 == (2 << 2 | 2));
+
+    fx_rhi_device *device = tweaked(shading_rate_caps);
+    /* Whole numbers are read and written, and nothing else. */
+    fx_rhi_format_support whole = fx_rhi_device_caps(device)->formats[FX_RHI_R8_UINT];
+    FX_CHECK(whole.flags == (FX_RHI_FORMAT_SAMPLED | FX_RHI_FORMAT_STORAGE) && whole.sample_counts == 1);
+    struct { fx_rhi_texture_desc desc; const char *why; } cases[] = {
+        {TEX(.width = 8, .height = 8, .usage = FX_RHI_USAGE_SHADING_RATE), "R8_UINT"},
+        {RATE(.dimension = FX_RHI_D2_ARRAY, .width = 8, .height = 8, .depth_or_layers = 2), "D2"},
+        {RATE(.width = 8, .height = 8, .mip_levels = 2), "one mip level"},
+        {TEX(.width = 8, .height = 8, .format = FX_RHI_R8_UINT, .usage = FX_RHI_USAGE_SHADING_RATE | RT), "not drawn into"},
+        {RATE(.width = 8, .height = 8, .samples = 4), "USAGE_RENDER_TARGET"},
+    };
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        FX_CHECK(try_texture(device, cases[i].desc) == FX_RHI_INVALID_ARGUMENT);
+        FX_CHECK(says(device, cases[i].why));
+    }
+
+    fx_rhi_texture color = texture(device, TEX(.width = TARGET_SIDE, .height = TARGET_SIDE, .usage = RT));
+    fx_rhi_texture rates = texture(device, TEX(.width = TILES, .height = TILES, .format = FX_RHI_R8_UINT,
+                                               .usage = FX_RHI_USAGE_SHADING_RATE | FX_RHI_USAGE_STORAGE));
+    fx_rhi_pass_desc pass = to_texture(color);
+    pass.shading_rate = rates;
+    FX_CHECK(pass_alone(device, &pass) == FX_RHI_OK);
+    /* A tile short, across and down; more than there are tiles is no harm. */
+    pass.shading_rate = texture(device, RATE(.width = TILES - 1, .height = TILES));
+    FX_CHECK(pass_alone(device, &pass) == FX_RHI_INVALID_ARGUMENT && says(device, "shading_rate_tile"));
+    pass.shading_rate = texture(device, RATE(.width = TILES, .height = TILES - 1));
+    FX_CHECK(pass_alone(device, &pass) == FX_RHI_INVALID_ARGUMENT && says(device, "shading_rate_tile"));
+    pass.shading_rate = texture(device, RATE(.width = TILES * 2, .height = TILES * 2));
+    FX_CHECK(pass_alone(device, &pass) == FX_RHI_OK);
+    /* A surface's tiles are counted by the size it has now. */
+    fx_rhi_pass_desc shown = to_surface(surface(device, TARGET_SIDE, TARGET_SIDE)), larger = to_surface(surface(device, TARGET_SIDE, TARGET_SIDE * 2));
+    shown.shading_rate = larger.shading_rate = rates;
+    FX_CHECK(pass_alone(device, &shown) == FX_RHI_OK);
+    FX_CHECK(pass_alone(device, &larger) == FX_RHI_INVALID_ARGUMENT && says(device, "shading_rate_tile"));
+    /* A pass of depth alone has a size too. */
+    fx_rhi_pass_desc deep = {.depth = fx_rhi_depth_to(texture(device, TEX(.width = TARGET_SIDE, .height = TARGET_SIDE * 2, .format = FX_RHI_DEPTH32_FLOAT, .usage = RT)))};
+    deep.shading_rate = rates;
+    FX_CHECK(pass_alone(device, &deep) == FX_RHI_INVALID_ARGUMENT && says(device, "shading_rate_tile"));
+
+    /* Not made for it, still being written, and gone. */
+    pass.shading_rate = texture(device, TEX(.width = TILES, .height = TILES, .format = FX_RHI_R8_UINT));
+    FX_CHECK(pass_alone(device, &pass) == FX_RHI_INVALID_ARGUMENT && says(device, "USAGE_SHADING_RATE"));
+    pass.shading_rate = rates;
+    fx_rhi_begin(device);
+    fx_rhi_cmd_barrier_texture(device, rates, FX_RHI_ACCESS_STORAGE);
+    fx_rhi_cmd_begin_pass(device, &pass);
+    fx_rhi_cmd_end_pass(device);
+    FX_CHECK(fx_rhi_submit(device) == FX_RHI_INVALID_ARGUMENT && says(device, "STORAGE"));
+    fx_rhi_destroy_texture(device, rates);
+    FX_CHECK(pass_alone(device, &pass) == FX_RHI_INVALID_ARGUMENT && says(device, "not alive"));
+    fx_rhi_device_close(device);
+
+    /* Where the device takes no rates neither the picture nor its pass is had. */
+    device = nothing();
+    FX_CHECK(!fx_rhi_device_caps(device)->limits.shading_rate_tile && !fx_rhi_device_caps(device)->limits.shading_rates);
+    FX_CHECK(try_texture(device, RATE(.width = 8, .height = 8)) == FX_RHI_UNSUPPORTED && says(device, "shading rate"));
+    pass = to_texture(texture(device, TEX(.width = 8, .height = 8, .usage = RT)));
+    pass.shading_rate = texture(device, TEX(.width = 8, .height = 8, .format = FX_RHI_R8_UINT));
+    FX_CHECK(pass_alone(device, &pass) == FX_RHI_UNSUPPORTED && says(device, "shading rate"));
+    fx_rhi_device_close(device);
+}
+
 static void fewer_colour_attachments(void) {
     fx_rhi_device *device = tweaked(modest_caps);
     fx_rhi_pass_desc pass = to_texture(texture(device, TEX(.width = 8, .height = 8, .usage = RT)));
@@ -899,6 +979,7 @@ int main(void) {
     generate_mips_outside_a_pass();
     fewer_colour_attachments();
     an_upscale_is_checked_and_copied();
+    a_shading_rate_picture_is_checked();
     choosing_a_backend();
     formats_know_their_sizes();
     the_log_prints_without_a_c_library();

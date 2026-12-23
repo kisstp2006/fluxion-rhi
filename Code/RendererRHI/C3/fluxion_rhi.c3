@@ -105,6 +105,7 @@ constset Format : inline CInt
 	BC6H_RGB_UFLOAT, BC7_RGBA_UNORM, BC7_RGBA_UNORM_SRGB,
 	ETC2_RGB8_UNORM, ETC2_RGB8_UNORM_SRGB, ETC2_RGBA8_UNORM, ETC2_RGBA8_UNORM_SRGB,
 	ASTC_4X4_UNORM, ASTC_4X4_UNORM_SRGB, ASTC_6X6_UNORM, ASTC_6X6_UNORM_SRGB, ASTC_8X8_UNORM, ASTC_8X8_UNORM_SRGB,
+	R8_UINT, // read with Load or written by shaders; never filtered, blended or drawn into
 	COUNT,
 }
 
@@ -141,8 +142,11 @@ struct BufferDesc
 }
 
 constset Dimension : inline CInt { D2 = 0, CUBE = 1, D3 = 2, D2_ARRAY = 3 }
-<* Zero is SAMPLED. STORAGE: shaders write it, a level at a time, where the format's support says so. *>
-constset Usage : inline uint { SAMPLED = 1, RENDER_TARGET = 2, STORAGE = 4 }
+<*
+ Zero is SAMPLED. STORAGE: shaders write it, a level at a time, where the format's support says so.
+ SHADING_RATE: a pass's shading_rate, with Feature.SHADING_RATE; R8_UINT, D2, one level, one sample.
+*>
+constset Usage : inline uint { SAMPLED = 1, RENDER_TARGET = 2, STORAGE = 4, SHADING_RATE = 8 }
 
 struct TextureDesc
 {
@@ -342,11 +346,29 @@ struct DepthAttachment
 	char clear_stencil;
 }
 
+<*
+ How many pixels, width by height, one run of the fragment shader colours: a texel of a shading rate
+ picture, as the APIs read it. Limits.shading_rates says which a device has.
+*>
+constset ShadingRate : inline char
+{
+	SHADE_1X1 = 0, SHADE_1X2 = 1,
+	SHADE_2X1 = 4, SHADE_2X2 = 5, SHADE_2X4 = 6,
+	SHADE_4X2 = 9, SHADE_4X4 = 10,
+}
+
 struct PassDesc
 {
 	uint color_count;
 	ColorAttachment[MAX_COLOR_ATTACHMENTS] colors;
 	DepthAttachment depth;
+	<*
+	 None: every pixel is shaded. Otherwise a Usage.SHADING_RATE texture, in READ, with a ShadingRate for
+	 every tile of Limits.shading_rate_tile pixels a side of the target; it alone sets the rate of the pass's
+	 draws, and only of this pass's. Depth and coverage stay a pixel's own; a discard throws away all the
+	 pixels its run of the shader colours.
+	*>
+	Texture shading_rate;
 }
 
 fn ColorAttachment color_to_texture(Texture texture) => { .texture = texture, .clear_color = { 0, 0, 0, 1 } };
@@ -474,6 +496,10 @@ struct Limits
 	<* Workgroups along each axis of a dispatch or mesh draw. *>
 	uint max_dispatch;
 	uint max_bindless_textures, max_bindless_samplers;
+	<* The side, in pixels, of what one texel of a shading rate picture covers; 0 without SHADING_RATE. *>
+	uint shading_rate_tile;
+	<* Bit 1 << ShadingRate for each rate the device has. *>
+	uint shading_rates;
 }
 
 constset Feature : inline uint
@@ -494,6 +520,8 @@ constset Feature : inline uint
 	HDR = 8192,
 	<* Device.cmd_upscale: Direct3D 12 and Vulkan on Windows, with AMD's library beside this one. *>
 	UPSCALE = 16384,
+	<* PassDesc.shading_rate: Direct3D 12 with variable shading rate tier 2. *>
+	SHADING_RATE = 32768,
 }
 
 struct Caps

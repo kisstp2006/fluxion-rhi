@@ -246,6 +246,24 @@ static fx_rhi_result color_attachment(fx_rhi_device *device, size_t at, const fx
     return FX_RHI_OK;
 }
 
+/* A shading rate picture has a texel for every tile of what the pass draws
+ * into; a surface, which leaves the shape empty, is asked for its size. */
+static fx_rhi_result shading_rate(fx_rhi_device *device, size_t at, const fx_rhi_pass_desc *pass, const shape *s) {
+    uint32_t tile = device->caps.limits.shading_rate_tile, size[2] = {s->width, s->height};
+    if (!(device->caps.features & FX_RHI_FEATURE_SHADING_RATE)) LACKS_AT("begin_pass: this device takes no shading rate from a picture");
+    const fx_rhi_texture_entry *t = fx_rhi__pool_get(&device->textures, pass->shading_rate.bits);
+    if (!t) REFUSE_AT("begin_pass: the shading rate picture is not alive");
+    if (!(t->usage & FX_RHI_USAGE_SHADING_RATE)) REFUSE_AT("begin_pass: the shading rate picture was not made with FX_RHI_USAGE_SHADING_RATE");
+    if (texture_access(device, t) != FX_RHI_ACCESS_READ) REFUSE_AT("begin_pass: the shading rate picture is in STORAGE - put a barrier to READ before");
+    if (!size[0]) {
+        const fx_rhi_surface_entry *into = fx_rhi__pool_get(&device->surfaces, pass->colors[0].surface.bits);
+        device->vt->surface_size(device->impl, into->native, size);
+    }
+    if ((uint64_t)t->width * tile < size[0] || (uint64_t)t->height * tile < size[1])
+        REFUSE_AT("begin_pass: the shading rate picture has fewer texels than the target has tiles of the device's shading_rate_tile");
+    return FX_RHI_OK;
+}
+
 static fx_rhi_result begin_pass(fx_rhi_device *device, size_t at, const fx_rhi_pass_desc *pass, uint32_t *samples) {
     fx_rhi_result r;
     if (!pass->color_count && !pass->depth.texture.bits) REFUSE_AT("begin_pass: a pass with nothing to draw into");
@@ -261,6 +279,7 @@ static fx_rhi_result begin_pass(fx_rhi_device *device, size_t at, const fx_rhi_p
         if (!fx_rhi_format_describe(t->format)->depth) REFUSE_AT("begin_pass: the depth attachment is not a depth format");
         if ((r = subresource(device, at, t, pass->depth.mip_level, pass->depth.layer, &s))) return r;
     }
+    if (pass->shading_rate.bits && (r = shading_rate(device, at, pass, &s))) return r;
     *samples = s.samples;
     return FX_RHI_OK;
 }

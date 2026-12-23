@@ -46,6 +46,7 @@ static const fx_rhi_format_info formats[FX_RHI_FORMAT_COUNT] = {
     [FX_RHI_ASTC_6X6_UNORM_SRGB] = BLOCK(16, 6, 4, false, true),
     [FX_RHI_ASTC_8X8_UNORM] = BLOCK(16, 8, 4, false, false),
     [FX_RHI_ASTC_8X8_UNORM_SRGB] = BLOCK(16, 8, 4, false, true),
+    [FX_RHI_R8_UINT] = PLAIN(1, 1),
 };
 
 const fx_rhi_format_info *fx_rhi_format_describe(fx_rhi_format format) {

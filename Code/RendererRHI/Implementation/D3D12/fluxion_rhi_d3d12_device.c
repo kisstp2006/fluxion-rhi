@@ -36,12 +36,14 @@ static void compute_caps(d3d12_device *d) {
         .max_dispatch = D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION,
         .max_bindless_textures = tiered ? D3D12_BINDLESS_TEXTURES : 0,
         .max_bindless_samplers = tiered ? D3D12_BINDLESS_SAMPLERS : 0,
+        .shading_rate_tile = d->rate_tile,
+        .shading_rates = d->rates,
     };
     c->features = FX_RHI_FEATURE_SAMPLER_BORDER | FX_RHI_FEATURE_SAMPLER_LOD_BIAS | (d->query_heap ? FX_RHI_FEATURE_TIMESTAMPS : 0) |
                   FX_RHI_FEATURE_COMPUTE | FX_RHI_FEATURE_GRAPHICS_STORAGE | FX_RHI_FEATURE_INDIRECT | FX_RHI_FEATURE_INDIRECT_COUNT |
                   FX_RHI_FEATURE_HDR | (tiered ? FX_RHI_FEATURE_BINDLESS : 0) | (d->list6 ? FX_RHI_FEATURE_MESH_SHADERS : 0) |
                   (d->compute.queue ? FX_RHI_FEATURE_ASYNC_COMPUTE : 0) | (d->keeps_pipelines ? FX_RHI_FEATURE_PIPELINE_CACHE : 0) |
-                  (d->upscaler ? FX_RHI_FEATURE_UPSCALE : 0);
+                  (d->upscaler ? FX_RHI_FEATURE_UPSCALE : 0) | (d->list5 ? FX_RHI_FEATURE_SHADING_RATE : 0);
     for (uint32_t f = 1; f < FX_RHI_FORMAT_COUNT; f++) {
         const fx_rhi_d3d_format *n = fx_rhi_d3d_format_of((fx_rhi_format)f);
         if (!n) continue;
@@ -231,6 +233,7 @@ static void close_device(void *impl) {
     D3D12_RELEASE(d->root);
     D3D12_RELEASE(d->fence);
     D3D12_RELEASE(d->list6);
+    D3D12_RELEASE(d->list5);
     D3D12_RELEASE(d->graphics_list);
     D3D12_RELEASE(d->queue);
     D3D12_RELEASE(d->device2);
@@ -443,6 +446,21 @@ static D3D_SHADER_MODEL highest_shader_model(ID3D12Device *device) {
     return D3D_SHADER_MODEL_5_1;
 }
 
+/* Tier 2 of variable shading rates takes them from a picture. The rates of
+ * four pixels a side are the ones a device may lack. */
+static void ask_shading_rates(d3d12_device *d) {
+    D3D12_FEATURE_DATA_D3D12_OPTIONS6 options = {0};
+    if (FAILED(ID3D12Device_CheckFeatureSupport(d->device, D3D12_FEATURE_D3D12_OPTIONS6, &options, sizeof options)) ||
+        options.VariableShadingRateTier < D3D12_VARIABLE_SHADING_RATE_TIER_2 ||
+        FAILED(ID3D12GraphicsCommandList_QueryInterface(d->graphics_list, &fx_rhi_iid_d3d12_list5, (void **)&d->list5))) {
+        d->list5 = NULL;
+        return;
+    }
+    d->rate_tile = options.ShadingRateImageTileSize;
+    d->rates = 1u << FX_RHI_SHADE_1X1 | 1u << FX_RHI_SHADE_1X2 | 1u << FX_RHI_SHADE_2X1 | 1u << FX_RHI_SHADE_2X2;
+    if (options.AdditionalShadingRatesSupported) d->rates |= 1u << FX_RHI_SHADE_2X4 | 1u << FX_RHI_SHADE_4X2 | 1u << FX_RHI_SHADE_4X4;
+}
+
 /* The binding tier and the shader model; meshlets where the device has them
  * (shader model 6.5, a mesh tier) and the newer interfaces they are made and
  * drawn with. */
@@ -450,6 +468,7 @@ static void ask_features(d3d12_device *d) {
     D3D12_FEATURE_DATA_D3D12_OPTIONS options = {0};
     if (SUCCEEDED(ID3D12Device_CheckFeatureSupport(d->device, D3D12_FEATURE_D3D12_OPTIONS, &options, sizeof options))) d->tier = options.ResourceBindingTier;
     d->shader_model = highest_shader_model(d->device);
+    ask_shading_rates(d);
     D3D12_FEATURE_DATA_D3D12_OPTIONS7 options7 = {0};
     if (d->shader_model < D3D_SHADER_MODEL_6_5 ||
         FAILED(ID3D12Device_CheckFeatureSupport(d->device, D3D12_FEATURE_D3D12_OPTIONS7, &options7, sizeof options7)) ||

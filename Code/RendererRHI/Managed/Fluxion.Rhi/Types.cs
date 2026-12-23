@@ -48,6 +48,8 @@ public enum Format
     Bc6hRgbUfloat, Bc7RgbaUnorm, Bc7RgbaUnormSrgb,
     Etc2Rgb8Unorm, Etc2Rgb8UnormSrgb, Etc2Rgba8Unorm, Etc2Rgba8UnormSrgb,
     Astc4x4Unorm, Astc4x4UnormSrgb, Astc6x6Unorm, Astc6x6UnormSrgb, Astc8x8Unorm, Astc8x8UnormSrgb,
+    /// <summary>Read with Load or written by shaders; never filtered, blended or drawn into.</summary>
+    R8Uint,
     Count,
 }
 
@@ -78,8 +80,10 @@ internal unsafe struct BufferDesc
 
 public enum Dimension { D2, Cube, D3, D2Array }
 
-/// <summary>None is Sampled. Storage: shaders write it, a level at a time, where the format's support says so.</summary>
-[Flags] public enum Usage : uint { None = 0, Sampled = 1, RenderTarget = 2, Storage = 4 }
+/// <summary>None is Sampled. Storage: shaders write it, a level at a time, where the format's support says so.
+/// ShadingRate: a pass's <see cref="PassDesc.ShadingRate"/>, with <see cref="Features.ShadingRate"/>; R8Uint, D2, one
+/// level, one sample.</summary>
+[Flags] public enum Usage : uint { None = 0, Sampled = 1, RenderTarget = 2, Storage = 4, ShadingRate = 8 }
 
 /// <summary>A texture's shape; its first data and label are CreateTexture's arguments.</summary>
 public unsafe struct TextureDesc
@@ -313,11 +317,27 @@ public struct UpscaleDesc
     public UpscaleFlags Flags;
 }
 
+/// <summary>How many pixels, width by height, one run of the fragment shader colours: a texel of a shading rate
+/// picture, as the APIs read it. <see cref="Limits.HasRate"/> says which a device has.</summary>
+public enum ShadingRate : byte
+{
+    Shade1x1 = 0, Shade1x2 = 1,
+    Shade2x1 = 4, Shade2x2 = 5, Shade2x4 = 6,
+    Shade4x2 = 9, Shade4x4 = 10,
+}
+
 public struct PassDesc
 {
     public uint ColorCount;
     public ColorAttachments Colors;
     public DepthAttachment Depth;
+    /// <summary>
+    /// None: every pixel is shaded. Otherwise a <see cref="Usage.ShadingRate"/> texture, in Read, with a
+    /// <see cref="Rhi.ShadingRate"/> for every tile of <see cref="Limits.ShadingRateTile"/> pixels a side of the target;
+    /// it alone sets the rate of the pass's draws, and only of this pass's. Depth and coverage stay a pixel's own; a
+    /// discard throws away all the pixels its run of the shader colours.
+    /// </summary>
+    public Texture ShadingRate;
 
     public static PassDesc To(Texture texture)
     {
@@ -429,6 +449,12 @@ public struct Limits
     /// <summary>Workgroups along each axis of a dispatch or mesh draw.</summary>
     public uint MaxDispatch;
     public uint MaxBindlessTextures, MaxBindlessSamplers;
+    /// <summary>The side, in pixels, of what one texel of a shading rate picture covers; 0 without <see cref="Features.ShadingRate"/>.</summary>
+    public uint ShadingRateTile;
+    /// <summary>Bit 1 &lt;&lt; <see cref="ShadingRate"/> for each rate the device has.</summary>
+    public uint ShadingRates;
+
+    public readonly bool HasRate(ShadingRate rate) => (ShadingRates >> (int)rate & 1) != 0;
 }
 
 [Flags]
@@ -458,6 +484,8 @@ public enum Features : uint
     Hdr = 8192,
     /// <summary><see cref="CommandList.Upscale"/>: Direct3D 12 and Vulkan on Windows, with AMD's library beside this one.</summary>
     Upscale = 16384,
+    /// <summary><see cref="PassDesc.ShadingRate"/>: Direct3D 12 with variable shading rate tier 2.</summary>
+    ShadingRate = 32768,
 }
 
 [InlineArray((int)Format.Count)] public struct FormatSupports { private FormatSupport first; }
