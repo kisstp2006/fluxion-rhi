@@ -2,8 +2,14 @@
 // Writes the 64-byte records a ray scene is built from: one instance a
 // thread of the ray mesh at the address given, each spacing further along x,
 // numbered from ten times its index.
-cbuffer Instances : register(b0) { uint2 mesh; float spacing; };
-RWByteAddressBuffer records : register(u0);
+#ifdef __spirv__
+#define VK_BINDING(index, set) [[vk::binding(index, set)]]
+#else
+#define VK_BINDING(index, set)
+#endif
+
+VK_BINDING(0, 0) cbuffer Instances : register(b0) { uint2 mesh; float spacing; };
+VK_BINDING(0, 2) RWByteAddressBuffer records : register(u0);
 
 static const uint BYTES = 64;
 static const uint EVERY_RAY = 0xFFu << 24; // the mask, over the number

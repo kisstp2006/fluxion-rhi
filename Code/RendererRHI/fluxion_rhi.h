@@ -445,7 +445,8 @@ typedef struct fx_rhi_bindless_desc {
  * built from records, an instance each, of where a ray mesh stands. Both are
  * made and built where caps.features has FX_RHI_FEATURE_RAY_STRUCTURES, and
  * traced from compute and fragment shaders where it has
- * FX_RHI_FEATURE_RAY_QUERIES: a card may do the first and not the second.
+ * FX_RHI_FEATURE_RAY_QUERIES: a card may do the first and not the second,
+ * and on Vulkan every card does the first alone.
  *
  *     fx_rhi_cmd_build_ray_mesh(device, mesh, vertices, 0, indices, 0, FX_RHI_RAY_BUILD);
  *     fx_rhi_cmd_build_ray_scene(device, scene, instances, 0, instance_count);
@@ -759,9 +760,10 @@ enum {
     /* fx_rhi_cmd_upscale: Direct3D 12 and Vulkan on Windows, with AMD's
      * library beside this one. */
     FX_RHI_FEATURE_UPSCALE = 16384,
-    /* Ray meshes and scenes built, refitted and compacted... */
+    /* Ray meshes and scenes built, refitted and compacted, on Direct3D 12
+     * and Vulkan... */
     FX_RHI_FEATURE_RAY_STRUCTURES = 32768,
-    /* ...and traced from compute and fragment shaders. */
+    /* ...and traced from compute and fragment shaders, on Direct3D 12. */
     FX_RHI_FEATURE_RAY_QUERIES = 65536,
     /* fx_rhi_pass_desc.shading_rate: Direct3D 12 with variable shading rate
      * tier 2. */

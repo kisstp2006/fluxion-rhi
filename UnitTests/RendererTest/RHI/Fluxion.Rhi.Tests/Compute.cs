@@ -736,7 +736,7 @@ static unsafe partial class Program
 
     static void BeyondDrawingOnEachCard()
     {
-        string[] names = ["compute", "graphics-storage", "indirect", "indirect-count", "mesh", "bindless", "async-compute", "pipeline-cache", "hdr", "upscale", "shading-rate"];
+        string[] names = ["compute", "graphics-storage", "indirect", "indirect-count", "mesh", "bindless", "async-compute", "pipeline-cache", "hdr", "upscale", "ray-structures", "ray-queries", "shading-rate"];
         var list = new CommandList(32);
         foreach (Backend backend in (ReadOnlySpan<Backend>)[Backend.D3D11, Backend.D3D12, Backend.Vulkan])
             foreach (Adapter adapter in (ReadOnlySpan<Adapter>)[Adapter.HighPerformance, Adapter.LowPower])

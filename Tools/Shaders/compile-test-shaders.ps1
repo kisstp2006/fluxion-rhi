@@ -16,7 +16,7 @@ $tests = Join-Path $PSScriptRoot '..\..\Data\Base\Shaders\Tests'
 
 # HLSL to SPIR-V: name, stage. A texture slot is a combined image sampler.
 $hlslToSpirv = @(
-    @('fill', 'comp'), @('scale', 'comp'), @('arguments', 'comp'), @('ramp', 'comp'), @('texel', 'comp'),
+    @('fill', 'comp'), @('scale', 'comp'), @('arguments', 'comp'), @('ramp', 'comp'), @('texel', 'comp'), @('ray-instances', 'comp'),
     @('position-vertex', 'vert'), @('fullscreen-vertex', 'vert'), @('white-pixel', 'frag'),
     @('count-pixel', 'frag'), @('bindless-pixel', 'frag')
 )

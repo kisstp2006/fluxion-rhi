@@ -138,7 +138,6 @@ enum {
     D3D12_RESTLESS = 8,
     D3D12_ARENA = 1 << 20,                 /* a slot's upload arena, at least */
     D3D12_QUIET_FRAMES = 120,              /* presents with no new pipeline before the library is kept */
-    D3D12_COMPACT_SIZES = 65536,           /* compactable ray meshes alive at once: a 64 KiB page each, 4 GiB of them */
 };
 
 /* What a binding goes to: the core's draws, inside passes, and dispatches. */

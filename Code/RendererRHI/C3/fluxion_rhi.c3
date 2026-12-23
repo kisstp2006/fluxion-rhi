@@ -598,9 +598,9 @@ constset Feature : inline uint
 	HDR = 8192,
 	<* Device.cmd_upscale: Direct3D 12 and Vulkan on Windows, with AMD's library beside this one. *>
 	UPSCALE = 16384,
-	<* Ray meshes and scenes built, refitted and compacted... *>
+	<* Ray meshes and scenes built, refitted and compacted, on Direct3D 12 and Vulkan... *>
 	RAY_STRUCTURES = 32768,
-	<* ...and traced from compute and fragment shaders, as t0 of space 2 in HLSL. *>
+	<* ...and traced from compute and fragment shaders, on Direct3D 12, as t0 of space 2 in HLSL. *>
 	RAY_QUERIES = 65536,
 	<* PassDesc.shading_rate: Direct3D 12 with variable shading rate tier 2. *>
 	SHADING_RATE = 131072,

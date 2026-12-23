@@ -42,7 +42,15 @@
  * bound at two points); one whose pipeline reads a set that changed takes a
  * fresh one from the slot's pools, written whole: unbound slots read the
  * dummy buffer, texture and image. A pipeline binds only the sets its SPIR-V
- * names. */
+ * names.
+ *
+ * A ray mesh or scene is an acceleration structure in a buffer of its own.
+ * The open recording builds them, in scratch memory that is kept and used
+ * over; what one build leaves for the next is a memory barrier, put in only
+ * where something written is about to be read or something read written. What
+ * a compactable mesh needs is a query, written by the submit that built it.
+ * Shaders trace none of them: no set binds a scene, which would take
+ * VK_KHR_ray_query, and no card it could be tried on had that. */
 #ifndef FLUXION_RHI_VULKAN_H
 #define FLUXION_RHI_VULKAN_H
 
@@ -82,12 +90,14 @@ enum { VKR_DRAWING, VKR_DISPATCHING };
 /* A shader's stages, in the order a pipeline lists them. */
 enum { VKR_VERTEX, VKR_TASK, VKR_MESH, VKR_FRAGMENT, VKR_KERNEL, VKR_STAGES };
 
-/* A buffer's memory, mapped for its life where the CPU writes it, and the
- * last submission of each queue that used it. */
+/* A buffer's memory, mapped for its life where the CPU writes it, its
+ * address where its usage asks for one, and the last submission of each queue
+ * that used it. */
 typedef struct vkr_version {
     VkBuffer buffer;
     VkDeviceMemory memory;
     uint8_t *mapped;
+    VkDeviceAddress address;
     uint64_t busy[VKR_QUEUES];
 } vkr_version;
 
@@ -209,12 +219,59 @@ typedef struct vkr_compute {
     uint64_t submitted, completed;
 } vkr_compute;
 
-enum { VKR_GRAVE_VERSION, VKR_GRAVE_TEXTURE, VKR_GRAVE_SAMPLER, VKR_GRAVE_PIPELINE, VKR_GRAVE_POOL };
+/* An acceleration structure and the buffer it is in. */
+typedef struct vkr_placed { VkAccelerationStructureKHR handle; vkr_version memory; } vkr_placed;
+
+enum { VKR_GRAVE_VERSION, VKR_GRAVE_TEXTURE, VKR_GRAVE_SAMPLER, VKR_GRAVE_PIPELINE, VKR_GRAVE_POOL, VKR_GRAVE_PLACED };
 typedef struct vkr_grave {
     uint64_t serial[VKR_QUEUES];
     uint32_t kind;
-    union { vkr_version version; vkr_texture *texture; VkSampler sampler; vkr_pipeline *pipeline; VkDescriptorPool pool; } u;
+    union { vkr_version version; vkr_texture *texture; VkSampler sampler; vkr_pipeline *pipeline; VkDescriptorPool pool; vkr_placed placed; } u;
 } vkr_grave;
+
+/* A ray mesh's or scene's structure, and what a build of its shape takes. */
+typedef struct vkr_structure {
+    vkr_placed placed;
+    VkDeviceAddress address;
+    uint64_t bytes;
+    uint64_t full;             /* what a build of its shape needs */
+    uint64_t build_scratch, refit_scratch;
+    VkAccelerationStructureTypeKHR type;
+    VkBuildAccelerationStructureFlagsKHR flags;
+    uint64_t written;          /* the run of builds, vkr_rays' run, that wrote it last; 0: its memory holds nothing */
+} vkr_structure;
+
+typedef struct vkr_ray_mesh {
+    vkr_structure structure;
+    VkAccelerationStructureGeometryKHR *geometry; /* a range each, its buffers' addresses filled in by a build */
+    VkAccelerationStructureBuildRangeInfoKHR *counts; /* and its triangles */
+    fx_rhi_ray_range *ranges;
+    uint32_t range_count, vertex_stride, index_size;
+    bool compactable;
+    uint32_t size_index;       /* a compactable one's query */
+    uint64_t size_told;        /* the serial its size is written by; 0: none asked */
+    uint64_t compacted;        /* that size, once read */
+    bool moved;                /* into it, since its last build */
+    bool listed;               /* among those this submit built */
+    struct vkr_ray_mesh *next_built;
+} vkr_ray_mesh;
+
+typedef struct vkr_ray_scene { vkr_structure structure; } vkr_ray_scene;
+
+/* What builds share: scratch memory, what the recordings so far have written
+ * and read of structures with no barrier after, and the compactable meshes'
+ * sizes. */
+typedef struct vkr_rays {
+    bool on;                   /* the device builds structures */
+    VkPhysicalDeviceAccelerationStructurePropertiesKHR limits;
+    vkr_version scratch;
+    uint64_t scratch_size, scratch_used;
+    bool wrote, read;
+    uint64_t run;              /* the builds since the last barrier, numbered from 1 */
+    VkQueryPool sizes;
+    fx_rhi__slots size_slots;
+    vkr_ray_mesh *built;       /* the first of the compactable meshes this submit built */
+} vkr_rays;
 
 /* Layout moves gathered into one vkCmdPipelineBarrier. */
 enum { VKR_MOVES = 2 * FX_RHI_MAX_COLOR_ATTACHMENTS + 2 };
@@ -253,8 +310,9 @@ typedef struct vkr_masks {
     VkAccessFlags read_access;
 } vkr_masks;
 
-/* Commands Fluxion Vulkan's table has not got: Vulkan 1.2's and
- * VK_EXT_mesh_shader's. NULL where the device has not got them. */
+/* Commands Fluxion Vulkan's table has not got: Vulkan 1.2's,
+ * VK_EXT_mesh_shader's and VK_KHR_acceleration_structure's. NULL where the
+ * device has not got them. */
 typedef struct vkr_commands {
     PFN_vkCmdDrawIndirectCount drawIndirectCount;
     PFN_vkCmdDrawIndexedIndirectCount drawIndexedIndirectCount;
@@ -263,6 +321,14 @@ typedef struct vkr_commands {
     PFN_vkCmdDrawMeshTasksIndirectCountEXT drawMeshTasksIndirectCount;
     PFN_vkWaitSemaphores waitSemaphores;
     PFN_vkGetSemaphoreCounterValue getSemaphoreCounterValue;
+    PFN_vkGetBufferDeviceAddress getBufferDeviceAddress;
+    PFN_vkCreateAccelerationStructureKHR createAccelerationStructure;
+    PFN_vkDestroyAccelerationStructureKHR destroyAccelerationStructure;
+    PFN_vkGetAccelerationStructureBuildSizesKHR getAccelerationStructureBuildSizes;
+    PFN_vkGetAccelerationStructureDeviceAddressKHR getAccelerationStructureDeviceAddress;
+    PFN_vkCmdBuildAccelerationStructuresKHR cmdBuildAccelerationStructures;
+    PFN_vkCmdCopyAccelerationStructureKHR cmdCopyAccelerationStructure;
+    PFN_vkCmdWriteAccelerationStructuresPropertiesKHR cmdWriteAccelerationStructuresProperties;
 } vkr_commands;
 
 typedef struct vkr_device {
@@ -295,6 +361,7 @@ typedef struct vkr_device {
     uint64_t wait_compute;     /* a compute value the graphics queue's next submissions wait for */
     uint64_t uploaded;         /* the serial of the last recording that copied into a buffer */
     vkr_compute compute;
+    vkr_rays rays;
     vkr_grave *graves;
     uint32_t grave_count, grave_capacity;
     vkr_texture **outside;     /* the outside textures, handed back at the end of every submit */
@@ -390,6 +457,16 @@ static inline VkImageSubresourceRange vkr_range(VkImageAspectFlags aspect, uint3
     return (VkImageSubresourceRange){aspect, mip, mips, layer, layers};
 }
 
+/* Rays (fluxion_rhi_vulkan_rays.c). */
+void fx_rhi__vk_open_rays(vkr_device *d);
+void fx_rhi__vk_close_rays(vkr_device *d);
+void fx_rhi__vk_free_placed(vkr_device *d, const vkr_placed *p);
+fx_rhi_result fx_rhi__vk_build_ray_mesh(vkr_device *d, vkr_ray_mesh *m, vkr_buffer *vertices, vkr_buffer *indices, const fx_rhi_command *c);
+fx_rhi_result fx_rhi__vk_compact_ray_mesh(vkr_device *d, vkr_ray_mesh *m);
+fx_rhi_result fx_rhi__vk_build_ray_scene(vkr_device *d, vkr_ray_scene *s, vkr_buffer *instances, const fx_rhi_command *c);
+/* The end of every submit on the graphics queue, and of one given up. */
+void fx_rhi__vk_ask_sizes(vkr_device *d);
+
 /* Across the other files. */
 VkFormat fx_rhi__vk_format(fx_rhi_format format);
 VkSampleCountFlagBits fx_rhi__vk_samples(uint32_t count);
@@ -434,6 +511,12 @@ void fx_rhi__vk_destroy_shader(void *impl, void *native);
 fx_rhi_result fx_rhi__vk_create_pipeline(void *impl, const fx_rhi_pipeline_desc *desc, void *shader, fx_rhi_log *log, void **native);
 fx_rhi_result fx_rhi__vk_create_compute_pipeline(void *impl, const fx_rhi_compute_pipeline_desc *desc, void *shader, fx_rhi_log *log, void **native);
 void fx_rhi__vk_destroy_pipeline(void *impl, void *native);
+fx_rhi_result fx_rhi__vk_create_ray_mesh(void *impl, const fx_rhi_ray_mesh_desc *desc, void **native);
+void fx_rhi__vk_destroy_ray_mesh(void *impl, void *native);
+void fx_rhi__vk_ray_mesh_info(void *impl, void *native, fx_rhi_ray_info *out);
+fx_rhi_result fx_rhi__vk_create_ray_scene(void *impl, const fx_rhi_ray_scene_desc *desc, void **native);
+void fx_rhi__vk_destroy_ray_scene(void *impl, void *native);
+void fx_rhi__vk_ray_scene_info(void *impl, void *native, fx_rhi_ray_info *out);
 fx_rhi_result fx_rhi__vk_create_surface(void *impl, const fx_rhi_surface_desc *desc, void **native);
 void fx_rhi__vk_destroy_surface(void *impl, void *native);
 fx_rhi_result fx_rhi__vk_resize_surface(void *impl, void *native, uint32_t width, uint32_t height);

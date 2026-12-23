@@ -47,6 +47,13 @@ bool fx_rhi__make_slots(fx_rhi__slots *slots, uint32_t first, uint32_t limit);
 bool fx_rhi__take(fx_rhi__slots *slots, uint32_t *index);
 void fx_rhi__give(fx_rhi__slots *slots, uint32_t index);
 
+/* What every backend that builds ray structures keeps for them. */
+enum {
+    FX_RHI__RAY_SCRATCH_LEAST = 8 << 20, /* the block of scratch memory kept from the first build on */
+    FX_RHI__RAY_SCRATCH_MOST = 64 << 20, /* larger builds have a buffer of their own */
+    FX_RHI__COMPACT_SIZES = 65536,       /* compactable ray meshes alive at once: at a 64 KiB page each, 4 GiB of them */
+};
+
 typedef struct fx_rhi__native { void *native; } fx_rhi__native;
 typedef struct fx_rhi__shader_entry { void *native; uint32_t stages; } fx_rhi__shader_entry;
 /* A buffer's bytes on their way back: the backend's copy, or the core's own where they were read at once. */

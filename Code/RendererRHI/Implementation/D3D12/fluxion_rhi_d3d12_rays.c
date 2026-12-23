@@ -4,11 +4,7 @@
  * need, and the sizes compactable meshes could have. */
 #include "fluxion_rhi_d3d12.h"
 
-enum {
-    SCRATCH_ALIGNMENT = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BYTE_ALIGNMENT,
-    SCRATCH_LEAST = 8 << 20,  /* the kept block, from the first build on */
-    SCRATCH_MOST = 64 << 20,  /* larger builds have a buffer of their own */
-};
+enum { SCRATCH_ALIGNMENT = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BYTE_ALIGNMENT };
 
 /* Builds where the device has them, tier 1.0 up; tracing in compute and
  * fragment shaders from tier 1.1, with shader model 6.5 to write it in and
@@ -75,8 +71,8 @@ static fx_rhi_result scratch(d3d12_device *d, uint64_t size, D3D12_GPU_VIRTUAL_A
     d3d12_rays *rays = &d->rays;
     size = (size + SCRATCH_ALIGNMENT - 1) / SCRATCH_ALIGNMENT * SCRATCH_ALIGNMENT;
     if (size > rays->scratch_size || !rays->scratch) { /* a refit may need none, and still wants an address */
-        bool own = size > SCRATCH_MOST;
-        uint64_t grown = SCRATCH_LEAST;
+        bool own = size > FX_RHI__RAY_SCRATCH_MOST;
+        uint64_t grown = FX_RHI__RAY_SCRATCH_LEAST;
         while (grown < size) grown *= 2;
         ID3D12Resource *made;
         fx_rhi_result r = fx_rhi__d3d12_committed_buffer(d, D3D12_HEAP_TYPE_DEFAULT, own ? size : grown, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
@@ -152,9 +148,9 @@ static D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS mesh_inputs(const d3
 /* The sizes compactable meshes are told, made with the first of them. */
 static fx_rhi_result open_sizes(d3d12_device *d) {
     d3d12_rays *rays = &d->rays;
-    enum { BYTES = D3D12_COMPACT_SIZES * sizeof(uint64_t) };
+    enum { BYTES = FX_RHI__COMPACT_SIZES * sizeof(uint64_t) };
     if (rays->sizes_mapped) return FX_RHI_OK;
-    if (!rays->size_slots.free && !fx_rhi__make_slots(&rays->size_slots, 0, D3D12_COMPACT_SIZES)) return FX_RHI_OUT_OF_MEMORY;
+    if (!rays->size_slots.free && !fx_rhi__make_slots(&rays->size_slots, 0, FX_RHI__COMPACT_SIZES)) return FX_RHI_OUT_OF_MEMORY;
     fx_rhi_result r = FX_RHI_OK;
     if (!rays->sizes)
         r = fx_rhi__d3d12_committed_buffer(d, D3D12_HEAP_TYPE_DEFAULT, BYTES, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON, &rays->sizes);

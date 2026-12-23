@@ -101,8 +101,10 @@ fx_rhi_result fx_rhi__vk_create_buffer(void *impl, const fx_rhi_buffer_desc *des
      * never renamed: it keeps no copy. */
     if (!storage && !(b->shadow = calloc(1, size))) return free(b), FX_RHI_OUT_OF_MEMORY;
     b->size = size, b->storage = storage;
+    static const VkBufferUsageFlags for_rays = VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
     b->usage = usages[desc->kind] | (storage ? VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT : 0) |
-               (desc->usage & FX_RHI_BUFFER_INDIRECT ? VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT : 0) | (hosted ? 0 : VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+               (desc->usage & FX_RHI_BUFFER_INDIRECT ? VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT : 0) | (hosted ? 0 : VK_BUFFER_USAGE_TRANSFER_DST_BIT) |
+               (desc->usage & FX_RHI_BUFFER_RAYS ? for_rays : 0);
     size_t initial = desc->data ? (desc->data_size < size ? desc->data_size : size) : 0;
     if (initial && b->shadow) memcpy(b->shadow, desc->data, initial);
     b->written = initial;

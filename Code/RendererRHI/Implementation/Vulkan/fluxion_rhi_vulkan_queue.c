@@ -69,6 +69,7 @@ static void free_grave(vkr_device *d, const vkr_grave *g) {
     case VKR_GRAVE_SAMPLER: d->vk.destroySampler(d->device, g->u.sampler, NULL); break;
     case VKR_GRAVE_PIPELINE: fx_rhi__vk_free_pipeline(d, g->u.pipeline); break;
     case VKR_GRAVE_POOL: d->vk.destroyDescriptorPool(d->device, g->u.pool, NULL); break;
+    case VKR_GRAVE_PLACED: fx_rhi__vk_free_placed(d, &g->u.placed); break;
     }
 }
 
@@ -169,12 +170,13 @@ fx_rhi_result fx_rhi__vk_finish(vkr_device *d) {
 fx_rhi_result fx_rhi__vk_flush(vkr_device *d) { return d->recording ? fx_rhi__vk_finish(d) : FX_RHI_OK; }
 
 /* A submit that failed part-way: its pass ended (every texture back where it
- * waits), its outside textures handed back, and what was recorded handed
- * over, so every acquired image is waited for and the next recording starts
- * clean. */
+ * waits), what the ray meshes it built need asked, its outside textures
+ * handed back, and what was recorded handed over, so every acquired image is
+ * waited for and the next recording starts clean. */
 void fx_rhi__vk_abandon(vkr_device *d) {
     if (!d->recording) return;
     fx_rhi__vk_end_pass(d);
+    fx_rhi__vk_ask_sizes(d);
     fx_rhi__vk_hand_back(d);
     fx_rhi__vk_finish(d);
 }
@@ -188,7 +190,8 @@ int32_t fx_rhi__vk_memory_type(const vkr_device *d, uint32_t allowed, VkMemoryPr
 }
 
 /* With extra where there is memory that has it, without where not; shared
- * by both queues' families where they are two, so either may use it. */
+ * by both queues' families where they are two, so either may use it. One
+ * whose usage asks for an address has memory that gives it one. */
 fx_rhi_result fx_rhi__vk_buffer(vkr_device *d, VkDeviceSize size, VkBufferUsageFlags usage, VkMemoryPropertyFlags wanted, VkMemoryPropertyFlags extra,
                                 vkr_version *out) {
     memset(out, 0, sizeof *out);
@@ -201,7 +204,9 @@ fx_rhi_result fx_rhi__vk_buffer(vkr_device *d, VkDeviceSize size, VkBufferUsageF
     d->vk.getBufferMemoryRequirements(d->device, out->buffer, &need);
     int32_t type = fx_rhi__vk_memory_type(d, need.memoryTypeBits, wanted | extra);
     if (type < 0) type = fx_rhi__vk_memory_type(d, need.memoryTypeBits, wanted);
-    VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, NULL, need.size, (uint32_t)type};
+    bool addressed = usage & VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+    VkMemoryAllocateFlagsInfo flags = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO, NULL, VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT, 0};
+    VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, addressed ? &flags : NULL, need.size, (uint32_t)type};
     if (type < 0) vr = VK_ERROR_OUT_OF_DEVICE_MEMORY;
     else if (!(vr = d->vk.allocateMemory(d->device, &ai, NULL, &out->memory)) && !(vr = d->vk.bindBufferMemory(d->device, out->buffer, out->memory, 0)) &&
              (wanted & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT))
@@ -212,6 +217,8 @@ fx_rhi_result fx_rhi__vk_buffer(vkr_device *d, VkDeviceSize size, VkBufferUsageF
         memset(out, 0, sizeof *out);
         return fx_rhi__vk_result(vr);
     }
+    VkBufferDeviceAddressInfo at = {VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, NULL, out->buffer};
+    if (addressed) out->address = d->more.getBufferDeviceAddress(d->device, &at);
     return FX_RHI_OK;
 }
 

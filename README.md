@@ -223,7 +223,8 @@ it stands, a number of the caller's, a mask, flags and its mesh's address.
 `fx_rhi_cmd_set_ray_scene` gives a dispatch, or a pass's draws, the scene
 their shaders trace with HLSL's `RayQuery`. Two capabilities tell what a card
 does: `FX_RHI_FEATURE_RAY_STRUCTURES` builds, and
-`FX_RHI_FEATURE_RAY_QUERIES` traces too.
+`FX_RHI_FEATURE_RAY_QUERIES` traces too. Direct3D 12 has both, Vulkan the first
+alone.
 
 A mesh made with `FX_RHI_RAY_REFITTABLE` is refitted (`FX_RHI_RAY_REFIT`) where
 its vertices moved, for less than a build. One made with
@@ -289,7 +290,7 @@ from one source. What has to agree between them:
 | Storage texture in slot `n` | | `RWTexture2D`, `register(u(8 + n))` | set 2, binding `8 + n`, its format named |
 | Bindless table | | an unbounded `Texture2D` array at `register(t0, space1)` and a `SamplerState` array at `register(s0, space1)` | set 3: samplers at binding 0, sampled images at 1, as many as the table holds |
 | Task and mesh stages | | DXIL in `fx_rhi_shader_desc.dxil`, shader model 6.5 | `TaskEXT` and `MeshEXT` |
-| Ray scene | | `RaytracingAccelerationStructure`, `register(t0, space2)`, traced with `RayQuery` in DXIL of shader model 6.5 | |
+| Ray scene | | `RaytracingAccelerationStructure`, `register(t0, space2)`, traced with `RayQuery` in DXIL of shader model 6.5 | Bound by no backend yet; Fluxion Shader names it set 2, binding 12 |
 
 Sixteen texture slots on every backend, and at least eight uniform buffer
 slots: twelve on Vulkan and Direct3D 12, fourteen on Direct3D 11. A part of a
@@ -391,15 +392,18 @@ least power where there are two.
 | `PIPELINE_CACHE` | No | A pipeline library | A pipeline cache |
 | `HDR`: scRGB and HDR10 surfaces | Where the display takes them | Where the display takes them | With `VK_EXT_swapchain_colorspace`, where the display takes them |
 | `UPSCALE`: AMD FSR 3.1 | No | With `amd_fidelityfx_dx12.dll` beside this library, on Windows | With `amd_fidelityfx_vk.dll` beside this library, on Windows |
-| `RAY_STRUCTURES`: ray meshes and scenes built, refitted and compacted | No | From ray tracing tier 1.0 | No |
-| `RAY_QUERIES`: rays traced from compute and fragment shaders | No | From ray tracing tier 1.1, with shader model 6.5 | No |
+| `RAY_STRUCTURES`: ray meshes and scenes built, refitted and compacted | No | From ray tracing tier 1.0 | With `VK_KHR_acceleration_structure`, `VK_KHR_deferred_host_operations` and `bufferDeviceAddress` |
+| `RAY_QUERIES`: rays traced from compute and fragment shaders | No | From ray tracing tier 1.1, with shader model 6.5 | No: binding a scene takes `VK_KHR_ray_query`, and no card this was tested on has it |
+| `SHADING_RATE`: a picture sets a pass's rates | No | With variable shading rate tier 2 | No: Fluxion Vulkan has no `vkGetPhysicalDeviceFragmentShadingRatesKHR` to ask which rates there are |
 
 On Direct3D 12 each ray mesh and scene is a resource of its own, which takes
 whole 64 KiB pages of the card's memory whatever its `bytes` say: a mesh of a
-few triangles costs as much as one of a few hundred. Up to 65536 meshes made
-with `FX_RHI_RAY_COMPACTABLE` can be alive at once; the next is refused as out
-of memory.
-| `SHADING_RATE`: a picture sets a pass's rates | No | With variable shading rate tier 2 | No: Fluxion Vulkan has no `vkGetPhysicalDeviceFragmentShadingRatesKHR` to ask which rates there are |
+few triangles costs as much as one of a few hundred. On Vulkan each is an
+allocation of its own, as every buffer and texture is, and some drivers allow
+no more than 4096 of those at once. Up to 65536 meshes made with
+`FX_RHI_RAY_COMPACTABLE` can be alive at once; the next is refused as out of
+memory. On a GTX 1660 Ti the sizes are the same on both: a mesh of 4608
+triangles is 350976 bytes, compacted 295424, and a scene of 96 instances 16640.
 
 ## Speed
 
@@ -481,7 +485,7 @@ function added reads 46.5 µs, so most of that is where the code lands.
 ```bash
 zig build test                    # the C API on none, the GL and WebGL rules, Direct3D on WARP
 zig build test-gpu                # every backend this machine has, on its GPU, and beyond drawing on each card
-zig build test-rays               # ray meshes and scenes on Direct3D 12's software device (test-gpu: on each card too)
+zig build test-rays               # ray meshes and scenes on Direct3D 12's software device (test-gpu: on each card, and on Vulkan, too)
 zig build native                  # fluxion_rhi (shared) and fluxion_rhi_static
 zig build native -Dffx=<folder>   # and AMD's two FSR DLLs from <folder> beside the shared one
 zig build native -Dtarget=wasm32-freestanding

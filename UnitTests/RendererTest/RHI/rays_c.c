@@ -1,12 +1,12 @@
 /* SPDX-License-Identifier: MIT OR Apache-2.0 */
 /* Ray meshes and scenes on Direct3D 12, on the software device (with
- * "software" as its argument, on that one alone) and each card: what a ray
- * traced by a shader meets is what trying every triangle here says it should,
- * and builds, refits and compactions change nothing they should not. A card
- * whose shaders trace no rays builds, refits and compacts all the same; a
- * device that does neither refuses. The shaders are the files in
- * Data/Base/Shaders/Tests, their DXIL built by
- * Tools/Shaders/compile-test-shaders.ps1. */
+ * "software" as its argument, on that one alone) and each card, and on
+ * Vulkan: what a ray traced by a shader meets is what trying every triangle
+ * here says it should, and builds, refits and compactions change nothing they
+ * should not. A card whose shaders trace no rays, and every one on Vulkan,
+ * builds, refits and compacts all the same; a device that does neither
+ * refuses. The shaders are the files in Data/Base/Shaders/Tests, their DXIL
+ * and SPIR-V built by Tools/Shaders/compile-test-shaders.ps1. */
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -31,7 +31,12 @@ static const char ray_instances_hlsl[] = {
 #embed "../../../Data/Base/Shaders/Tests/ray-instances.hlsl"
     , 0};
 
+static _Alignas(4) const unsigned char ray_instances_spv[] = {
+#embed "../../../Data/Base/Shaders/Tests/ray-instances.spv"
+};
+
 #define BYTES(a) (const void *)(a), sizeof(a)
+#define WORDS(a) (const uint32_t *)(const void *)(a), sizeof(a) / 4
 #define COUNT(a) (uint32_t)(sizeof(a) / sizeof *(a))
 
 enum {
@@ -581,7 +586,6 @@ static void compaction_changes_no_hit(fx_rhi_device *device) {
     fx_rhi_cmd_compact_ray_mesh(device, b.mesh);
     FX_CHECK(submitted(device));
     fx_rhi_ray_info after = info_of(device, b.mesh);
-    printf("    a sheet of %d triangles: %llu bytes, compacted %llu\n", GRID_INDICES / 3, (unsigned long long)before.bytes, (unsigned long long)after.bytes);
     FX_CHECK(after.address != before.address && after.bytes == needed && after.compacted_bytes == needed);
     fx_rhi_ray_instance one = standing(device, b.mesh);
     fx_rhi_begin(device);
@@ -649,7 +653,7 @@ static void one_list_builds_and_traces(fx_rhi_device *device) {
 static void a_shader_writes_the_instances(fx_rhi_device *device) {
     enum { WRITTEN = 4, SPACING = 2 }; /* ray-instances' threads */
     fx_rhi_shader shader;
-    fx_rhi_shader_desc sd = {.hlsl = {.compute = ray_instances_hlsl}};
+    fx_rhi_shader_desc sd = {.hlsl = {.compute = ray_instances_hlsl}, .spirv = {.compute = WORDS(ray_instances_spv)}};
     FX_REQUIRE(said(device, fx_rhi_create_shader(device, &sd, &shader), "create_shader") == FX_RHI_OK);
     fx_rhi_pipeline writer;
     FX_REQUIRE(fx_rhi_create_compute_pipeline(device, &(fx_rhi_compute_pipeline_desc){.shader = shader}, &writer) == FX_RHI_OK);
@@ -757,6 +761,93 @@ static void the_compute_queue_traces(fx_rhi_device *device) {
 
 /* ---- Builds alone ------------------------------------------------------- */
 
+/* A mesh stays where it was made through builds and refits, is told what it
+ * needs only once the GPU has built it, goes to another address compacted,
+ * stays there refitted, and has its full size again built anew. */
+static void a_mesh_moves_only_when_compacted(fx_rhi_device *device) {
+    shape waves = sheet(0.4f);
+    built b = mesh_of(device, &waves, FX_RHI_RAY_REFITTABLE | FX_RHI_RAY_COMPACTABLE);
+    fx_rhi_ray_info made = info_of(device, b.mesh);
+    FX_CHECK(made.address && made.bytes && !made.compacted_bytes);
+    FX_CHECK(fx_rhi_flush(device) == FX_RHI_OK);
+    fx_rhi_begin(device);
+    build(device, &b, FX_RHI_RAY_BUILD);
+    build(device, &b, FX_RHI_RAY_BUILD);
+    FX_CHECK(submitted(device));
+    fx_rhi_ray_info now = info_of(device, b.mesh);
+    FX_CHECK(now.address == made.address && now.bytes == made.bytes && !now.compacted_bytes); /* not handed to the GPU yet */
+    uint64_t needed = compacted_size(device, b.mesh);
+    FX_CHECK(needed && needed <= made.bytes);
+    fx_rhi_begin(device);
+    build(device, &b, FX_RHI_RAY_REFIT);
+    FX_CHECK(submitted(device));
+    now = info_of(device, b.mesh);
+    FX_CHECK(now.address == made.address && now.compacted_bytes == needed);
+    fx_rhi_begin(device);
+    fx_rhi_cmd_compact_ray_mesh(device, b.mesh);
+    FX_CHECK(submitted(device));
+    fx_rhi_ray_info compacted = info_of(device, b.mesh);
+    printf("    a sheet of %d triangles: %llu bytes, compacted %llu\n", GRID_INDICES / 3, (unsigned long long)made.bytes, (unsigned long long)compacted.bytes);
+    FX_CHECK(compacted.address != made.address && compacted.bytes == needed && compacted.compacted_bytes == needed);
+    fx_rhi_begin(device);
+    fx_rhi_cmd_compact_ray_mesh(device, b.mesh); /* already */
+    build(device, &b, FX_RHI_RAY_REFIT);
+    FX_CHECK(submitted(device));
+    now = info_of(device, b.mesh);
+    FX_CHECK(now.address == compacted.address && now.bytes == needed);
+    fx_rhi_begin(device);
+    build(device, &b, FX_RHI_RAY_BUILD);
+    FX_CHECK(submitted(device));
+    now = info_of(device, b.mesh);
+    FX_CHECK(now.bytes == made.bytes && !now.compacted_bytes);
+    FX_CHECK(compacted_size(device, b.mesh) == needed);
+    destroy(device, &b);
+}
+
+/* What a mesh built of these buffers would take compacted. */
+static uint64_t size_built_of(fx_rhi_device *device, const fx_rhi_ray_mesh_desc *desc, const float *vertices, size_t vertex_bytes, uint32_t vertex_offset,
+                              const uint16_t *indices, size_t index_bytes, uint32_t index_offset) {
+    built b = {.vertices = buffer_of(device, FX_RHI_VERTEX_BUFFER, FX_RHI_BUFFER_RAYS, vertex_bytes, vertices),
+               .indices = buffer_of(device, FX_RHI_INDEX_BUFFER, FX_RHI_BUFFER_RAYS, index_bytes, indices)};
+    FX_REQUIRE(said(device, fx_rhi_create_ray_mesh(device, desc, &b.mesh), "create_ray_mesh") == FX_RHI_OK);
+    fx_rhi_begin(device);
+    fx_rhi_cmd_build_ray_mesh(device, b.mesh, b.vertices, vertex_offset, b.indices, index_offset, FX_RHI_RAY_BUILD);
+    FX_CHECK(submitted(device));
+    uint64_t bytes = compacted_size(device, b.mesh);
+    destroy(device, &b);
+    return bytes;
+}
+
+/* A build reads what its ranges, stride and offsets say and nothing beside:
+ * a triangle with a corner that is no number is none, so where compaction
+ * gains, a mesh that read one takes another size than the same sheet laid out
+ * plainly. The sheet's halves are scattered here, each with its own copy of
+ * the vertices, and all that no range reads is no number. */
+static void a_build_reads_what_its_ranges_say(fx_rhi_device *device) {
+    enum { HALF = GRID_INDICES / 2, SKIPPED = 5, STRIDE = 5, ALL = SKIPPED + 2 * GRID_VERTICES };
+    static uint16_t plain[GRID_INDICES], scattered[SKIPPED + GRID_INDICES];
+    static float nowhere[GRID_VERTICES * 3], among[ALL * STRIDE];
+    shape waves = sheet(0.4f);
+    for (uint32_t i = 0; i < COUNT(nowhere); i++) nowhere[i] = NAN;
+    for (uint32_t i = 0; i < COUNT(among); i++) among[i] = NAN;
+    for (uint32_t i = 0; i < GRID_INDICES; i++) {
+        uint32_t vertex = waves.indices[i], half = i / HALF, copy = 1 - half;
+        plain[i] = (uint16_t)vertex;
+        scattered[SKIPPED + copy * HALF + i % HALF] = (uint16_t)vertex;
+        memcpy(&among[(SKIPPED + copy * GRID_VERTICES + vertex) * STRIDE], &waves.positions[vertex * 3], 3 * sizeof(float));
+    }
+    const fx_rhi_ray_range halves[] = {{.index_count = HALF}, {.first_index = HALF, .index_count = HALF}};
+    const fx_rhi_ray_range apart[] = {{.first_index = HALF, .index_count = HALF, .first_vertex = GRID_VERTICES}, {.index_count = HALF}};
+    fx_rhi_ray_mesh_desc desc = {.ranges = halves, .range_count = COUNT(halves), .vertex_count = GRID_VERTICES, .flags = FX_RHI_RAY_COMPACTABLE};
+    uint64_t together = size_built_of(device, &desc, waves.positions, sizeof nowhere, 0, plain, sizeof plain, 0);
+    uint64_t none = size_built_of(device, &desc, nowhere, sizeof nowhere, 0, plain, sizeof plain, 0);
+    desc.ranges = apart, desc.vertex_count = 2 * GRID_VERTICES, desc.vertex_stride = STRIDE * sizeof(float);
+    uint64_t read = size_built_of(device, &desc, among, sizeof among, SKIPPED * STRIDE * sizeof(float), scattered, sizeof scattered, SKIPPED * sizeof(uint16_t));
+    printf("    in two ranges %llu bytes compacted, scattered %llu, of no triangles %llu\n", (unsigned long long)together, (unsigned long long)read,
+           (unsigned long long)none);
+    FX_CHECK(read == together);
+}
+
 /* More builds in a list than the scratch memory holds at once, each right:
  * and refitted, compacted and refitted again over a few lists. */
 static void many_meshes_are_built_at_once(fx_rhi_device *device) {
@@ -772,7 +863,7 @@ static void many_meshes_are_built_at_once(fx_rhi_device *device) {
     uint64_t bytes = 0, compacted = 0;
     for (uint32_t i = 0; i < MESHES; i++) {
         bytes += info_of(device, all[i].mesh).bytes;
-        FX_CHECK(compacted_size(device, all[i].mesh) != 0);
+        FX_CHECK(compacted_size(device, all[i].mesh) == compacted_size(device, all[0].mesh));
     }
     fx_rhi_begin(device);
     for (uint32_t i = 0; i < MESHES; i++) fx_rhi_cmd_compact_ray_mesh(device, all[i].mesh);
@@ -783,11 +874,12 @@ static void many_meshes_are_built_at_once(fx_rhi_device *device) {
         instances[i] = standing(device, all[i].mesh);
         instances[i].number = i, instances[i].transform[0][3] = (float)(i * 2);
     }
-    printf("    %d of them: %llu bytes, compacted %llu\n", MESHES, (unsigned long long)bytes, (unsigned long long)compacted);
-    FX_CHECK(compacted <= bytes);
+    FX_CHECK(compacted && compacted <= bytes);
     fx_rhi_ray_scene scene = scene_of(device, instances, MESHES);
     fx_rhi_ray_info info;
     FX_CHECK(fx_rhi_ray_scene_info_of(device, scene, &info) == FX_RHI_OK && info.address && info.bytes);
+    printf("    %d of them: %llu bytes, compacted %llu; a scene of them %llu\n", MESHES, (unsigned long long)bytes, (unsigned long long)compacted,
+           (unsigned long long)info.bytes);
     if (has(device, FX_RHI_FEATURE_RAY_QUERIES)) {
         ray rays[MESHES];
         hit hits[MESHES];
@@ -843,7 +935,23 @@ static void none_of_it(fx_rhi_device *device) {
     FX_CHECK(fx_rhi_submit(device) == FX_RHI_UNSUPPORTED);
 }
 
+/* What is built is not traced where no shader can. */
+static void no_shader_traces(fx_rhi_device *device) {
+    fx_rhi_ray_scene scene = scene_for(device, 1);
+    fx_rhi_begin(device);
+    fx_rhi_cmd_build_ray_scene(device, scene, (fx_rhi_buffer){0}, 0, 0);
+    fx_rhi_cmd_set_ray_scene(device, scene);
+    FX_CHECK(fx_rhi_submit(device) == FX_RHI_UNSUPPORTED && strstr(fx_rhi_device_diagnostics(device), "FX_RHI_FEATURE_RAY_QUERIES"));
+    fx_rhi_begin(device);
+    fx_rhi_cmd_build_ray_scene(device, scene, (fx_rhi_buffer){0}, 0, 0);
+    FX_CHECK(submitted(device));
+    FX_CHECK(fx_rhi_flush(device) == FX_RHI_OK);
+    fx_rhi_destroy_ray_scene(device, scene);
+}
+
 static void builds_alone(fx_rhi_device *device) {
+    a_mesh_moves_only_when_compacted(device);
+    a_build_reads_what_its_ranges_say(device);
     a_shader_writes_the_instances(device);
     many_meshes_are_built_at_once(device);
     a_large_mesh_is_built(device);
@@ -886,13 +994,13 @@ static void on(fx_rhi_backend backend, bool software, fx_rhi_adapter adapter) {
     printf("rays: %s on %s: %s\n", fx_rhi_device_info(device).name, fx_rhi_device_info(device).renderer,
            queries ? "built and traced" : builds ? "built, not traced" : "none");
     FX_CHECK((builds || !queries) && (queries || !must_trace));
-    FX_CHECK(backend == FX_RHI_D3D12 || !builds);
+    FX_CHECK(backend == FX_RHI_D3D12 || (backend == FX_RHI_VULKAN && !queries) || !builds);
 #if defined(_WIN32)
     ID3D12InfoQueue *messages = messages_of(device);
 #endif
     if (!builds) none_of_it(device);
     else if (queries) traces(device);
-    else builds_alone(device);
+    else no_shader_traces(device), builds_alone(device);
 #if defined(_WIN32)
     if (messages) FX_CHECK(errors_among(messages) == 0);
 #endif

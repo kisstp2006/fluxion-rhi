@@ -60,13 +60,15 @@ VkSampleCountFlagBits fx_rhi__vk_samples(uint32_t count) { return count >= 1 && 
 /* ---- What it can do ----------------------------------------------------- */
 
 /* What the device was opened with beyond Vulkan 1.0, and what it says of
- * descriptors that are written after they are bound and of meshlets. */
+ * descriptors that are written after they are bound, of meshlets and of ray
+ * structures. */
 typedef struct vkr_enabled {
     VkPhysicalDeviceFeatures core;
     VkPhysicalDeviceVulkan11Features v11;
     VkPhysicalDeviceVulkan12Features v12;
     VkPhysicalDeviceSubgroupSizeControlFeatures subgroups;
     VkPhysicalDeviceMeshShaderFeaturesEXT mesh;
+    VkPhysicalDeviceAccelerationStructureFeaturesKHR rays;
     VkPhysicalDeviceDynamicRenderingFeatures dynamic;
     VkPhysicalDeviceVulkan12Properties v12_limits;
     VkPhysicalDeviceMeshShaderPropertiesEXT mesh_limits;
@@ -125,7 +127,7 @@ static void compute_caps(vkr_device *d, const vkr_enabled *enabled, uint32_t bin
                   (indirect ? FX_RHI_FEATURE_INDIRECT : 0) | (indirect && enabled->v12.drawIndirectCount ? FX_RHI_FEATURE_INDIRECT_COUNT : 0) |
                   (mesh ? FX_RHI_FEATURE_MESH_SHADERS : 0) | (bindless ? FX_RHI_FEATURE_BINDLESS : 0) |
                   (d->compute.queue ? FX_RHI_FEATURE_ASYNC_COMPUTE : 0) | (d->pipeline_cache ? FX_RHI_FEATURE_PIPELINE_CACHE : 0) |
-                  (d->hdr ? FX_RHI_FEATURE_HDR : 0) | (d->upscaler ? FX_RHI_FEATURE_UPSCALE : 0);
+                  (d->hdr ? FX_RHI_FEATURE_HDR : 0) | (d->upscaler ? FX_RHI_FEATURE_UPSCALE : 0) | (d->rays.on ? FX_RHI_FEATURE_RAY_STRUCTURES : 0);
     uint8_t color_counts = (uint8_t)(l->framebufferColorSampleCounts & 0xF) | 1, depth_counts = (uint8_t)(l->framebufferDepthSampleCounts & 0xF) | 1;
     for (uint32_t f = 1; f < FX_RHI_FORMAT_COUNT; f++) {
         if (!formats[f]) continue;
@@ -286,6 +288,7 @@ static void close_device(void *impl) {
         fx_rhi__vk_save_pipeline_cache(d);
         fx_rhi__vk_free_dummies(d);
         fx_rhi__vk_collect(d);
+        fx_rhi__vk_close_rays(d);
         fx_rhi__ffx_close(d->upscaler);
         fx_rhi__vk_free_version(d, &d->landing);
         for (uint32_t i = 0; i < 2 * VKR_SLOTS; i++) {
@@ -334,6 +337,12 @@ static const fx_rhi_backend_vtable vtable = {
     .create_pipeline = fx_rhi__vk_create_pipeline,
     .create_compute_pipeline = fx_rhi__vk_create_compute_pipeline,
     .destroy_pipeline = fx_rhi__vk_destroy_pipeline,
+    .create_ray_mesh = fx_rhi__vk_create_ray_mesh,
+    .destroy_ray_mesh = fx_rhi__vk_destroy_ray_mesh,
+    .ray_mesh_info = fx_rhi__vk_ray_mesh_info,
+    .create_ray_scene = fx_rhi__vk_create_ray_scene,
+    .destroy_ray_scene = fx_rhi__vk_destroy_ray_scene,
+    .ray_scene_info = fx_rhi__vk_ray_scene_info,
     .create_bindless = fx_rhi__vk_create_bindless,
     .destroy_bindless = fx_rhi__vk_destroy_bindless,
     .bindless_texture = fx_rhi__vk_bindless_texture,
@@ -442,7 +451,7 @@ typedef struct vkr_candidate {
     VkPhysicalDeviceProperties properties;
     uint32_t family, compute_family, compute_index;
     uint64_t luid; /* 0 where the driver has none valid */
-    bool needs_extension, swapchain, portability, mesh, subgroup_extension, memory_requirements2, dedicated;
+    bool needs_extension, swapchain, portability, mesh, rays, subgroup_extension, memory_requirements2, dedicated;
 } vkr_candidate;
 
 /* Dynamic rendering, a queue that draws and dispatches: Vulkan 1.3, or 1.2
@@ -462,6 +471,8 @@ static bool usable(vkr_device *d, VkPhysicalDevice pd, vkr_candidate *out) {
     out->swapchain = fx_vk_has_extension(have, count, VK_KHR_SWAPCHAIN_EXTENSION_NAME);
     out->portability = fx_vk_has_extension(have, count, "VK_KHR_portability_subset");
     out->mesh = fx_vk_has_extension(have, count, VK_EXT_MESH_SHADER_EXTENSION_NAME);
+    out->rays = fx_vk_has_extension(have, count, VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME) &&
+                fx_vk_has_extension(have, count, VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME);
     out->subgroup_extension = out->needs_extension && fx_vk_has_extension(have, count, VK_EXT_SUBGROUP_SIZE_CONTROL_EXTENSION_NAME);
     out->memory_requirements2 = fx_vk_has_extension(have, count, VK_KHR_GET_MEMORY_REQUIREMENTS_2_EXTENSION_NAME);
     out->dedicated = fx_vk_has_extension(have, count, VK_KHR_DEDICATED_ALLOCATION_EXTENSION_NAME);
@@ -527,7 +538,8 @@ static fx_rhi_result pick_device(vkr_device *d, const fx_rhi_device_desc *desc, 
 
 /* What the device offers of what fluxion-rhi uses, turned on: storage in
  * every stage, indirect draws (counted too), meshlets, bindless tables,
- * timeline semaphores for the compute queue, dynamic rendering; and what the
+ * timeline semaphores for the compute queue, ray structures and the buffer
+ * addresses they are built from, dynamic rendering; and what the
  * upscaler's shaders take wherever the device lists it, half floats, 16-bit
  * integers and storage, and a chosen subgroup size. */
 static void choose_features(vkr_device *d, const vkr_candidate *c, vkr_enabled *on) {
@@ -537,15 +549,18 @@ static void choose_features(vkr_device *d, const vkr_candidate *c, vkr_enabled *
         .v12 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES},
         .subgroups = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES},
         .mesh = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT},
+        .rays = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR},
     };
     offered.v11.pNext = &offered.v12;
-    offered.v12.pNext = sized ? (void *)&offered.subgroups : c->mesh ? (void *)&offered.mesh : NULL;
-    offered.subgroups.pNext = c->mesh ? &offered.mesh : NULL;
+    void **end = &offered.v12.pNext; /* of the chain, where its next structure goes */
+    if (sized) *end = &offered.subgroups, end = &offered.subgroups.pNext;
+    if (c->mesh) *end = &offered.mesh, end = &offered.mesh.pNext;
+    if (c->rays) *end = &offered.rays;
     VkPhysicalDeviceFeatures2 f2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &offered.v11};
     d->in.getPhysicalDeviceFeatures2(d->physical, &f2);
     const VkPhysicalDeviceFeatures *has = &f2.features;
     const VkPhysicalDeviceVulkan12Features *v12 = &offered.v12;
-    bool meshlets = offered.mesh.taskShader && offered.mesh.meshShader;
+    bool meshlets = offered.mesh.taskShader && offered.mesh.meshShader, rays = offered.rays.accelerationStructure && v12->bufferDeviceAddress;
     *on = (vkr_enabled){
         .core = {
             .samplerAnisotropy = has->samplerAnisotropy,
@@ -576,6 +591,7 @@ static void choose_features(vkr_device *d, const vkr_candidate *c, vkr_enabled *
             .descriptorBindingVariableDescriptorCount = v12->descriptorBindingVariableDescriptorCount,
             .descriptorBindingSampledImageUpdateAfterBind = v12->descriptorBindingSampledImageUpdateAfterBind,
             .descriptorBindingUpdateUnusedWhilePending = v12->descriptorBindingUpdateUnusedWhilePending,
+            .bufferDeviceAddress = rays,
         },
         .subgroups = {
             .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES,
@@ -583,35 +599,43 @@ static void choose_features(vkr_device *d, const vkr_candidate *c, vkr_enabled *
             .computeFullSubgroups = offered.subgroups.computeFullSubgroups,
         },
         .mesh = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT, .taskShader = meshlets, .meshShader = meshlets},
+        .rays = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR, .accelerationStructure = rays},
         .dynamic = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES, NULL, VK_TRUE},
         .v12_limits = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES},
         .mesh_limits = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_PROPERTIES_EXT},
     };
+    d->rays.limits.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_PROPERTIES_KHR;
     /* On Vulkan 1.2 the subgroups' structure needs its extension, which is turned on only where the feature is offered. */
     sized = c->properties.apiVersion >= VK_API_VERSION_1_3 || on->subgroups.subgroupSizeControl;
     on->v11.pNext = &on->v12;
-    on->v12.pNext = sized ? (void *)&on->subgroups : meshlets ? (void *)&on->mesh : (void *)&on->dynamic;
-    on->subgroups.pNext = meshlets ? (void *)&on->mesh : (void *)&on->dynamic;
-    on->mesh.pNext = &on->dynamic;
+    end = &on->v12.pNext;
+    if (sized) *end = &on->subgroups, end = &on->subgroups.pNext;
+    if (meshlets) *end = &on->mesh, end = &on->mesh.pNext;
+    if (rays) *end = &on->rays, end = &on->rays.pNext;
+    *end = &on->dynamic;
     if (d->in.getPhysicalDeviceProperties2) {
-        on->v12_limits.pNext = meshlets ? &on->mesh_limits : NULL;
+        end = &on->v12_limits.pNext;
+        if (meshlets) *end = &on->mesh_limits, end = &on->mesh_limits.pNext;
+        if (rays) *end = &d->rays.limits;
         VkPhysicalDeviceProperties2 p2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &on->v12_limits};
         d->in.getPhysicalDeviceProperties2(d->physical, &p2);
     }
 }
 
-/* A command of Vulkan 1.2's or VK_EXT_mesh_shader's, NULL where the device has not got it. */
+/* A command Fluxion Vulkan's table has not got, NULL where the device has not got it. */
 #define VKR_COMMAND(name) ((PFN_##name)d->in.getDeviceProcAddr(d->device, #name))
 
 static fx_rhi_result make_device(vkr_device *d, const vkr_candidate *c, vkr_enabled *on, const fx_rhi_vulkan_hooks *hooks) {
     d->physical = c->physical, d->properties = c->properties, d->family = c->family, d->luid = c->luid;
     choose_features(d, c, on);
-    const char *extensions[7];
+    const char *extensions[9];
     uint32_t n = 0;
     if (c->swapchain) extensions[n++] = VK_KHR_SWAPCHAIN_EXTENSION_NAME;
     if (c->needs_extension) extensions[n++] = VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME;
     if (c->portability) extensions[n++] = "VK_KHR_portability_subset";
     if (on->mesh.meshShader) extensions[n++] = VK_EXT_MESH_SHADER_EXTENSION_NAME;
+    if (on->rays.accelerationStructure)
+        extensions[n++] = VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME, extensions[n++] = VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME;
     if (c->subgroup_extension && on->subgroups.subgroupSizeControl) extensions[n++] = VK_EXT_SUBGROUP_SIZE_CONTROL_EXTENSION_NAME;
     /* Core since Vulkan 1.1, and turned on by their old names too, which the upscaler looks their commands up by. */
     if (c->memory_requirements2) extensions[n++] = VK_KHR_GET_MEMORY_REQUIREMENTS_2_EXTENSION_NAME;
@@ -653,6 +677,17 @@ static fx_rhi_result make_device(vkr_device *d, const vkr_candidate *c, vkr_enab
         if (d->more.drawMeshTasks && d->more.drawMeshTasksIndirect && (d->more.drawMeshTasksIndirectCount || !on->v12.drawIndirectCount))
             d->mesh_stages = VK_PIPELINE_STAGE_TASK_SHADER_BIT_EXT | VK_PIPELINE_STAGE_MESH_SHADER_BIT_EXT;
     }
+    if (on->rays.accelerationStructure) {
+        d->more.getBufferDeviceAddress = VKR_COMMAND(vkGetBufferDeviceAddress);
+        d->more.createAccelerationStructure = VKR_COMMAND(vkCreateAccelerationStructureKHR);
+        d->more.destroyAccelerationStructure = VKR_COMMAND(vkDestroyAccelerationStructureKHR);
+        d->more.getAccelerationStructureBuildSizes = VKR_COMMAND(vkGetAccelerationStructureBuildSizesKHR);
+        d->more.getAccelerationStructureDeviceAddress = VKR_COMMAND(vkGetAccelerationStructureDeviceAddressKHR);
+        d->more.cmdBuildAccelerationStructures = VKR_COMMAND(vkCmdBuildAccelerationStructuresKHR);
+        d->more.cmdCopyAccelerationStructure = VKR_COMMAND(vkCmdCopyAccelerationStructureKHR);
+        d->more.cmdWriteAccelerationStructuresProperties = VKR_COMMAND(vkCmdWriteAccelerationStructuresPropertiesKHR);
+    }
+    fx_rhi__vk_open_rays(d);
     d->in.getPhysicalDeviceMemoryProperties(d->physical, &d->memory);
     d->unified = d->properties.deviceType != VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
     d->uniform_range = d->properties.limits.maxUniformBufferRange;
@@ -661,11 +696,13 @@ static fx_rhi_result make_device(vkr_device *d, const vkr_candidate *c, vkr_enab
 }
 
 /* The stages and accesses that read what a queue reads, and the shaders
- * that write: the compute queue's are compute and indirect arguments alone. */
+ * that write: the compute queue's are compute and indirect arguments alone.
+ * A ray structure's build reads its buffers as a shader does. */
 static void make_masks(vkr_device *d) {
     VkPipelineStageFlags shaders = VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | d->mesh_stages;
     VkAccessFlags reads = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_UNIFORM_READ_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT;
-    d->masks[VKR_GRAPHICS] = (vkr_masks){shaders | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_VERTEX_INPUT_BIT, shaders,
+    VkPipelineStageFlags builds = d->rays.on ? VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR : 0;
+    d->masks[VKR_GRAPHICS] = (vkr_masks){shaders | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_VERTEX_INPUT_BIT | builds, shaders,
                                          reads | VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_INDEX_READ_BIT};
     d->masks[VKR_COMPUTE] = (vkr_masks){VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, reads};
 }

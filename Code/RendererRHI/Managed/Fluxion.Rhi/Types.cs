@@ -548,9 +548,9 @@ public enum Features : uint
     Hdr = 8192,
     /// <summary><see cref="CommandList.Upscale"/>: Direct3D 12 and Vulkan on Windows, with AMD's library beside this one.</summary>
     Upscale = 16384,
-    /// <summary>Ray meshes and scenes built, refitted and compacted...</summary>
+    /// <summary>Ray meshes and scenes built, refitted and compacted, on Direct3D 12 and Vulkan...</summary>
     RayStructures = 32768,
-    /// <summary>...and traced from compute and pixel shaders, as t0 of space 2 in HLSL.</summary>
+    /// <summary>...and traced from compute and pixel shaders, on Direct3D 12, as t0 of space 2 in HLSL.</summary>
     RayQueries = 65536,
     /// <summary><see cref="PassDesc.ShadingRate"/>: Direct3D 12 with variable shading rate tier 2.</summary>
     ShadingRate = 131072,

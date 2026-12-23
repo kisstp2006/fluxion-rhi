@@ -74,6 +74,7 @@ const d3d12_sources: []const []const u8 = &.{
 const vulkan_sources: []const []const u8 = &.{
     "Vulkan/fluxion_rhi_vulkan_device.c",
     "Vulkan/fluxion_rhi_vulkan_queue.c",
+    "Vulkan/fluxion_rhi_vulkan_rays.c",
     "Vulkan/fluxion_rhi_vulkan_resources.c",
     "Vulkan/fluxion_rhi_vulkan_shaders.c",
     "Vulkan/fluxion_rhi_vulkan_surface.c",

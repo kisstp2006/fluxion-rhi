@@ -547,9 +547,13 @@ static fx_rhi_result run(vkr_device *d, fx_rhi_device *device, const fx_rhi_comm
     case FX_RHI_CMD_GENERATE_MIPS: fx_rhi__vk_generate_mips(d, texture_native(device, c->handle)); return FX_RHI_OK;
     case FX_RHI_CMD_UPSCALE: return upscale(d, device, c);
     case FX_RHI_CMD_BUILD_RAY_MESH:
-    case FX_RHI_CMD_COMPACT_RAY_MESH:
+        return fx_rhi__vk_build_ray_mesh(d, fx_rhi_ray_mesh_of(device, c->handle)->native, buffer_native(device, c->sampler),
+                                         buffer_native(device, c->u.ray_mesh.index_buffer), c);
+    case FX_RHI_CMD_COMPACT_RAY_MESH: return fx_rhi__vk_compact_ray_mesh(d, fx_rhi_ray_mesh_of(device, c->handle)->native);
     case FX_RHI_CMD_BUILD_RAY_SCENE:
-    case FX_RHI_CMD_SET_RAY_SCENE: return FX_RHI_UNSUPPORTED; /* the caps say none: the core refused them */
+        return fx_rhi__vk_build_ray_scene(d, fx_rhi_ray_scene_of(device, c->handle)->native,
+                                          c->u.ray_instances.count ? buffer_native(device, c->sampler) : NULL, c);
+    case FX_RHI_CMD_SET_RAY_SCENE: return FX_RHI_UNSUPPORTED; /* the caps say no shader traces: the core refused it */
     case FX_RHI_CMD_TIMESTAMP: {
         /* The marks are the graphics queue's: its clock is the one they read. */
         if (!d->queries || d->list_queue != VKR_GRAPHICS) return FX_RHI_OK;
@@ -564,7 +568,8 @@ static fx_rhi_result run(vkr_device *d, fx_rhi_device *device, const fx_rhi_comm
     return FX_RHI_INVALID_ARGUMENT;
 }
 
-/* Onto the open recording, the outside textures handed back after it;
+/* Onto the open recording, what the ray meshes it built need asked and the
+ * outside textures handed back after it;
  * handed over every VKR_MAX_LISTS submits so a program that never presents
  * or reads back still gets its work done. */
 fx_rhi_result fx_rhi__vk_submit(void *impl, fx_rhi_device *device, const fx_rhi_command *commands, size_t count, const fx_rhi_pass_desc *passes) {
@@ -580,6 +585,7 @@ fx_rhi_result fx_rhi__vk_submit(void *impl, fx_rhi_device *device, const fx_rhi_
         fx_rhi__vk_abandon(d);
         return r;
     }
+    fx_rhi__vk_ask_sizes(d);
     fx_rhi__vk_hand_back(d);
     return ++d->lists >= VKR_MAX_LISTS ? fx_rhi__vk_finish(d) : FX_RHI_OK;
 }
