@@ -359,7 +359,9 @@ least power where there are two.
 
 On Direct3D 12 each ray mesh and scene is a resource of its own, which takes
 whole 64 KiB pages of the card's memory whatever its `bytes` say: a mesh of a
-few triangles costs as much as one of a few hundred.
+few triangles costs as much as one of a few hundred. Up to 65536 meshes made
+with `FX_RHI_RAY_COMPACTABLE` can be alive at once; the next is refused as out
+of memory.
 
 ## Speed
 

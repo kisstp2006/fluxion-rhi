@@ -877,6 +877,9 @@ static void on(fx_rhi_backend backend, bool software, fx_rhi_adapter adapter) {
     fx_rhi_device *device;
     if (fx_rhi_device_open(&desc, &device) != FX_RHI_OK) {
         printf("rays: no %d device here, passed over\n", (int)backend);
+#if defined(_WIN32)
+        FX_CHECK(!must_trace); /* every Windows has it */
+#endif
         return;
     }
     bool builds = has(device, FX_RHI_FEATURE_RAY_STRUCTURES), queries = has(device, FX_RHI_FEATURE_RAY_QUERIES);
