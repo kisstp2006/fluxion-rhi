@@ -151,7 +151,14 @@ static fx_rhi_result open_sizes(vkr_device *d) {
     return fx_rhi__vk_result(d->vk.createQueryPool(d->device, &qi, NULL, &rays->sizes));
 }
 
+/* One is still listed where the submit that built it lost its recording
+ * part-way, and with it the place to ask for sizes. */
 static void release_mesh(vkr_device *d, vkr_ray_mesh *m) {
+    if (m->listed) {
+        vkr_ray_mesh **at = &d->rays.built;
+        while (*at != m) at = &(*at)->next_built;
+        *at = m->next_built;
+    }
     bury_placed(d, &m->structure);
     if (m->compactable) fx_rhi__give(&d->rays.size_slots, m->size_index);
     free(m->geometry);

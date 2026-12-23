@@ -569,9 +569,9 @@ static fx_rhi_result run(vkr_device *d, fx_rhi_device *device, const fx_rhi_comm
 }
 
 /* Onto the open recording, what the ray meshes it built need asked and the
- * outside textures handed back after it;
- * handed over every VKR_MAX_LISTS submits so a program that never presents
- * or reads back still gets its work done. */
+ * outside textures handed back after it; handed over every VKR_MAX_LISTS
+ * submits so a program that never presents or reads back still gets its work
+ * done. */
 fx_rhi_result fx_rhi__vk_submit(void *impl, fx_rhi_device *device, const fx_rhi_command *commands, size_t count, const fx_rhi_pass_desc *passes) {
     vkr_device *d = impl;
     fx_rhi_result r = fx_rhi__vk_ensure(d);

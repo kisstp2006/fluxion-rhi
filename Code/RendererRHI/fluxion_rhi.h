@@ -446,7 +446,7 @@ typedef struct fx_rhi_bindless_desc {
  * made and built where caps.features has FX_RHI_FEATURE_RAY_STRUCTURES, and
  * traced from compute and fragment shaders where it has
  * FX_RHI_FEATURE_RAY_QUERIES: a card may do the first and not the second,
- * and on Vulkan every card does the first alone.
+ * which none does on Vulkan.
  *
  *     fx_rhi_cmd_build_ray_mesh(device, mesh, vertices, 0, indices, 0, FX_RHI_RAY_BUILD);
  *     fx_rhi_cmd_build_ray_scene(device, scene, instances, 0, instance_count);
