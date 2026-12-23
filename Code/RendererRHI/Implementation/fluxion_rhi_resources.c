@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: MIT OR Apache-2.0 */
-/* Buffers, textures, samplers, shaders, pipelines and surfaces: each request
+/* Buffers, textures, samplers, shaders, pipelines, ray structures and surfaces: each request
  * checked against what is wrong everywhere (INVALID_ARGUMENT), then against
  * what this device lacks (UNSUPPORTED), before its backend is asked. */
 #include "fluxion_rhi_internal.h"
@@ -29,7 +29,7 @@ fx_rhi_result fx_rhi_create_buffer(fx_rhi_device *device, const fx_rhi_buffer_de
     if (desc.size == 0) return FX_RHI_REFUSE(device, "create_buffer: a buffer of zero bytes");
     if (desc.data && desc.data_size > desc.size) return FX_RHI_REFUSE(device, "create_buffer: more data than size");
     if ((unsigned)desc.kind > FX_RHI_STORAGE_BUFFER) return FX_RHI_REFUSE(device, "create_buffer: no such kind");
-    if (desc.usage & ~(uint32_t)(FX_RHI_BUFFER_STORAGE | FX_RHI_BUFFER_INDIRECT)) return FX_RHI_REFUSE(device, "create_buffer: no such usage");
+    if (desc.usage & ~(uint32_t)(FX_RHI_BUFFER_STORAGE | FX_RHI_BUFFER_INDIRECT | FX_RHI_BUFFER_RAYS)) return FX_RHI_REFUSE(device, "create_buffer: no such usage");
     if (desc.kind == FX_RHI_STORAGE_BUFFER) desc.usage |= FX_RHI_BUFFER_STORAGE;
     if (desc.kind == FX_RHI_UNIFORM_BUFFER && desc.usage) return FX_RHI_REFUSE(device, "create_buffer: a uniform buffer is for uniforms alone");
     bool storage = desc.usage & FX_RHI_BUFFER_STORAGE;
@@ -37,6 +37,8 @@ fx_rhi_result fx_rhi_create_buffer(fx_rhi_device *device, const fx_rhi_buffer_de
     if (storage && !has(device, FX_RHI_FEATURE_COMPUTE)) return FX_RHI_LACKS(device, "create_buffer: this device has no storage buffers");
     if ((desc.usage & FX_RHI_BUFFER_INDIRECT) && !has(device, FX_RHI_FEATURE_COMPUTE | FX_RHI_FEATURE_INDIRECT))
         return FX_RHI_LACKS(device, "create_buffer: this device has no indirect draws or dispatches");
+    if ((desc.usage & FX_RHI_BUFFER_RAYS) && !has(device, FX_RHI_FEATURE_RAY_STRUCTURES))
+        return FX_RHI_LACKS(device, "create_buffer: this device has no ray structures");
     fx_rhi_buffer_entry entry = {0};
     fx_rhi_result r = device->vt->create_buffer(device->impl, &desc, &entry.native);
     if (r) return r;
@@ -500,6 +502,70 @@ fx_rhi_result fx_rhi_bindless_sampler(fx_rhi_device *device, fx_rhi_bindless tab
     fx_rhi__native *s = fx_rhi__pool_get(&device->samplers, sampler.bits);
     if (!s) return FX_RHI_INVALID_HANDLE;
     return device->vt->bindless_sampler(device->impl, entry->native, index, s->native);
+}
+
+/* ---- Ray structures ----------------------------------------------------- */
+
+fx_rhi_result fx_rhi_create_ray_mesh(fx_rhi_device *device, const fx_rhi_ray_mesh_desc *in, fx_rhi_ray_mesh *out) {
+    enum { POSITION = 3 * sizeof(float), WORD = 4, MAX_RANGES = 1 << 24 };
+    out->bits = 0;
+    if (!has(device, FX_RHI_FEATURE_RAY_STRUCTURES)) return FX_RHI_LACKS(device, "create_ray_mesh: this device has no ray structures");
+    fx_rhi_ray_mesh_desc desc = *in;
+    if (!desc.vertex_stride) desc.vertex_stride = POSITION;
+    if (!desc.ranges || !desc.range_count || desc.range_count > MAX_RANGES) return FX_RHI_REFUSE(device, "create_ray_mesh: a ray mesh has from one range to 2^24");
+    if (desc.flags & ~(uint32_t)(FX_RHI_RAY_REFITTABLE | FX_RHI_RAY_FAST_BUILD | FX_RHI_RAY_COMPACTABLE)) return FX_RHI_REFUSE(device, "create_ray_mesh: no such flag");
+    if ((unsigned)desc.index_format > FX_RHI_INDEX_U32) return FX_RHI_REFUSE(device, "create_ray_mesh: no such index format");
+    if (desc.vertex_stride < POSITION || desc.vertex_stride % WORD)
+        return FX_RHI_REFUSE(device, "create_ray_mesh: the vertex stride is a multiple of four that holds three floats");
+    if (!desc.vertex_count) return FX_RHI_REFUSE(device, "create_ray_mesh: a ray mesh of no vertices");
+    uint64_t indices = 0, end = 0;
+    for (uint32_t i = 0; i < desc.range_count; i++) {
+        const fx_rhi_ray_range *range = &desc.ranges[i];
+        if (!range->index_count || range->index_count % 3) return FX_RHI_REFUSE(device, "create_ray_mesh: a range is whole triangles, three indices each, and one at least");
+        if (range->first_vertex >= desc.vertex_count) return FX_RHI_REFUSE(device, "create_ray_mesh: a range's first_vertex is past the last vertex");
+        indices += range->index_count;
+        uint64_t last = (uint64_t)range->first_index + range->index_count;
+        if (last > end) end = last;
+    }
+    if (end > UINT32_MAX || indices / 3 > FX_RHI_MAX_RAY_TRIANGLES) return FX_RHI_REFUSE(device, "create_ray_mesh: more than FX_RHI_MAX_RAY_TRIANGLES");
+    fx_rhi_ray_mesh_entry entry = {.vertex_stride = desc.vertex_stride, .vertex_count = desc.vertex_count, .index_end = (uint32_t)end,
+                                   .index_format = desc.index_format, .flags = desc.flags};
+    fx_rhi_result r = device->vt->create_ray_mesh(device->impl, &desc, &entry.native);
+    return r ? r : keep(device, &device->ray_meshes, &entry, device->vt->destroy_ray_mesh, &out->bits);
+}
+
+void fx_rhi_destroy_ray_mesh(fx_rhi_device *device, fx_rhi_ray_mesh mesh) {
+    fx_rhi_ray_mesh_entry *entry = fx_rhi__pool_remove(&device->ray_meshes, mesh.bits);
+    if (entry) device->vt->destroy_ray_mesh(device->impl, entry->native);
+}
+
+fx_rhi_result fx_rhi_create_ray_scene(fx_rhi_device *device, const fx_rhi_ray_scene_desc *desc, fx_rhi_ray_scene *out) {
+    out->bits = 0;
+    if (!has(device, FX_RHI_FEATURE_RAY_STRUCTURES)) return FX_RHI_LACKS(device, "create_ray_scene: this device has no ray structures");
+    if (!desc->capacity || desc->capacity > FX_RHI_MAX_RAY_INSTANCES) return FX_RHI_REFUSE(device, "create_ray_scene: a capacity from one to FX_RHI_MAX_RAY_INSTANCES");
+    if (desc->flags & ~(uint32_t)FX_RHI_RAY_FAST_BUILD) return FX_RHI_REFUSE(device, "create_ray_scene: a scene's flags are FX_RHI_RAY_FAST_BUILD or none");
+    fx_rhi_ray_scene_entry entry = {.capacity = desc->capacity};
+    fx_rhi_result r = device->vt->create_ray_scene(device->impl, desc, &entry.native);
+    return r ? r : keep(device, &device->ray_scenes, &entry, device->vt->destroy_ray_scene, &out->bits);
+}
+
+void fx_rhi_destroy_ray_scene(fx_rhi_device *device, fx_rhi_ray_scene scene) {
+    fx_rhi_ray_scene_entry *entry = fx_rhi__pool_remove(&device->ray_scenes, scene.bits);
+    if (entry) device->vt->destroy_ray_scene(device->impl, entry->native);
+}
+
+fx_rhi_result fx_rhi_ray_mesh_info_of(fx_rhi_device *device, fx_rhi_ray_mesh mesh, fx_rhi_ray_info *out) {
+    fx_rhi_ray_mesh_entry *entry = fx_rhi__pool_get(&device->ray_meshes, mesh.bits);
+    if (!entry) return FX_RHI_INVALID_HANDLE;
+    device->vt->ray_mesh_info(device->impl, entry->native, out);
+    return FX_RHI_OK;
+}
+
+fx_rhi_result fx_rhi_ray_scene_info_of(fx_rhi_device *device, fx_rhi_ray_scene scene, fx_rhi_ray_info *out) {
+    fx_rhi_ray_scene_entry *entry = fx_rhi__pool_get(&device->ray_scenes, scene.bits);
+    if (!entry) return FX_RHI_INVALID_HANDLE;
+    device->vt->ray_scene_info(device->impl, entry->native, out);
+    return FX_RHI_OK;
 }
 
 /* ---- Surfaces ----------------------------------------------------------- */

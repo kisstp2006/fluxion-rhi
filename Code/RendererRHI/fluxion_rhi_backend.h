@@ -80,6 +80,24 @@ typedef struct fx_rhi_bindless_entry {
     uint32_t textures, samplers;
 } fx_rhi_bindless_entry;
 
+/* A ray mesh or scene: built is whether a list the device took built it;
+ * pending and listed are the core's, as a storage resource's are. */
+typedef struct fx_rhi_ray_mesh_entry {
+    void *native;
+    uint32_t vertex_stride, vertex_count, index_end; /* index_end: one past the last index a range reads */
+    fx_rhi_index_format index_format;
+    uint32_t flags;        /* FX_RHI_RAY_* */
+    uint8_t built, pending;
+    uint32_t listed;
+} fx_rhi_ray_mesh_entry;
+
+typedef struct fx_rhi_ray_scene_entry {
+    void *native;
+    uint32_t capacity;
+    uint8_t built, pending;
+    uint32_t listed;
+} fx_rhi_ray_scene_entry;
+
 /* A live handle's entry, or NULL. */
 FX_RHI_API fx_rhi_buffer_entry *fx_rhi_buffer_of(fx_rhi_device *device, uint64_t handle);
 FX_RHI_API fx_rhi_texture_entry *fx_rhi_texture_of(fx_rhi_device *device, uint64_t handle);
@@ -87,6 +105,8 @@ FX_RHI_API void *fx_rhi_sampler_of(fx_rhi_device *device, uint64_t handle);
 FX_RHI_API fx_rhi_pipeline_entry *fx_rhi_pipeline_of(fx_rhi_device *device, uint64_t handle);
 FX_RHI_API fx_rhi_surface_entry *fx_rhi_surface_of(fx_rhi_device *device, uint64_t handle);
 FX_RHI_API fx_rhi_bindless_entry *fx_rhi_bindless_of(fx_rhi_device *device, uint64_t handle);
+FX_RHI_API fx_rhi_ray_mesh_entry *fx_rhi_ray_mesh_of(fx_rhi_device *device, uint64_t handle);
+FX_RHI_API fx_rhi_ray_scene_entry *fx_rhi_ray_scene_of(fx_rhi_device *device, uint64_t handle);
 /* An upscale command's description: its slot indexes the copies the list keeps. */
 FX_RHI_API const fx_rhi_upscale_desc *fx_rhi_upscale_of(fx_rhi_device *device, uint32_t slot);
 
@@ -98,7 +118,8 @@ static inline uint32_t fx_rhi_texture_slices(const fx_rhi_texture_entry *t, uint
 /* Descriptions arrive resolved: a texture's mip_levels, depth_or_layers and
  * samples are the real counts and usage is not zero; a sampler's
  * max_anisotropy is between one and the device's most and its lod_max is
- * real; a pipeline's samples is not zero. */
+ * real; a pipeline's samples is not zero; a ray mesh's vertex_stride is not
+ * zero. */
 typedef struct fx_rhi_backend_vtable {
     void (*close)(void *impl);
     const char *(*renderer)(void *impl);
@@ -178,6 +199,16 @@ typedef struct fx_rhi_backend_vtable {
     /* May be NULL: the backend hands work over as it is submitted. Hands
      * everything submitted so far to the queue now, not waiting for it. */
     fx_rhi_result (*flush)(void *impl);
+    /* May be NULL where the caps have no ray structures. A mesh or scene is
+     * made at its full size with an address; its info is asked without
+     * waiting, compacted_bytes zero until it is known. What holds an address
+     * a build or a compaction left goes once the GPU is done with it. */
+    fx_rhi_result (*create_ray_mesh)(void *impl, const fx_rhi_ray_mesh_desc *desc, void **native);
+    void (*destroy_ray_mesh)(void *impl, void *native);
+    void (*ray_mesh_info)(void *impl, void *native, fx_rhi_ray_info *out);
+    fx_rhi_result (*create_ray_scene)(void *impl, const fx_rhi_ray_scene_desc *desc, void **native);
+    void (*destroy_ray_scene)(void *impl, void *native);
+    void (*ray_scene_info)(void *impl, void *native, fx_rhi_ray_info *out);
 } fx_rhi_backend_vtable;
 
 struct fx_rhi_opener {

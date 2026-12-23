@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // The C# layer on the device that draws nothing: the layouts the C core
 // shares, formats, resources, a frame recorded as one list and the refusals;
-// then, in Compute.cs, what each card does beyond drawing. Run with
+// then, in Compute.cs, what each card does beyond drawing, and in Rays.cs, rays
+// traced on Direct3D 12's software device. Run with
 // `zig build test-managed`.
 using System.Runtime.CompilerServices;
 using Fluxion.Rhi;
@@ -33,6 +34,7 @@ static partial class Program
         Check(Unsafe.SizeOf<DrawIndexedArguments>() == 20 && Unsafe.SizeOf<DispatchArguments>() == 12, "indirect arguments");
         Check(Unsafe.SizeOf<UpscaleDesc>() == 80, "an upscale's description");
         Check(Unsafe.SizeOf<OutsideTextureDesc>() == 96, "an outside texture's description");
+        Check(Unsafe.SizeOf<RayRange>() == 16 && Unsafe.SizeOf<RayInstance>() == 64 && Unsafe.SizeOf<RayInfo>() == 24, "ray meshes and instances");
     }
 
     static void Formats()
@@ -102,6 +104,18 @@ static partial class Program
         device.CmdUpscale(upscale);
         Check(Fails(() => device.Submit()) == Result.Unsupported, "an upscale without an upscaler, one at a time");
 
+        // Ray structures where the device builds none.
+        Check((device.Caps.Features & (Features.RayStructures | Features.RayQueries)) == 0, "no rays where nothing draws");
+        Check(Fails(() => device.CreateRayMesh([new RayRange(0, 3)], 3)) == Result.Unsupported, "a ray mesh where there are none");
+        Check(Fails(() => device.CreateRayScene(1)) == Result.Unsupported, "a ray scene where there are none");
+        Action<CommandList>[] rays = [l => l.BuildRayMesh(default, quad, quad), l => l.CompactRayMesh(default), l => l.BuildRayScene(default, quad, 1), l => l.SetRayScene(default)];
+        foreach (Action<CommandList> record in rays)
+        {
+            list.Clear();
+            record(list);
+            Check(Fails(() => device.Submit(list)) == Result.Unsupported, "a ray command where there are none");
+        }
+
         // One at a time, too.
         device.Begin();
         device.CmdBeginPass(PassDesc.To(target));
@@ -127,6 +141,7 @@ static partial class Program
         Formats();
         AFrame();
         HlslIsCompiledAhead();
+        RaysMeetATriangle();
         BeyondDrawingOnEachCard();
         Console.WriteLine($"Fluxion.Rhi: {checks} checks passed");
         return 0;

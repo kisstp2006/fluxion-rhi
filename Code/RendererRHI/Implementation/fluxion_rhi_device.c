@@ -110,6 +110,8 @@ fx_rhi_result fx_rhi_device_open_with(const fx_rhi_device_desc *desc, const fx_r
     fx_rhi__pool_init(&device->pipelines, sizeof(fx_rhi_pipeline_entry));
     fx_rhi__pool_init(&device->surfaces, sizeof(fx_rhi_surface_entry));
     fx_rhi__pool_init(&device->bindless, sizeof(fx_rhi_bindless_entry));
+    fx_rhi__pool_init(&device->ray_meshes, sizeof(fx_rhi_ray_mesh_entry));
+    fx_rhi__pool_init(&device->ray_scenes, sizeof(fx_rhi_ray_scene_entry));
     fx_rhi__pool_init(&device->readbacks, sizeof(fx_rhi__readback_entry));
     device->log.text = device->log_text;
     device->log.capacity = sizeof device->log_text;
@@ -148,6 +150,8 @@ void fx_rhi_device_close(fx_rhi_device *device) {
     DESTROY_ALL(pipelines, fx_rhi_pipeline_entry, destroy_pipeline);
     DESTROY_ALL(shaders, fx_rhi__shader_entry, destroy_shader);
     DESTROY_ALL(bindless, fx_rhi_bindless_entry, destroy_bindless);
+    DESTROY_ALL(ray_scenes, fx_rhi_ray_scene_entry, destroy_ray_scene);
+    DESTROY_ALL(ray_meshes, fx_rhi_ray_mesh_entry, destroy_ray_mesh);
     DESTROY_ALL(samplers, fx_rhi__native, destroy_sampler);
     DESTROY_ALL(textures, fx_rhi_texture_entry, destroy_texture);
     DESTROY_ALL(buffers, fx_rhi_buffer_entry, destroy_buffer);
@@ -197,6 +201,8 @@ fx_rhi_texture_entry *fx_rhi_texture_of(fx_rhi_device *device, uint64_t handle) 
 fx_rhi_pipeline_entry *fx_rhi_pipeline_of(fx_rhi_device *device, uint64_t handle) { return fx_rhi__pool_get(&device->pipelines, handle); }
 fx_rhi_surface_entry *fx_rhi_surface_of(fx_rhi_device *device, uint64_t handle) { return fx_rhi__pool_get(&device->surfaces, handle); }
 fx_rhi_bindless_entry *fx_rhi_bindless_of(fx_rhi_device *device, uint64_t handle) { return fx_rhi__pool_get(&device->bindless, handle); }
+fx_rhi_ray_mesh_entry *fx_rhi_ray_mesh_of(fx_rhi_device *device, uint64_t handle) { return fx_rhi__pool_get(&device->ray_meshes, handle); }
+fx_rhi_ray_scene_entry *fx_rhi_ray_scene_of(fx_rhi_device *device, uint64_t handle) { return fx_rhi__pool_get(&device->ray_scenes, handle); }
 
 void *fx_rhi_sampler_of(fx_rhi_device *device, uint64_t handle) {
     fx_rhi__native *entry = fx_rhi__pool_get(&device->samplers, handle);

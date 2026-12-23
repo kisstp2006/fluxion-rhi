@@ -757,6 +757,212 @@ static fx_rhi_result refuses(const fx_rhi_device_desc *desc, void **impl, const 
     return FX_RHI_NO_DEVICE;
 }
 
+/* ---- Rays --------------------------------------------------------------- */
+
+static void ray_caps(fx_rhi_caps *caps) {
+    caps->features |= FX_RHI_FEATURE_RAY_STRUCTURES | FX_RHI_FEATURE_RAY_QUERIES | FX_RHI_FEATURE_COMPUTE | FX_RHI_FEATURE_ASYNC_COMPUTE;
+}
+
+static void building_caps(fx_rhi_caps *caps) { caps->features |= FX_RHI_FEATURE_RAY_STRUCTURES; }
+
+/* A ray mesh or scene that is only its address; what a compaction needs is
+ * known when the test says so. */
+enum { RAY_ADDRESS = 0x1000, RAY_BYTES = 65536 };
+static uint64_t ray_compacted;
+static uint32_t rays_alive, ray_stride;
+
+static fx_rhi_result stub_ray_mesh(void *impl, const fx_rhi_ray_mesh_desc *desc, void **native) {
+    (void)impl;
+    ray_stride = desc->vertex_stride;
+    rays_alive++;
+    *native = &rays_alive;
+    return FX_RHI_OK;
+}
+static fx_rhi_result stub_ray_scene(void *impl, const fx_rhi_ray_scene_desc *desc, void **native) {
+    (void)impl, (void)desc;
+    rays_alive++;
+    *native = &rays_alive;
+    return FX_RHI_OK;
+}
+static void stub_ray_gone(void *impl, void *native) { (void)impl, (void)native, rays_alive--; }
+static void stub_ray_info(void *impl, void *native, fx_rhi_ray_info *out) {
+    (void)impl, (void)native;
+    *out = (fx_rhi_ray_info){RAY_ADDRESS, RAY_BYTES, ray_compacted};
+}
+static fx_rhi_result stub_submit_to(void *impl, fx_rhi_device *device, const fx_rhi_command *commands, size_t count, const fx_rhi_pass_desc *passes,
+                                    fx_rhi_queue queue, fx_rhi_queue wait_queue, uint64_t wait_value, uint64_t *done) {
+    (void)impl, (void)device, (void)commands, (void)count, (void)passes, (void)queue, (void)wait_queue, (void)wait_value;
+    *done = 1;
+    return FX_RHI_OK;
+}
+
+static fx_rhi_device *tracing(void (*caps)(fx_rhi_caps *)) {
+    fx_rhi_device *device = tweaked(caps);
+    tweaked_vtable.create_ray_mesh = stub_ray_mesh, tweaked_vtable.destroy_ray_mesh = stub_ray_gone, tweaked_vtable.ray_mesh_info = stub_ray_info;
+    tweaked_vtable.create_ray_scene = stub_ray_scene, tweaked_vtable.destroy_ray_scene = stub_ray_gone, tweaked_vtable.ray_scene_info = stub_ray_info;
+    tweaked_vtable.submit_to = stub_submit_to;
+    return device;
+}
+
+static fx_rhi_buffer ray_input(fx_rhi_device *device, fx_rhi_buffer_kind kind, uint32_t usage, size_t size) {
+    fx_rhi_buffer out = {0};
+    FX_REQUIRE(fx_rhi_create_buffer(device, &(fx_rhi_buffer_desc){.kind = kind, .usage = usage, .size = size}, &out) == FX_RHI_OK);
+    return out;
+}
+
+/* A quad: four positions, two triangles. */
+enum { QUAD_VERTICES = 4, QUAD_INDICES = 6 };
+static const fx_rhi_ray_range quad_range = {.index_count = QUAD_INDICES};
+#define QUAD(...) (&(fx_rhi_ray_mesh_desc){.ranges = &quad_range, .range_count = 1, .vertex_count = QUAD_VERTICES, __VA_ARGS__})
+
+static fx_rhi_result mesh_built(fx_rhi_device *device, fx_rhi_ray_mesh mesh, fx_rhi_buffer vertices, uint32_t vertex_offset, fx_rhi_buffer indices,
+                                uint32_t index_offset, fx_rhi_ray_build how) {
+    fx_rhi_begin(device);
+    fx_rhi_cmd_build_ray_mesh(device, mesh, vertices, vertex_offset, indices, index_offset, how);
+    return fx_rhi_submit(device);
+}
+
+static fx_rhi_result scene_built(fx_rhi_device *device, fx_rhi_ray_scene scene, fx_rhi_buffer instances, uint32_t offset, uint32_t count) {
+    fx_rhi_begin(device);
+    fx_rhi_cmd_build_ray_scene(device, scene, instances, offset, count);
+    return fx_rhi_submit(device);
+}
+
+static void a_ray_mesh_is_whole_triangles(void) {
+    FX_CHECK(sizeof(fx_rhi_ray_instance) == 64 && sizeof(fx_rhi_command) == 48);
+    fx_rhi_device *device = tracing(ray_caps);
+    fx_rhi_ray_mesh mesh;
+    FX_CHECK(fx_rhi_create_ray_mesh(device, QUAD(.label = "quad"), &mesh) == FX_RHI_OK && ray_stride == 12 && rays_alive == 1);
+    fx_rhi_ray_info info;
+    FX_CHECK(fx_rhi_ray_mesh_info_of(device, mesh, &info) == FX_RHI_OK && info.address == RAY_ADDRESS && info.bytes == RAY_BYTES);
+    fx_rhi_destroy_ray_mesh(device, mesh);
+    FX_CHECK(rays_alive == 0 && fx_rhi_ray_mesh_info_of(device, mesh, &info) == FX_RHI_INVALID_HANDLE);
+#define REFUSED(desc, why) FX_CHECK(fx_rhi_create_ray_mesh(device, desc, &mesh) == FX_RHI_INVALID_ARGUMENT && says(device, why) && !mesh.bits)
+    REFUSED(QUAD(.vertex_stride = 8), "vertex stride");
+    REFUSED(QUAD(.vertex_stride = 14), "vertex stride");
+    REFUSED(QUAD(.flags = 8), "no such flag");
+    REFUSED(QUAD(.index_format = (fx_rhi_index_format)2), "index format");
+    REFUSED((&(fx_rhi_ray_mesh_desc){.ranges = &quad_range, .range_count = 1}), "no vertices");
+    REFUSED((&(fx_rhi_ray_mesh_desc){.vertex_count = 3}), "from one range");
+    static const fx_rhi_ray_range half = {.index_count = 4}, none = {0}, past = {.index_count = 3, .first_vertex = QUAD_VERTICES};
+    static const fx_rhi_ray_range wraps = {.first_index = UINT32_MAX, .index_count = 3};
+    REFUSED((&(fx_rhi_ray_mesh_desc){.ranges = &half, .range_count = 1, .vertex_count = 4}), "whole triangles");
+    REFUSED((&(fx_rhi_ray_mesh_desc){.ranges = &none, .range_count = 1, .vertex_count = 4}), "whole triangles");
+    REFUSED((&(fx_rhi_ray_mesh_desc){.ranges = &past, .range_count = 1, .vertex_count = 4}), "first_vertex");
+    REFUSED((&(fx_rhi_ray_mesh_desc){.ranges = &wraps, .range_count = 1, .vertex_count = 4}), "FX_RHI_MAX_RAY_TRIANGLES");
+#undef REFUSED
+    fx_rhi_ray_scene scene;
+    FX_CHECK(fx_rhi_create_ray_scene(device, &(fx_rhi_ray_scene_desc){0}, &scene) == FX_RHI_INVALID_ARGUMENT && says(device, "capacity"));
+    FX_CHECK(fx_rhi_create_ray_scene(device, &(fx_rhi_ray_scene_desc){.capacity = FX_RHI_MAX_RAY_INSTANCES + 1}, &scene) == FX_RHI_INVALID_ARGUMENT);
+    FX_CHECK(fx_rhi_create_ray_scene(device, &(fx_rhi_ray_scene_desc){.capacity = 1, .flags = FX_RHI_RAY_REFITTABLE}, &scene) == FX_RHI_INVALID_ARGUMENT);
+    /* What is left alive goes with the device. */
+    FX_CHECK(fx_rhi_create_ray_scene(device, &(fx_rhi_ray_scene_desc){.capacity = 1}, &scene) == FX_RHI_OK);
+    FX_CHECK(fx_rhi_create_ray_mesh(device, QUAD(.vertex_stride = 32), &mesh) == FX_RHI_OK && ray_stride == 32);
+    fx_rhi_device_close(device);
+    FX_CHECK(rays_alive == 0);
+}
+
+static void a_ray_mesh_is_built_from_what_it_was_made_for(void) {
+    enum { STRIDE = 16, OFFSET = 8, VERTEX_BYTES = OFFSET + (QUAD_VERTICES - 1) * STRIDE + 12, INDEX_BYTES = 4 + QUAD_INDICES * 2 };
+    fx_rhi_device *device = tracing(ray_caps);
+    fx_rhi_buffer vertices = ray_input(device, FX_RHI_VERTEX_BUFFER, FX_RHI_BUFFER_RAYS | FX_RHI_BUFFER_STORAGE, VERTEX_BYTES);
+    fx_rhi_buffer indices = ray_input(device, FX_RHI_INDEX_BUFFER, FX_RHI_BUFFER_RAYS, INDEX_BYTES);
+    fx_rhi_buffer plain = buffer(device, FX_RHI_VERTEX_BUFFER, 256);
+    fx_rhi_ray_mesh mesh, still;
+    FX_REQUIRE(fx_rhi_create_ray_mesh(device, QUAD(.vertex_stride = STRIDE, .flags = FX_RHI_RAY_REFITTABLE | FX_RHI_RAY_COMPACTABLE), &mesh) == FX_RHI_OK);
+    FX_REQUIRE(fx_rhi_create_ray_mesh(device, QUAD(.vertex_stride = STRIDE), &still) == FX_RHI_OK);
+#define REFUSED(r, why) FX_CHECK((r) == FX_RHI_INVALID_ARGUMENT && says(device, why))
+    REFUSED(mesh_built(device, mesh, vertices, OFFSET, indices, 4, FX_RHI_RAY_REFIT), "never built");
+    REFUSED(mesh_built(device, mesh, plain, 0, indices, 4, FX_RHI_RAY_BUILD), "FX_RHI_BUFFER_RAYS");
+    REFUSED(mesh_built(device, mesh, vertices, OFFSET + 4, indices, 4, FX_RHI_RAY_BUILD), "past the end");
+    REFUSED(mesh_built(device, mesh, vertices, 2, indices, 4, FX_RHI_RAY_BUILD), "not a multiple");
+    REFUSED(mesh_built(device, mesh, vertices, OFFSET, indices, 6, FX_RHI_RAY_BUILD), "past the end");
+    REFUSED(mesh_built(device, mesh, vertices, OFFSET, indices, 1, FX_RHI_RAY_BUILD), "not a multiple");
+    REFUSED(mesh_built(device, mesh, vertices, OFFSET, (fx_rhi_buffer){0}, 4, FX_RHI_RAY_BUILD), "not alive");
+    REFUSED(mesh_built(device, (fx_rhi_ray_mesh){0}, vertices, OFFSET, indices, 4, FX_RHI_RAY_BUILD), "not alive");
+    REFUSED(mesh_built(device, mesh, vertices, OFFSET, indices, 4, (fx_rhi_ray_build)2), "nothing else");
+    fx_rhi_begin(device);
+    fx_rhi_cmd_barrier_buffer(device, vertices, FX_RHI_ACCESS_STORAGE);
+    fx_rhi_cmd_build_ray_mesh(device, mesh, vertices, OFFSET, indices, 4, FX_RHI_RAY_BUILD);
+    REFUSED(fx_rhi_submit(device), "in STORAGE");
+
+    /* None of those lists went through: it is still not built. */
+    REFUSED(mesh_built(device, mesh, vertices, OFFSET, indices, 4, FX_RHI_RAY_REFIT), "never built");
+    FX_CHECK(mesh_built(device, mesh, vertices, OFFSET, indices, 4, FX_RHI_RAY_BUILD) == FX_RHI_OK);
+    FX_CHECK(mesh_built(device, mesh, vertices, OFFSET, indices, 4, FX_RHI_RAY_REFIT) == FX_RHI_OK);
+    FX_CHECK(mesh_built(device, still, vertices, OFFSET, indices, 4, FX_RHI_RAY_BUILD) == FX_RHI_OK);
+    REFUSED(mesh_built(device, still, vertices, OFFSET, indices, 4, FX_RHI_RAY_REFIT), "FX_RHI_RAY_REFITTABLE");
+
+    ray_compacted = 0;
+    fx_rhi_begin(device);
+    fx_rhi_cmd_compact_ray_mesh(device, mesh);
+    REFUSED(fx_rhi_submit(device), "not said yet");
+    ray_compacted = RAY_BYTES / 2;
+    fx_rhi_begin(device);
+    fx_rhi_cmd_compact_ray_mesh(device, mesh);
+    FX_CHECK(fx_rhi_submit(device) == FX_RHI_OK);
+    fx_rhi_begin(device); /* the size known is the build's before this one */
+    fx_rhi_cmd_build_ray_mesh(device, mesh, vertices, OFFSET, indices, 4, FX_RHI_RAY_BUILD);
+    fx_rhi_cmd_compact_ray_mesh(device, mesh);
+    REFUSED(fx_rhi_submit(device), "not said yet");
+    fx_rhi_begin(device);
+    fx_rhi_cmd_compact_ray_mesh(device, still);
+    REFUSED(fx_rhi_submit(device), "FX_RHI_RAY_COMPACTABLE");
+
+    fx_rhi_texture t = texture(device, TEX(.width = 4, .height = 4, .usage = BOTH));
+    fx_rhi_pass_desc pass = to_texture(t);
+    fx_rhi_begin(device);
+    fx_rhi_cmd_begin_pass(device, &pass);
+    fx_rhi_cmd_build_ray_mesh(device, mesh, vertices, OFFSET, indices, 4, FX_RHI_RAY_BUILD);
+    fx_rhi_cmd_end_pass(device);
+    REFUSED(fx_rhi_submit(device), "inside a pass");
+    fx_rhi_begin(device);
+    fx_rhi_cmd_build_ray_mesh(device, mesh, vertices, OFFSET, indices, 4, FX_RHI_RAY_BUILD);
+    REFUSED(fx_rhi_submit_to(device, FX_RHI_QUEUE_COMPUTE, (fx_rhi_fence){0}, NULL), "graphics queue");
+    fx_rhi_device_close(device);
+}
+
+static void a_ray_scene_is_built_before_it_is_traced(void) {
+    enum { CAPACITY = 3, RECORD = sizeof(fx_rhi_ray_instance) };
+    fx_rhi_device *device = tracing(ray_caps);
+    fx_rhi_buffer records = ray_input(device, FX_RHI_STORAGE_BUFFER, FX_RHI_BUFFER_RAYS, 16 + CAPACITY * RECORD);
+    fx_rhi_ray_scene scene;
+    FX_REQUIRE(fx_rhi_create_ray_scene(device, &(fx_rhi_ray_scene_desc){.capacity = CAPACITY}, &scene) == FX_RHI_OK);
+    fx_rhi_begin(device);
+    fx_rhi_cmd_set_ray_scene(device, scene);
+    REFUSED(fx_rhi_submit(device), "never built");
+    REFUSED(scene_built(device, scene, records, 0, CAPACITY + 1), "capacity");
+    REFUSED(scene_built(device, scene, records, 32, CAPACITY), "past the end");
+    REFUSED(scene_built(device, scene, records, 8, 1), "not a multiple");
+    REFUSED(scene_built(device, (fx_rhi_ray_scene){0}, records, 0, 1), "not alive");
+    fx_rhi_begin(device);
+    fx_rhi_cmd_set_ray_scene(device, (fx_rhi_ray_scene){0});
+    REFUSED(fx_rhi_submit(device), "not alive");
+    /* Of no instances it needs no buffer. */
+    FX_CHECK(scene_built(device, scene, (fx_rhi_buffer){0}, 0, 0) == FX_RHI_OK);
+    fx_rhi_begin(device);
+    fx_rhi_cmd_build_ray_scene(device, scene, records, 16, CAPACITY);
+    fx_rhi_cmd_set_ray_scene(device, scene);
+    FX_CHECK(fx_rhi_submit(device) == FX_RHI_OK);
+    fx_rhi_begin(device); /* either queue traces one */
+    fx_rhi_cmd_set_ray_scene(device, scene);
+    FX_CHECK(fx_rhi_submit_to(device, FX_RHI_QUEUE_COMPUTE, (fx_rhi_fence){0}, NULL) == FX_RHI_OK);
+    fx_rhi_begin(device);
+    fx_rhi_cmd_build_ray_scene(device, scene, records, 0, 1);
+    REFUSED(fx_rhi_submit_to(device, FX_RHI_QUEUE_COMPUTE, (fx_rhi_fence){0}, NULL), "graphics queue");
+#undef REFUSED
+    fx_rhi_device_close(device);
+
+    /* A card may build what its shaders cannot trace. */
+    device = tracing(building_caps);
+    FX_REQUIRE(fx_rhi_create_ray_scene(device, &(fx_rhi_ray_scene_desc){.capacity = CAPACITY}, &scene) == FX_RHI_OK);
+    FX_CHECK(scene_built(device, scene, (fx_rhi_buffer){0}, 0, 0) == FX_RHI_OK);
+    fx_rhi_begin(device);
+    fx_rhi_cmd_set_ray_scene(device, scene);
+    FX_CHECK(fx_rhi_submit(device) == FX_RHI_UNSUPPORTED && says(device, "FX_RHI_FEATURE_RAY_QUERIES"));
+    fx_rhi_device_close(device);
+}
+
 static void choosing_a_backend(void) {
     static const char *const names[] = {"auto", "none", "gl", "gles", "d3d11", "d3d12", "webgl", "vulkan", "other"};
     size_t count;
@@ -847,7 +1053,7 @@ static void a_long_list_grows_once(void) {
 
 /* The device that draws nothing has none of what lies beyond drawing, and
  * says so: storage, dispatches, indirect and mesh draws, bindless tables, the
- * compute queue and HDR. */
+ * compute queue, HDR and ray structures. */
 static void beyond_drawing_is_unsupported(void) {
     fx_rhi_device *device = nothing();
     const fx_rhi_caps *caps = fx_rhi_device_caps(device);
@@ -860,6 +1066,19 @@ static void beyond_drawing_is_unsupported(void) {
     FX_CHECK(fx_rhi_create_shader(device, &(fx_rhi_shader_desc){.hlsl = {.compute = "[numthreads(1, 1, 1)] void main() {}"}}, &shader) == FX_RHI_UNSUPPORTED);
     fx_rhi_bindless table;
     FX_CHECK(fx_rhi_create_bindless(device, &(fx_rhi_bindless_desc){.textures = 1}, &table) == FX_RHI_UNSUPPORTED);
+    FX_CHECK(fx_rhi_create_buffer(device, &(fx_rhi_buffer_desc){.kind = FX_RHI_VERTEX_BUFFER, .usage = FX_RHI_BUFFER_RAYS, .size = 16}, &buffer) == FX_RHI_UNSUPPORTED);
+    fx_rhi_ray_mesh mesh;
+    FX_CHECK(fx_rhi_create_ray_mesh(device, QUAD(.flags = 0), &mesh) == FX_RHI_UNSUPPORTED && says(device, "no ray structures"));
+    fx_rhi_ray_scene scene;
+    FX_CHECK(fx_rhi_create_ray_scene(device, &(fx_rhi_ray_scene_desc){.capacity = 1}, &scene) == FX_RHI_UNSUPPORTED);
+    FX_CHECK(mesh_built(device, mesh, buffer, 0, buffer, 0, FX_RHI_RAY_BUILD) == FX_RHI_UNSUPPORTED);
+    FX_CHECK(scene_built(device, scene, buffer, 0, 1) == FX_RHI_UNSUPPORTED);
+    fx_rhi_begin(device);
+    fx_rhi_cmd_compact_ray_mesh(device, mesh);
+    FX_CHECK(fx_rhi_submit(device) == FX_RHI_UNSUPPORTED);
+    fx_rhi_begin(device);
+    fx_rhi_cmd_set_ray_scene(device, scene);
+    FX_CHECK(fx_rhi_submit(device) == FX_RHI_UNSUPPORTED);
     fx_rhi_begin(device);
     fx_rhi_cmd_dispatch(device, 1, 1, 1);
     FX_CHECK(fx_rhi_submit(device) == FX_RHI_UNSUPPORTED);
@@ -899,6 +1118,9 @@ int main(void) {
     generate_mips_outside_a_pass();
     fewer_colour_attachments();
     an_upscale_is_checked_and_copied();
+    a_ray_mesh_is_whole_triangles();
+    a_ray_mesh_is_built_from_what_it_was_made_for();
+    a_ray_scene_is_built_before_it_is_traced();
     choosing_a_backend();
     formats_know_their_sizes();
     the_log_prints_without_a_c_library();

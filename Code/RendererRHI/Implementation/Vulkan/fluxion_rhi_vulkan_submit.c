@@ -546,6 +546,10 @@ static fx_rhi_result run(vkr_device *d, fx_rhi_device *device, const fx_rhi_comm
     case FX_RHI_CMD_BARRIER: barrier(d, device, c); return FX_RHI_OK;
     case FX_RHI_CMD_GENERATE_MIPS: fx_rhi__vk_generate_mips(d, texture_native(device, c->handle)); return FX_RHI_OK;
     case FX_RHI_CMD_UPSCALE: return upscale(d, device, c);
+    case FX_RHI_CMD_BUILD_RAY_MESH:
+    case FX_RHI_CMD_COMPACT_RAY_MESH:
+    case FX_RHI_CMD_BUILD_RAY_SCENE:
+    case FX_RHI_CMD_SET_RAY_SCENE: return FX_RHI_UNSUPPORTED; /* the caps say none: the core refused them */
     case FX_RHI_CMD_TIMESTAMP: {
         /* The marks are the graphics queue's: its clock is the one they read. */
         if (!d->queries || d->list_queue != VKR_GRAPHICS) return FX_RHI_OK;

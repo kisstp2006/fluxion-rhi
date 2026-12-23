@@ -11,7 +11,8 @@ answer on every backend, and a list a backend can take for granted.
 
 Beyond drawing, where the card has it: compute and storage, indirect and mesh
 draws, bindless tables, a second queue with fences, pipelines kept between
-runs and HDR surfaces, with the caps saying which device has what.
+runs, HDR surfaces, and ray meshes and scenes that shaders trace rays
+through, with the caps saying which device has what.
 
 ## Use
 
@@ -156,6 +157,48 @@ turned on, so a Vulkan device turns on the half floats, 16-bit integers and
 storage, subgroup sizes, and the old names of the memory requirements and
 dedicated allocations wherever it lists them.
 
+### Rays
+
+```c
+/* Once: vertices, indices and instances are made with FX_RHI_BUFFER_RAYS. */
+fx_rhi_ray_range range = {.index_count = index_count};
+fx_rhi_create_ray_mesh(device, &(fx_rhi_ray_mesh_desc){.ranges = &range, .range_count = 1, .vertex_stride = 32,
+    .vertex_count = vertex_count, .index_format = FX_RHI_INDEX_U32, .flags = FX_RHI_RAY_COMPACTABLE}, &mesh);
+fx_rhi_create_ray_scene(device, &(fx_rhi_ray_scene_desc){.capacity = 1024}, &scene);
+fx_rhi_ray_info info;
+fx_rhi_ray_mesh_info_of(device, mesh, &info);         /* info.address is an instance's mesh */
+
+fx_rhi_begin(device);
+fx_rhi_cmd_build_ray_mesh(device, mesh, vertices, 0, indices, 0, FX_RHI_RAY_BUILD);
+fx_rhi_cmd_build_ray_scene(device, scene, instances, 0, instance_count);
+fx_rhi_cmd_set_pipeline(device, shadows);             /* a compute pipeline */
+fx_rhi_cmd_set_ray_scene(device, scene);              /* t0 of space 2 */
+fx_rhi_cmd_set_storage_texture(device, 0, shadow, 0);
+fx_rhi_cmd_dispatch(device, width / 8, height / 8, 1);
+fx_rhi_submit(device);
+```
+
+A ray mesh is triangles in ranges of an index buffer, each solid or cut out
+(a shader is asked about every triangle of it a ray meets, for leaves and
+fences); a ray scene is instances of ray meshes, each an
+`fx_rhi_ray_instance` of 64 bytes in a buffer the CPU or a shader wrote: where
+it stands, a number of the caller's, a mask, flags and its mesh's address.
+`fx_rhi_cmd_set_ray_scene` gives a dispatch, or a pass's draws, the scene
+their shaders trace with HLSL's `RayQuery`. Two capabilities tell what a card
+does: `FX_RHI_FEATURE_RAY_STRUCTURES` builds, and
+`FX_RHI_FEATURE_RAY_QUERIES` traces too.
+
+A mesh made with `FX_RHI_RAY_REFITTABLE` is refitted (`FX_RHI_RAY_REFIT`) where
+its vertices moved, for less than a build. One made with
+`FX_RHI_RAY_COMPACTABLE` is told by the GPU, some frames after its build, how
+little memory it needs: `fx_rhi_ray_mesh_info_of` never waits, and once its
+`compacted_bytes` is not zero `fx_rhi_cmd_compact_ray_mesh` moves the mesh
+there. Its address is then another, asked after the submit, for the instances
+to be given; a scene is built again after any mesh in it was built, refitted
+or compacted. The memory builds work in and the barriers between builds and
+tracing are the library's own. Building goes on the graphics queue; the
+compute queue may trace what a fence it waits for says is built.
+
 ## Sharing the device with an XR runtime
 
 An OpenXR runtime draws on the card it names and takes the application's
@@ -209,6 +252,7 @@ from one source. What has to agree between them:
 | Storage texture in slot `n` | | `RWTexture2D`, `register(u(8 + n))` | set 2, binding `8 + n`, its format named |
 | Bindless table | | an unbounded `Texture2D` array at `register(t0, space1)` and a `SamplerState` array at `register(s0, space1)` | set 3: samplers at binding 0, sampled images at 1, as many as the table holds |
 | Task and mesh stages | | DXIL in `fx_rhi_shader_desc.dxil`, shader model 6.5 | `TaskEXT` and `MeshEXT` |
+| Ray scene | | `RaytracingAccelerationStructure`, `register(t0, space2)`, traced with `RayQuery` in DXIL of shader model 6.5 | |
 
 Sixteen texture slots on every backend, and at least eight uniform buffer
 slots: twelve on Vulkan and Direct3D 12, fourteen on Direct3D 11. A part of a
@@ -235,10 +279,10 @@ any texture with any sampler by index: Direct3D 12's sampler heap holds
 2048, which a sampler for each of thousands of textures would not fit in,
 and a few samplers serve them all. HLSL is compiled for shader
 model 5.0, and on Direct3D 12 for 5.1 where the source names a register space
-or a pixel stage writes storage. Direct3D 12 takes task and mesh stages
-compiled already, as DXIL, since `d3dcompiler_47.dll` does not know them. The
-tests' shaders are in `Data/Base/Shaders/Tests`, their SPIR-V and DXIL built
-by `Tools/Shaders/compile-test-shaders.ps1`; the C# tests compile the `.fxs`
+or a pixel stage writes storage. Direct3D 12 takes task and mesh stages, and
+those that trace rays, compiled already, as DXIL, since `d3dcompiler_47.dll`
+does not know them. The tests' shaders are in `Data/Base/Shaders/Tests`,
+their SPIR-V and DXIL built by `Tools/Shaders/compile-test-shaders.ps1`; the C# tests compile the `.fxs`
 ones there with Fluxion Shader and run them on each backend that has what
 they use - storage, bools and small matrices in a buffer, the bindless table
 from a dispatch, a draw and meshlets - so the two keep to one contract.
@@ -310,6 +354,12 @@ least power where there are two.
 | `PIPELINE_CACHE` | No | A pipeline library | A pipeline cache |
 | `HDR`: scRGB and HDR10 surfaces | Where the display takes them | Where the display takes them | With `VK_EXT_swapchain_colorspace`, where the display takes them |
 | `UPSCALE`: AMD FSR 3.1 | No | With `amd_fidelityfx_dx12.dll` beside this library, on Windows | With `amd_fidelityfx_vk.dll` beside this library, on Windows |
+| `RAY_STRUCTURES`: ray meshes and scenes built, refitted and compacted | No | From ray tracing tier 1.0 | No |
+| `RAY_QUERIES`: rays traced from compute and fragment shaders | No | From ray tracing tier 1.1, with shader model 6.5 | No |
+
+On Direct3D 12 each ray mesh and scene is a resource of its own, which takes
+whole 64 KiB pages of the card's memory whatever its `bytes` say: a mesh of a
+few triangles costs as much as one of a few hundred.
 
 ## Speed
 
@@ -391,6 +441,7 @@ function added reads 46.5 µs, so most of that is where the code lands.
 ```bash
 zig build test                    # the C API on none, the GL and WebGL rules, Direct3D on WARP
 zig build test-gpu                # every backend this machine has, on its GPU, and beyond drawing on each card
+zig build test-rays               # ray meshes and scenes on Direct3D 12's software device (test-gpu: on each card too)
 zig build native                  # fluxion_rhi (shared) and fluxion_rhi_static
 zig build native -Dffx=<folder>   # and AMD's two FSR DLLs from <folder> beside the shared one
 zig build native -Dtarget=wasm32-freestanding

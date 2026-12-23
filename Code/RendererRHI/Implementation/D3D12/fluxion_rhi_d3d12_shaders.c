@@ -91,6 +91,9 @@ void fx_rhi__d3d12_open_library(d3d12_device *d, const fx_rhi_shader_cache *cach
     static const char tag[] = "fluxion-rhi d3d12 pipeline library FXD3PL01";
     fx_rhi_sha256_update(&h, tag, sizeof tag); /* the NUL too */
     fx_rhi_sha256_update(&h, d->renderer, strlen(d->renderer));
+    /* The root signature with a ray scene in it is another: so are its pipelines. */
+    static const char with_rays[] = "with a ray scene";
+    if (d->rays.queries) fx_rhi_sha256_update(&h, with_rays, sizeof with_rays);
     fx_rhi_sha256_final(&h, d->library_key);
     const void *kept = NULL;
     size_t size = 0;

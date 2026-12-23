@@ -422,7 +422,11 @@ static fx_rhi_result run(d3d11_device *d, fx_rhi_device *device, const fx_rhi_co
     case FX_RHI_CMD_SET_BINDLESS:
     case FX_RHI_CMD_DRAW_MESH:
     case FX_RHI_CMD_DRAW_MESH_INDIRECT:
-    case FX_RHI_CMD_UPSCALE: return FX_RHI_UNSUPPORTED; /* the caps say none: the core refused them */
+    case FX_RHI_CMD_UPSCALE:
+    case FX_RHI_CMD_BUILD_RAY_MESH:
+    case FX_RHI_CMD_COMPACT_RAY_MESH:
+    case FX_RHI_CMD_BUILD_RAY_SCENE:
+    case FX_RHI_CMD_SET_RAY_SCENE: return FX_RHI_UNSUPPORTED; /* the caps say none: the core refused them */
     case FX_RHI_CMD_GENERATE_MIPS: {
         /* Only asked of a texture create_texture made fillable. */
         ID3D11ShaderResourceView *srv = ((d3d11_texture *)fx_rhi_texture_of(device, c->handle)->native)->srv;

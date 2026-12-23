@@ -8,6 +8,7 @@
 module fluxion::rhi::compute_tests;
 import fluxion::rhi;
 import std::io;
+import std::thread;
 
 const uint SIDE = 64;                 // the targets drawn into
 const uint COLUMNS = 4;               // columns-mesh's, and the vertex columns', across SIDE
@@ -41,6 +42,7 @@ char[*] fullscreen_vertex_spv @align(4) = $embed("../../../Data/Base/Shaders/Tes
 char[*] white_pixel_spv @align(4) = $embed("../../../Data/Base/Shaders/Tests/white-pixel.spv");
 char[*] count_pixel_spv @align(4) = $embed("../../../Data/Base/Shaders/Tests/count-pixel.spv");
 char[*] bindless_pixel_spv @align(4) = $embed("../../../Data/Base/Shaders/Tests/bindless-pixel.spv");
+char[*] ray_query_dxil = $embed("../../../Data/Base/Shaders/Tests/ray-query.dxil");
 char[*] columns_mesh_spv @align(4) = $embed("../../../Data/Base/Shaders/Tests/columns-mesh.spv");
 char[*] columns_task_spv @align(4) = $embed("../../../Data/Base/Shaders/Tests/columns-task.spv");
 char[*] columns_mesh_task_spv @align(4) = $embed("../../../Data/Base/Shaders/Tests/columns-mesh-task.spv");
@@ -640,6 +642,79 @@ fn void a_surface_never_drawn_into_closes(rhi::DeviceDesc desc)
 	device.resize_surface(surface, HALF, HALF)!!;
 	size = device.surface_size(surface)!!;
 	assert(size[0] == HALF && size[1] == HALF);
+}
+
+// ---- Rays --------------------------------------------------------------------
+
+struct Ray { float[3] origin; float nearest; float[3] direction; float farthest; }
+struct Hit { float distance; float[2] shares; uint number, triangle, range, front, instance; }
+
+// A triangle built, compacted, moved nearer by a refit and put in a scene
+// twice: a ray ahead meets the first, one two to the right the second. On
+// Direct3D 12's software device, which traces whatever the card can.
+fn void rays_meet_a_triangle_on_the_software_device() @test
+{
+	const uint RAYS = 2;
+	const int PATIENCE = 1000;
+	const float FARTHEST = 100;
+	rhi::Device? opened = rhi::open(&&(rhi::DeviceDesc){ .backend = rhi::Backend.D3D12, .debug = true, .software = true });
+	if (catch opened) return;
+	rhi::Device device = opened;
+	defer device.close();
+	if (!has(device, rhi::Feature.RAY_QUERIES)) return;
+	float[3][3] positions = { { 0, 0, 2 }, { 0, 1, 2 }, { 1, 0, 2 } };
+	uint[3] corners = { 0, 1, 2 };
+	rhi::Buffer vertices = buffer_of(device, rhi::BufferKind.VERTEX, rhi::BufferUsage.RAYS, positions.len * 12, &positions);
+	rhi::Buffer indices = buffer_of(device, rhi::BufferKind.INDEX, rhi::BufferUsage.RAYS, corners.len * 4, &corners);
+	rhi::RayRange range = { .index_count = corners.len };
+	rhi::RayMesh mesh = device.create_ray_mesh(&&(rhi::RayMeshDesc){
+		.ranges = &range, .range_count = 1, .vertex_count = positions.len, .index_format = rhi::IndexFormat.U32,
+		.flags = rhi::RayFlags.REFITTABLE | rhi::RayFlags.COMPACTABLE })!!;
+	device.begin();
+	device.record(&&(rhi::Command[*]){ rhi::build_ray_mesh(mesh, vertices, indices) });
+	device.submit()!!;
+	for (int i = 0; i < PATIENCE && !device.ray_mesh_info(mesh)!!.compacted_bytes; i++)
+	{
+		device.flush()!!;
+		thread::sleep_ms(1);
+	}
+	foreach (&position : positions) (*position)[2] = 1;
+	device.update_buffer(vertices, 0, ((char*)&positions)[:positions.len * 12])!!;
+	device.begin();
+	device.record(&&(rhi::Command[*]){ rhi::compact_ray_mesh(mesh), rhi::build_ray_mesh(mesh, vertices, indices, rhi::RayBuild.REFIT) });
+	device.submit()!!;
+
+	rhi::RayInstance[RAYS] instances;
+	foreach (i, &instance : instances)
+	{
+		*instance = { .number = (uint)i * 5, .mask = 0xFF, .mesh = device.ray_mesh_info(mesh)!!.address };
+		for (usz axis = 0; axis < 3; axis++) instance.transform[axis][axis] = 1;
+		instance.transform[0][3] = i * 2.0f;
+	}
+	rhi::Buffer records = storage(device, RAYS * rhi::RayInstance::size, rhi::BufferUsage.RAYS, &instances);
+	rhi::RayScene scene = device.create_ray_scene(&&(rhi::RaySceneDesc){ .capacity = RAYS })!!;
+	assert(device.ray_scene_info(scene)!!.bytes > 0);
+	rhi::Shader shader = device.create_shader(&&(rhi::ShaderDesc){ .dxil = { .compute = &ray_query_dxil, .compute_size = ray_query_dxil.len } })!!;
+	rhi::Pipeline tracer = device.create_compute_pipeline(&&(rhi::ComputePipelineDesc){ .shader = shader })!!;
+	uint[4] look = { 0xFF, RAYS, 0, 0 };
+	Ray[RAYS] rays = { { { 0.25f, 0.5f, 0 }, 0, { 0, 0, 1 }, FARTHEST }, { { 2.25f, 0.5f, 0 }, 0, { 0, 0, 1 }, FARTHEST } };
+	Hit[RAYS] hits;
+	rhi::Buffer uniforms = buffer_of(device, rhi::BufferKind.UNIFORM, 0, look.len * 4, &look);
+	rhi::Buffer from = storage(device, RAYS * Ray::size, data: &rays);
+	rhi::Buffer into = storage(device, RAYS * Hit::size);
+	device.begin();
+	device.record(&&(rhi::Command[*]){
+		rhi::build_ray_scene(scene, records, RAYS),
+		rhi::barrier_buffer(from, rhi::Access.STORAGE), rhi::barrier_buffer(into, rhi::Access.STORAGE),
+		rhi::set_pipeline(tracer), rhi::set_ray_scene(scene), rhi::set_uniform_buffer(0, uniforms),
+		rhi::set_storage_buffer(0, from), rhi::set_storage_buffer(1, into), rhi::dispatch(1),
+		rhi::barrier_buffer(into, rhi::Access.READ),
+	});
+	device.submit()!!;
+	device.read_buffer(into, 0, ((char*)&hits)[:RAYS * Hit::size])!!;
+	foreach (i, hit : hits) assert(hit.distance == 1 && hit.number == i * 5 && hit.instance == i && hit.front == 1, "ray %d", i);
+	device.destroy_ray_scene(scene);
+	device.destroy_ray_mesh(mesh);
 }
 
 // ---- Each card ---------------------------------------------------------------

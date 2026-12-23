@@ -55,7 +55,7 @@ static bool move_access(fx_rhi_device *device, uint8_t *access, uint8_t *pending
 }
 
 void fx_rhi__settle(fx_rhi_device *device) {
-    /* access and pending sit side by side in both kinds of entry. */
+    /* access and pending, or built and pending, sit side by side in every kind of entry. */
     for (uint32_t i = 0; i < device->moved_count; i++) {
         uint8_t *access = device->moved[i];
         access[0] = access[1];
@@ -185,6 +185,59 @@ static fx_rhi_result check_indirect(fx_rhi_device *device, size_t at, const fx_r
     if (!(n->usage & FX_RHI_BUFFER_INDIRECT)) REFUSE_AT("indirect: the count buffer was not made with FX_RHI_BUFFER_INDIRECT");
     if (buffer_access(device, n) != FX_RHI_ACCESS_READ) REFUSE_AT("indirect: the count buffer is in STORAGE - put a barrier to READ before");
     if (c->u.indirect.count_offset % 4 || (uint64_t)c->u.indirect.count_offset + 4 > n->size) REFUSE_AT("indirect: the count is four bytes inside its buffer, at a multiple of four");
+    return FX_RHI_OK;
+}
+
+/* What a build reads from a buffer: size bytes from offset, a multiple of alignment, of one made for it and in READ. */
+static fx_rhi_result check_build_input(fx_rhi_device *device, size_t at, uint64_t handle, uint32_t offset, uint32_t alignment, uint64_t size) {
+    const fx_rhi_buffer_entry *b = fx_rhi__pool_get(&device->buffers, handle);
+    if (!b) REFUSE_AT("ray build: a buffer it reads is not alive");
+    if (!(b->usage & FX_RHI_BUFFER_RAYS)) REFUSE_AT("ray build: a buffer it reads was not made with FX_RHI_BUFFER_RAYS");
+    if (buffer_access(device, b) != FX_RHI_ACCESS_READ) REFUSE_AT("ray build: a buffer it reads is in STORAGE - put a barrier to READ before");
+    if (offset % alignment) REFUSE_AT("ray build: an offset is not a multiple of four for vertices, an index for indices, sixteen for instances");
+    if (offset + size > b->size) REFUSE_AT("ray build: it reads past the end of a buffer");
+    return FX_RHI_OK;
+}
+
+/* A build of a ray mesh or scene, or a compaction: its structure alive and
+ * its buffers holding all it reads. */
+static fx_rhi_result check_ray_build(fx_rhi_device *device, size_t at, const fx_rhi_command *c, fx_rhi_queue queue, bool in_pass) {
+    enum { WORD = 4, RECORD_ALIGNMENT = 16, POSITION = 3 * sizeof(float) };
+    if (!(device->caps.features & FX_RHI_FEATURE_RAY_STRUCTURES)) LACKS_AT("ray build: this device has no ray structures (FX_RHI_FEATURE_RAY_STRUCTURES)");
+    if (queue == FX_RHI_QUEUE_COMPUTE) REFUSE_AT("ray build on the compute queue - it goes on the graphics queue's list");
+    if (in_pass) REFUSE_AT("ray build inside a pass");
+    if (c->kind == FX_RHI_CMD_BUILD_RAY_SCENE) {
+        fx_rhi_ray_scene_entry *s = fx_rhi__pool_get(&device->ray_scenes, c->handle);
+        if (!s) REFUSE_AT("build_ray_scene: the scene is not alive");
+        uint32_t count = c->u.ray_instances.count;
+        if (count > s->capacity) REFUSE_AT("build_ray_scene: more instances than the scene's capacity");
+        fx_rhi_result r = FX_RHI_OK; /* of no instances, no buffer is read */
+        if (count) r = check_build_input(device, at, c->sampler, c->u.ray_instances.offset, RECORD_ALIGNMENT, (uint64_t)count * sizeof(fx_rhi_ray_instance));
+        if (r) return r;
+        if (!move_access(device, &s->built, &s->pending, &s->listed, true)) return fx_rhi__refuse(device, FX_RHI_OUT_OF_MEMORY, at, "build_ray_scene: out of memory");
+        return FX_RHI_OK;
+    }
+    fx_rhi_ray_mesh_entry *m = fx_rhi__pool_get(&device->ray_meshes, c->handle);
+    if (!m) REFUSE_AT("ray build: the ray mesh is not alive");
+    bool built = access_now(device, m->built, m->pending, m->listed);
+    if (c->kind == FX_RHI_CMD_COMPACT_RAY_MESH) {
+        if (!(m->flags & FX_RHI_RAY_COMPACTABLE)) REFUSE_AT("compact_ray_mesh: the mesh was not made with FX_RHI_RAY_COMPACTABLE");
+        fx_rhi_ray_info info;
+        device->vt->ray_mesh_info(device->impl, m->native, &info);
+        if (m->listed == device->list_number || !info.compacted_bytes)
+            REFUSE_AT("compact_ray_mesh: the GPU has not said yet what the mesh needs - ask fx_rhi_ray_mesh_info_of for compacted_bytes first");
+        return FX_RHI_OK;
+    }
+    if (c->slot > FX_RHI_RAY_REFIT) REFUSE_AT("build_ray_mesh: built or refitted, and nothing else");
+    if (c->slot == FX_RHI_RAY_REFIT) {
+        if (!(m->flags & FX_RHI_RAY_REFITTABLE)) REFUSE_AT("build_ray_mesh: a refit of a mesh not made with FX_RHI_RAY_REFITTABLE");
+        if (!built) REFUSE_AT("build_ray_mesh: a refit of a mesh never built");
+    }
+    uint32_t index_size = m->index_format == FX_RHI_INDEX_U16 ? sizeof(uint16_t) : sizeof(uint32_t);
+    fx_rhi_result r = check_build_input(device, at, c->sampler, c->u.ray_mesh.vertex_offset, WORD, (uint64_t)(m->vertex_count - 1) * m->vertex_stride + POSITION);
+    if (!r) r = check_build_input(device, at, c->u.ray_mesh.index_buffer, c->u.ray_mesh.index_offset, index_size, (uint64_t)m->index_end * index_size);
+    if (r || c->slot == FX_RHI_RAY_REFIT) return r;
+    if (!move_access(device, &m->built, &m->pending, &m->listed, true)) return fx_rhi__refuse(device, FX_RHI_OUT_OF_MEMORY, at, "build_ray_mesh: out of memory");
     return FX_RHI_OK;
 }
 
@@ -338,8 +391,8 @@ static FX_ALWAYS_INLINE fx_rhi_result draw_ready(fx_rhi_device *device, size_t a
     return r;
 }
 
-/* The commands beyond drawing: storage, bindless tables, meshlets, dispatches
- * and barriers. */
+/* The commands beyond drawing: storage, bindless tables, meshlets, dispatches,
+ * barriers and rays. */
 static FX_NOINLINE fx_rhi_result beyond_drawing(fx_rhi_device *device, size_t at, fx_rhi_command *c, bool in_pass,
                                                 const fx_rhi_pipeline_entry *pipeline, uint32_t pass_samples, beyond *state) {
     const fx_rhi_caps *caps = &device->caps;
@@ -443,6 +496,16 @@ static FX_NOINLINE fx_rhi_result beyond_drawing(fx_rhi_device *device, size_t at
             let_go(&state->dispatches, c->handle, after, true);
         } else REFUSE_AT("barrier: on a buffer, a texture or everything");
         if (!moved) return fx_rhi__refuse(device, FX_RHI_OUT_OF_MEMORY, at, "barrier: out of memory");
+        return FX_RHI_OK;
+    }
+    case FX_RHI_CMD_BUILD_RAY_MESH:
+    case FX_RHI_CMD_COMPACT_RAY_MESH:
+    case FX_RHI_CMD_BUILD_RAY_SCENE: return check_ray_build(device, at, c, state->queue, in_pass);
+    case FX_RHI_CMD_SET_RAY_SCENE: {
+        if (!(caps->features & FX_RHI_FEATURE_RAY_QUERIES)) LACKS_AT("set_ray_scene: this device's shaders trace no rays (FX_RHI_FEATURE_RAY_QUERIES)");
+        const fx_rhi_ray_scene_entry *s = fx_rhi__pool_get(&device->ray_scenes, c->handle);
+        if (!s) REFUSE_AT("set_ray_scene: the scene is not alive");
+        if (!access_now(device, s->built, s->pending, s->listed)) REFUSE_AT("set_ray_scene: the scene was never built");
         return FX_RHI_OK;
     }
     default: REFUSE_AT("no such command");

@@ -143,6 +143,13 @@ void fx_rhi__d3d12_barrier(d3d12_device *d, ID3D12Resource *resource, UINT subre
     ID3D12GraphicsCommandList_ResourceBarrier(d->list, 1, &b);
 }
 
+/* What shaders and builds wrote so far seen by what comes after: in one
+ * resource, or (NULL) in all of them. */
+void fx_rhi__d3d12_uav_barrier(d3d12_device *d, ID3D12Resource *resource) {
+    D3D12_RESOURCE_BARRIER b = {.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV, .UAV = {resource}};
+    ID3D12GraphicsCommandList_ResourceBarrier(d->list, 1, &b);
+}
+
 /* The state kept here is the one the GPU will find: lists run in order. */
 void fx_rhi__d3d12_transition(d3d12_device *d, d3d12_texture *t, D3D12_RESOURCE_STATES to) {
     if (t->state == to) return;

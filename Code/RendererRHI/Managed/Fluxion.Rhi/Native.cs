@@ -107,6 +107,12 @@ internal static unsafe class Native
     [DllImport(Lib, ExactSpelling = true)] internal static extern void fx_rhi_destroy_bindless(void* device, Bindless table);
     [DllImport(Lib, ExactSpelling = true)] internal static extern Result fx_rhi_bindless_texture(void* device, Bindless table, uint index, Texture texture);
     [DllImport(Lib, ExactSpelling = true)] internal static extern Result fx_rhi_bindless_sampler(void* device, Bindless table, uint index, Sampler sampler);
+    [DllImport(Lib, ExactSpelling = true)] internal static extern Result fx_rhi_create_ray_mesh(void* device, RayMeshDescNative* desc, RayMesh* out_);
+    [DllImport(Lib, ExactSpelling = true)] internal static extern void fx_rhi_destroy_ray_mesh(void* device, RayMesh mesh);
+    [DllImport(Lib, ExactSpelling = true)] internal static extern Result fx_rhi_create_ray_scene(void* device, RaySceneDescNative* desc, RayScene* out_);
+    [DllImport(Lib, ExactSpelling = true)] internal static extern void fx_rhi_destroy_ray_scene(void* device, RayScene scene);
+    [DllImport(Lib, ExactSpelling = true)] internal static extern Result fx_rhi_ray_mesh_info_of(void* device, RayMesh mesh, RayInfo* out_);
+    [DllImport(Lib, ExactSpelling = true)] internal static extern Result fx_rhi_ray_scene_info_of(void* device, RayScene scene, RayInfo* out_);
     [DllImport(Lib, ExactSpelling = true)] internal static extern Result fx_rhi_create_surface(void* device, SurfaceDesc* desc, Surface* out_);
     [DllImport(Lib, ExactSpelling = true)] internal static extern void fx_rhi_destroy_surface(void* device, Surface surface);
     [DllImport(Lib, ExactSpelling = true)] internal static extern Result fx_rhi_resize_surface(void* device, Surface surface, uint width, uint height);
@@ -156,5 +162,11 @@ internal static unsafe class Native
     [DllImport(Lib, ExactSpelling = true), SuppressGCTransition] internal static extern void fx_rhi_cmd_barrier_buffer(void* device, GpuBuffer buffer, Access after);
     [DllImport(Lib, ExactSpelling = true), SuppressGCTransition] internal static extern void fx_rhi_cmd_barrier_texture(void* device, Texture texture, Access after);
     [DllImport(Lib, ExactSpelling = true), SuppressGCTransition] internal static extern void fx_rhi_cmd_barrier_all(void* device);
+    [DllImport(Lib, ExactSpelling = true), SuppressGCTransition]
+    internal static extern void fx_rhi_cmd_build_ray_mesh(void* device, RayMesh mesh, GpuBuffer vertices, uint vertex_offset, GpuBuffer indices, uint index_offset, RayBuild how);
+    [DllImport(Lib, ExactSpelling = true), SuppressGCTransition] internal static extern void fx_rhi_cmd_compact_ray_mesh(void* device, RayMesh mesh);
+    [DllImport(Lib, ExactSpelling = true), SuppressGCTransition]
+    internal static extern void fx_rhi_cmd_build_ray_scene(void* device, RayScene scene, GpuBuffer instances, uint offset, uint count);
+    [DllImport(Lib, ExactSpelling = true), SuppressGCTransition] internal static extern void fx_rhi_cmd_set_ray_scene(void* device, RayScene scene);
     [DllImport(Lib, ExactSpelling = true), SuppressGCTransition] internal static extern void fx_rhi_cmd_upscale(void* device, UpscaleDesc* desc);
 }

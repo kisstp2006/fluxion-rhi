@@ -47,10 +47,11 @@
  * Beyond drawing, where caps.features says a device has them: compute
  * pipelines and dispatches, storage buffers and textures, indirect and
  * multi-draw indirect draws, task and mesh pipelines, bindless tables, a
- * second queue for compute with fences, pipelines kept between runs and HDR
- * surfaces. A resource a shader writes is in STORAGE or READ, as the
- * barriers recorded say; the core checks every use against that, and the
- * backends make the barriers.
+ * second queue for compute with fences, pipelines kept between runs, HDR
+ * surfaces, and ray meshes and scenes for shaders to trace rays through. A
+ * resource a shader writes is in STORAGE or READ, as the barriers recorded
+ * say; the core checks every use against that, and the backends make the
+ * barriers.
  *
  * One thread: a device is used from the thread that opened it. */
 #ifndef FLUXION_RHI_H
@@ -125,6 +126,8 @@ FX_RHI_HANDLE(shader);
 FX_RHI_HANDLE(pipeline);
 FX_RHI_HANDLE(surface);
 FX_RHI_HANDLE(bindless);
+FX_RHI_HANDLE(ray_mesh);
+FX_RHI_HANDLE(ray_scene);
 #undef FX_RHI_HANDLE
 
 /* A point on a queue's timeline: a submit's end. Zero is none. */
@@ -203,8 +206,9 @@ typedef enum fx_rhi_buffer_kind { FX_RHI_VERTEX_BUFFER = 0, FX_RHI_INDEX_BUFFER,
 
 /* What else a buffer is used as: STORAGE lets a vertex or index buffer be
  * written by shaders too, INDIRECT holds the arguments (and counts) of
- * indirect draws and dispatches. */
-enum { FX_RHI_BUFFER_STORAGE = 1, FX_RHI_BUFFER_INDIRECT = 2 };
+ * indirect draws and dispatches, RAYS holds what ray meshes and scenes are
+ * built from: vertices, indices and instance records. */
+enum { FX_RHI_BUFFER_STORAGE = 1, FX_RHI_BUFFER_INDIRECT = 2, FX_RHI_BUFFER_RAYS = 4 };
 
 typedef struct fx_rhi_buffer_desc {
     fx_rhi_buffer_kind kind;
@@ -431,6 +435,91 @@ typedef struct fx_rhi_bindless_desc {
     const char *label;
 } fx_rhi_bindless_desc;
 
+/* ---- Rays --------------------------------------------------------------- */
+
+/* Triangles a shader traces rays through, by the card's own hardware. A ray
+ * mesh is built on the GPU from a vertex and an index buffer; a ray scene is
+ * built from records, an instance each, of where a ray mesh stands. Both are
+ * made and built where caps.features has FX_RHI_FEATURE_RAY_STRUCTURES, and
+ * traced from compute and fragment shaders where it has
+ * FX_RHI_FEATURE_RAY_QUERIES: a card may do the first and not the second.
+ *
+ *     fx_rhi_cmd_build_ray_mesh(device, mesh, vertices, 0, indices, 0, FX_RHI_RAY_BUILD);
+ *     fx_rhi_cmd_build_ray_scene(device, scene, instances, 0, instance_count);
+ *     fx_rhi_cmd_set_pipeline(device, traces);
+ *     fx_rhi_cmd_set_ray_scene(device, scene);
+ *     fx_rhi_cmd_dispatch(device, x, y, 1);
+ *
+ * A shader reads the scene set as t0 of space 2, HLSL's
+ * RaytracingAccelerationStructure of shader model 6.5, through RayQuery:
+ *
+ *     RaytracingAccelerationStructure scene : register(t0, space2);
+ *
+ * The barriers between builds, and between a build and the tracing after it,
+ * are the backend's own, and so is the memory a build works in. */
+
+/* A run of a mesh's indices, three a triangle: what a hit names as its
+ * geometry index, with the triangle's number in the run. first_vertex is
+ * added to every index. A solid run stops a ray; one cut out (leaves, a
+ * fence) asks the shader about each triangle met, which decides. */
+typedef struct fx_rhi_ray_range {
+    uint32_t first_index, index_count, first_vertex;
+    bool cut_out;
+} fx_rhi_ray_range;
+
+/* REFITTABLE: it can be refitted when its vertices moved. FAST_BUILD: built
+ * faster and traced slower than without. COMPACTABLE: once the GPU has said
+ * how little memory it needs, it can be moved into that much. A scene's
+ * flags are FAST_BUILD or none. */
+enum { FX_RHI_RAY_REFITTABLE = 1, FX_RHI_RAY_FAST_BUILD = 2, FX_RHI_RAY_COMPACTABLE = 4 };
+
+/* A mesh's shape, which every build of it has; its buffers are the build's. */
+typedef struct fx_rhi_ray_mesh_desc {
+    const fx_rhi_ray_range *ranges;
+    uint32_t range_count;
+    uint32_t vertex_stride; /* bytes from one position, three floats, to the next; zero is 12 */
+    uint32_t vertex_count;  /* no index, its range's first_vertex added, reaches past it */
+    fx_rhi_index_format index_format;
+    uint32_t flags;         /* FX_RHI_RAY_* */
+    const char *label;
+} fx_rhi_ray_mesh_desc;     /* 40 bytes */
+
+typedef struct fx_rhi_ray_scene_desc {
+    uint32_t capacity;      /* the most instances a build puts in it */
+    uint32_t flags;
+    const char *label;
+} fx_rhi_ray_scene_desc;    /* 16 bytes */
+
+enum {
+    FX_RHI_MAX_RAY_INSTANCES = 1 << 24, /* in a scene */
+    FX_RHI_MAX_RAY_TRIANGLES = 1 << 29, /* in a mesh */
+};
+
+/* What an instance changes of its mesh: BOTH_SIDES shows a ray that culls a
+ * side both, FRONT_CCW makes the counter-clockwise side the front, SOLID and
+ * CUT_OUT make every range so. */
+enum { FX_RHI_RAY_BOTH_SIDES = 1, FX_RHI_RAY_FRONT_CCW = 2, FX_RHI_RAY_SOLID = 4, FX_RHI_RAY_CUT_OUT = 8 };
+
+/* One instance in the buffer a scene is built from, 64 bytes, as Direct3D 12
+ * and Vulkan both have it, so a shader may write it. A ray meets the front
+ * of a triangle a, b, c when cross(b - a, c - a) points against it, in the
+ * mesh's own space: a transform that mirrors does not turn it over. */
+typedef struct fx_rhi_ray_instance {
+    float transform[3][4];      /* mesh to scene: three rows, a row's last its place */
+    uint32_t number : 24;       /* the caller's own, read at a hit (InstanceID) */
+    uint32_t mask : 8;          /* met by a ray whose mask shares a bit; zero is never met */
+    uint32_t table_offset : 24; /* for shader tables, which nothing here has: zero */
+    uint32_t flags : 8;         /* FX_RHI_RAY_BOTH_SIDES and the three after it */
+    uint64_t mesh;              /* fx_rhi_ray_info's address; zero is no mesh, never met */
+} fx_rhi_ray_instance;
+
+/* A ray mesh or scene as it is now. */
+typedef struct fx_rhi_ray_info {
+    uint64_t address;         /* on the GPU: what an instance's mesh is */
+    uint64_t bytes;           /* of the card's memory */
+    uint64_t compacted_bytes; /* what a compactable mesh would take: zero until the GPU has said, bytes once compacted */
+} fx_rhi_ray_info;
+
 /* ---- Passes ------------------------------------------------------------- */
 
 typedef struct fx_rhi_viewport { float x, y, width, height, min_depth, max_depth; } fx_rhi_viewport;
@@ -640,6 +729,10 @@ enum {
     /* fx_rhi_cmd_upscale: Direct3D 12 and Vulkan on Windows, with AMD's
      * library beside this one. */
     FX_RHI_FEATURE_UPSCALE = 16384,
+    /* Ray meshes and scenes built, refitted and compacted... */
+    FX_RHI_FEATURE_RAY_STRUCTURES = 32768,
+    /* ...and traced from compute and fragment shaders. */
+    FX_RHI_FEATURE_RAY_QUERIES = 65536,
 };
 
 typedef struct fx_rhi_caps {
@@ -819,6 +912,17 @@ FX_RHI_API void fx_rhi_destroy_bindless(fx_rhi_device *device, fx_rhi_bindless t
 FX_RHI_API fx_rhi_result fx_rhi_bindless_texture(fx_rhi_device *device, fx_rhi_bindless table, uint32_t index, fx_rhi_texture texture);
 FX_RHI_API fx_rhi_result fx_rhi_bindless_sampler(fx_rhi_device *device, fx_rhi_bindless table, uint32_t index, fx_rhi_sampler sampler);
 
+/* A ray mesh or scene of its shape's full size, holding nothing until a list
+ * builds it; its address is good at once. A mesh destroyed must be in no
+ * scene traced after. */
+FX_RHI_API fx_rhi_result fx_rhi_create_ray_mesh(fx_rhi_device *device, const fx_rhi_ray_mesh_desc *desc, fx_rhi_ray_mesh *out);
+FX_RHI_API void fx_rhi_destroy_ray_mesh(fx_rhi_device *device, fx_rhi_ray_mesh mesh);
+FX_RHI_API fx_rhi_result fx_rhi_create_ray_scene(fx_rhi_device *device, const fx_rhi_ray_scene_desc *desc, fx_rhi_ray_scene *out);
+FX_RHI_API void fx_rhi_destroy_ray_scene(fx_rhi_device *device, fx_rhi_ray_scene scene);
+/* Where a mesh or scene is and its size, never waiting. */
+FX_RHI_API fx_rhi_result fx_rhi_ray_mesh_info_of(fx_rhi_device *device, fx_rhi_ray_mesh mesh, fx_rhi_ray_info *out);
+FX_RHI_API fx_rhi_result fx_rhi_ray_scene_info_of(fx_rhi_device *device, fx_rhi_ray_scene scene, fx_rhi_ray_info *out);
+
 FX_RHI_API fx_rhi_result fx_rhi_create_surface(fx_rhi_device *device, const fx_rhi_surface_desc *desc, fx_rhi_surface *out);
 FX_RHI_API void fx_rhi_destroy_surface(fx_rhi_device *device, fx_rhi_surface surface);
 /* The window changed size; nothing may be drawing. Zero (minimised) is ignored. */
@@ -863,6 +967,10 @@ typedef enum fx_rhi_command_kind {
     FX_RHI_CMD_DRAW_MESH_INDIRECT,
     FX_RHI_CMD_BARRIER,
     FX_RHI_CMD_UPSCALE,
+    FX_RHI_CMD_BUILD_RAY_MESH,
+    FX_RHI_CMD_COMPACT_RAY_MESH,
+    FX_RHI_CMD_BUILD_RAY_SCENE,
+    FX_RHI_CMD_SET_RAY_SCENE,
 } fx_rhi_command_kind;
 
 /* What a resource shaders write is open to: READ by draws, dispatches,
@@ -874,6 +982,10 @@ typedef enum fx_rhi_access { FX_RHI_ACCESS_READ = 0, FX_RHI_ACCESS_STORAGE } fx_
 /* What a barrier's handle is: a buffer, a texture, or nothing (slot ALL: the
  * storage writes so far, before the reads and writes after). */
 enum { FX_RHI_BARRIER_BUFFER = 0, FX_RHI_BARRIER_TEXTURE, FX_RHI_BARRIER_ALL };
+
+/* How a ray mesh is built: from nothing, or refitted, which moves the
+ * triangles it was built with to where their vertices are now. */
+typedef enum fx_rhi_ray_build { FX_RHI_RAY_BUILD = 0, FX_RHI_RAY_REFIT } fx_rhi_ray_build;
 
 /* Where a submit goes: the queue that draws, or one that dispatches beside it. */
 typedef enum fx_rhi_queue { FX_RHI_QUEUE_GRAPHICS = 0, FX_RHI_QUEUE_COMPUTE } fx_rhi_queue;
@@ -890,9 +1002,10 @@ typedef struct fx_rhi_dispatch_arguments { uint32_t x, y, z; } fx_rhi_dispatch_a
 /* One command, 48 bytes, for fx_rhi_record.
  *   slot     the vertex, uniform, texture or storage slot; an index buffer's
  *            format; a timestamp's mark; a scissor's 1 (rect) or 0 (none);
- *            a barrier's FX_RHI_BARRIER_*
- *   handle   the pipeline, buffer, texture or bindless table
- *   sampler  set_texture's sampler
+ *            a barrier's FX_RHI_BARRIER_*; a ray mesh's fx_rhi_ray_build
+ *   handle   the pipeline, buffer, texture, bindless table, ray mesh or scene
+ *   sampler  set_texture's sampler; the buffer a ray mesh's vertices or a
+ *            ray scene's instances are in
  * A recorded begin_pass keeps a copy of *pass, and an upscale of *upscale.
  * Outside a pass, pipelines and bindings are a dispatch's, to the end of the
  * list; inside, a draw's, to the end of the pass. A barrier lets go of the
@@ -913,6 +1026,8 @@ typedef struct fx_rhi_command {
         struct { uint32_t offset, draw_count, stride, count_offset; uint64_t count_buffer; } indirect;
         struct { uint32_t mip; } level;          /* set_storage_texture */
         struct { uint32_t after, before; } barrier; /* before: the core's, as it was */
+        struct { uint32_t vertex_offset, index_offset; uint64_t index_buffer; } ray_mesh;
+        struct { uint32_t offset, count; } ray_instances;
         fx_rhi_viewport viewport;
         fx_rhi_rect scissor;
         const fx_rhi_pass_desc *pass;
@@ -1012,6 +1127,29 @@ FX_RHI_API void fx_rhi_cmd_draw_mesh_indirect(fx_rhi_device *device, fx_rhi_buff
 FX_RHI_API void fx_rhi_cmd_barrier_buffer(fx_rhi_device *device, fx_rhi_buffer buffer, fx_rhi_access after);
 FX_RHI_API void fx_rhi_cmd_barrier_texture(fx_rhi_device *device, fx_rhi_texture texture, fx_rhi_access after);
 FX_RHI_API void fx_rhi_cmd_barrier_all(fx_rhi_device *device);
+
+/* A ray mesh built, or one built before with FX_RHI_RAY_REFITTABLE refitted,
+ * from buffers made with FX_RHI_BUFFER_RAYS and in READ: a refit is given
+ * the same indices, and is quicker than a build, though the further the
+ * vertices went from where they were built the slower it is traced. Building,
+ * compacting and refitting are outside a pass, on the graphics queue. */
+FX_RHI_API void fx_rhi_cmd_build_ray_mesh(fx_rhi_device *device, fx_rhi_ray_mesh mesh, fx_rhi_buffer vertices, uint32_t vertex_offset,
+                                          fx_rhi_buffer indices, uint32_t index_offset, fx_rhi_ray_build how);
+/* A compactable mesh moved into the memory it needs, once
+ * fx_rhi_ray_mesh_info_of says how much (compacted_bytes): its address is
+ * then another, which the instance records are given and the scenes it is in
+ * built with before they are traced again. The old memory goes once the GPU
+ * is done with what was submitted before. Compacted already, it stays as it
+ * is; built anew, it has its full size again, and may have another address. */
+FX_RHI_API void fx_rhi_cmd_compact_ray_mesh(fx_rhi_device *device, fx_rhi_ray_mesh mesh);
+/* A scene built of count fx_rhi_ray_instance from offset (a multiple of 16)
+ * in a buffer made with FX_RHI_BUFFER_RAYS and in READ, up to the scene's
+ * capacity; of none, it is empty. It is built after its meshes, and again
+ * after any of them is built, refitted or compacted, before it is traced. */
+FX_RHI_API void fx_rhi_cmd_build_ray_scene(fx_rhi_device *device, fx_rhi_ray_scene scene, fx_rhi_buffer instances, uint32_t offset, uint32_t count);
+/* The scene shaders trace: a dispatch's outside a pass, a draw's inside one.
+ * A list whose shaders trace sets one, built before. */
+FX_RHI_API void fx_rhi_cmd_set_ray_scene(fx_rhi_device *device, fx_rhi_ray_scene scene);
 
 /* ---- Recording in place ------------------------------------------------- */
 
@@ -1124,6 +1262,23 @@ static FX_ALWAYS_INLINE void fx_rhi__cmd_barrier_texture(fx_rhi_device *device, 
     fx_rhi__cmd_barrier(device, FX_RHI_BARRIER_TEXTURE, texture.bits, after);
 }
 static FX_ALWAYS_INLINE void fx_rhi__cmd_barrier_all(fx_rhi_device *device) { fx_rhi__cmd_barrier(device, FX_RHI_BARRIER_ALL, 0, FX_RHI_ACCESS_STORAGE); }
+static FX_ALWAYS_INLINE void fx_rhi__cmd_build_ray_mesh(fx_rhi_device *device, fx_rhi_ray_mesh mesh, fx_rhi_buffer vertices, uint32_t vertex_offset,
+                                                        fx_rhi_buffer indices, uint32_t index_offset, fx_rhi_ray_build how) {
+    fx_rhi_command *c = fx_rhi__push(device, FX_RHI_CMD_BUILD_RAY_MESH, (uint32_t)how);
+    c->handle = mesh.bits, c->sampler = vertices.bits, c->u.ray_mesh.vertex_offset = vertex_offset;
+    c->u.ray_mesh.index_offset = index_offset, c->u.ray_mesh.index_buffer = indices.bits;
+}
+static FX_ALWAYS_INLINE void fx_rhi__cmd_compact_ray_mesh(fx_rhi_device *device, fx_rhi_ray_mesh mesh) {
+    fx_rhi__push(device, FX_RHI_CMD_COMPACT_RAY_MESH, 0)->handle = mesh.bits;
+}
+static FX_ALWAYS_INLINE void fx_rhi__cmd_build_ray_scene(fx_rhi_device *device, fx_rhi_ray_scene scene, fx_rhi_buffer instances, uint32_t offset,
+                                                         uint32_t count) {
+    fx_rhi_command *c = fx_rhi__push(device, FX_RHI_CMD_BUILD_RAY_SCENE, 0);
+    c->handle = scene.bits, c->sampler = instances.bits, c->u.ray_instances.offset = offset, c->u.ray_instances.count = count;
+}
+static FX_ALWAYS_INLINE void fx_rhi__cmd_set_ray_scene(fx_rhi_device *device, fx_rhi_ray_scene scene) {
+    fx_rhi__push(device, FX_RHI_CMD_SET_RAY_SCENE, 0)->handle = scene.bits;
+}
 
 /* Variadic, so a compound literal's commas stay one argument. */
 #define fx_rhi_cmd_end_pass(...) fx_rhi__cmd_end_pass(__VA_ARGS__)
@@ -1150,6 +1305,10 @@ static FX_ALWAYS_INLINE void fx_rhi__cmd_barrier_all(fx_rhi_device *device) { fx
 #define fx_rhi_cmd_barrier_buffer(...) fx_rhi__cmd_barrier_buffer(__VA_ARGS__)
 #define fx_rhi_cmd_barrier_texture(...) fx_rhi__cmd_barrier_texture(__VA_ARGS__)
 #define fx_rhi_cmd_barrier_all(...) fx_rhi__cmd_barrier_all(__VA_ARGS__)
+#define fx_rhi_cmd_build_ray_mesh(...) fx_rhi__cmd_build_ray_mesh(__VA_ARGS__)
+#define fx_rhi_cmd_compact_ray_mesh(...) fx_rhi__cmd_compact_ray_mesh(__VA_ARGS__)
+#define fx_rhi_cmd_build_ray_scene(...) fx_rhi__cmd_build_ray_scene(__VA_ARGS__)
+#define fx_rhi_cmd_set_ray_scene(...) fx_rhi__cmd_set_ray_scene(__VA_ARGS__)
 
 #ifdef __cplusplus
 }

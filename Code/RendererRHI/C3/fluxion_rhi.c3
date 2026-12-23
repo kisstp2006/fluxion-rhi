@@ -86,6 +86,8 @@ typedef Shader = ulong;
 typedef Pipeline = ulong;
 typedef Surface = ulong;
 typedef Bindless = ulong;
+typedef RayMesh = ulong;
+typedef RayScene = ulong;
 <* A point in a queue's work: its queue in the top byte, the queue's value below; zero waits for nothing. *>
 typedef Fence = ulong;
 <* A buffer's bytes on their way back to the CPU. *>
@@ -126,8 +128,8 @@ extern fn uint full_mip_count(uint width, uint height, uint depth) @cname("fx_rh
 // --- Resources ----------------------------------------------------------------
 
 constset BufferKind : inline CInt { VERTEX = 0, INDEX = 1, UNIFORM = 2, STORAGE = 3 }
-<* What else a buffer is, besides its kind: written by shaders, read as indirect arguments. *>
-constset BufferUsage : inline uint { STORAGE = 1, INDIRECT = 2 }
+<* What else a buffer is, besides its kind: written by shaders, read as indirect arguments, built from into ray meshes and scenes. *>
+constset BufferUsage : inline uint { STORAGE = 1, INDIRECT = 2, RAYS = 4 }
 
 struct BufferDesc
 {
@@ -314,6 +316,80 @@ struct BindlessDesc
 	ZString label;
 }
 
+// --- Rays ---------------------------------------------------------------------
+
+<* A run of a ray mesh's indices, three a triangle, first_vertex added to each: solid, or cut out, where a shader
+   decides on every triangle met. *>
+struct RayRange
+{
+	uint first_index, index_count, first_vertex;
+	bool cut_out;
+}
+
+<* REFITTABLE when its vertices moved, FAST_BUILD built faster and traced slower, COMPACTABLE into less memory. A
+   scene's are FAST_BUILD or none. *>
+constset RayFlags : inline uint { REFITTABLE = 1, FAST_BUILD = 2, COMPACTABLE = 4 }
+
+<* A ray mesh's shape, which every build of it has. *>
+struct RayMeshDesc
+{
+	RayRange* ranges;
+	uint range_count;
+	<* Bytes from one position, three floats, to the next; zero is 12. *>
+	uint vertex_stride;
+	uint vertex_count;
+	IndexFormat index_format;
+	RayFlags flags;
+	ZString label;
+}
+
+struct RaySceneDesc
+{
+	<* The most instances a build puts in it. *>
+	uint capacity;
+	RayFlags flags;
+	ZString label;
+}
+
+const uint MAX_RAY_INSTANCES = 1 << 24;
+const uint MAX_RAY_TRIANGLES = 1 << 29;
+
+<* What an instance changes of its mesh: sides no ray culls, the counter-clockwise side the front, every range solid or cut out. *>
+constset RayInstanceFlags : inline char { BOTH_SIDES = 1, FRONT_CCW = 2, SOLID = 4, CUT_OUT = 8 }
+
+<* One instance in the buffer a ray scene is built from, 64 bytes; a shader may write it too. *>
+struct RayInstance
+{
+	<* Mesh to scene: three rows, a row's last its place. *>
+	float[4][3] transform;
+	bitstruct : uint
+	{
+		<* The caller's own, read at a hit. *>
+		uint number : 0..23;
+		<* Met by a ray whose mask shares a bit; zero is never met. *>
+		char mask : 24..31;
+	}
+	bitstruct : uint
+	{
+		<* For shader tables, which nothing here has: zero. *>
+		uint table_offset : 0..23;
+		<* RayInstanceFlags. *>
+		char flags : 24..31;
+	}
+	<* A RayInfo's address; zero is no mesh, never met. *>
+	ulong mesh;
+}
+
+<* A ray mesh or scene as it is now. *>
+struct RayInfo
+{
+	<* On the GPU: what an instance's mesh is. *>
+	ulong address;
+	ulong bytes;
+	<* What a compactable mesh would take: zero until the GPU has said, bytes once compacted. *>
+	ulong compacted_bytes;
+}
+
 // --- Passes -------------------------------------------------------------------
 
 struct Viewport { float x, y, width, height, min_depth, max_depth; }
@@ -494,6 +570,10 @@ constset Feature : inline uint
 	HDR = 8192,
 	<* Device.cmd_upscale: Direct3D 12 and Vulkan on Windows, with AMD's library beside this one. *>
 	UPSCALE = 16384,
+	<* Ray meshes and scenes built, refitted and compacted... *>
+	RAY_STRUCTURES = 32768,
+	<* ...and traced from compute and fragment shaders, as t0 of space 2 in HLSL. *>
+	RAY_QUERIES = 65536,
 }
 
 struct Caps
@@ -624,6 +704,12 @@ extern fn Result fx_rhi_create_bindless(Device device, BindlessDesc* desc, Bindl
 extern fn void Device.destroy_bindless(self, Bindless table) @cname("fx_rhi_destroy_bindless");
 extern fn Result fx_rhi_bindless_texture(Device device, Bindless table, uint index, Texture texture);
 extern fn Result fx_rhi_bindless_sampler(Device device, Bindless table, uint index, Sampler sampler);
+extern fn Result fx_rhi_create_ray_mesh(Device device, RayMeshDesc* desc, RayMesh* out);
+extern fn void Device.destroy_ray_mesh(self, RayMesh mesh) @cname("fx_rhi_destroy_ray_mesh");
+extern fn Result fx_rhi_create_ray_scene(Device device, RaySceneDesc* desc, RayScene* out);
+extern fn void Device.destroy_ray_scene(self, RayScene scene) @cname("fx_rhi_destroy_ray_scene");
+extern fn Result fx_rhi_ray_mesh_info_of(Device device, RayMesh mesh, RayInfo* out);
+extern fn Result fx_rhi_ray_scene_info_of(Device device, RayScene scene, RayInfo* out);
 extern fn Result fx_rhi_create_surface(Device device, SurfaceDesc* desc, Surface* out);
 extern fn void Device.destroy_surface(self, Surface surface) @cname("fx_rhi_destroy_surface");
 extern fn Result fx_rhi_resize_surface(Device device, Surface surface, uint width, uint height);
@@ -711,6 +797,33 @@ fn Bindless? Device.create_bindless(self, BindlessDesc* desc)
 fn void? Device.bindless_texture(self, Bindless table, uint index, Texture texture) => check(fx_rhi_bindless_texture(self, table, index, texture));
 fn void? Device.bindless_sampler(self, Bindless table, uint index, Sampler sampler) => check(fx_rhi_bindless_sampler(self, table, index, sampler));
 
+<* It holds nothing until a list builds it. A mesh destroyed must be in no scene traced after. *>
+fn RayMesh? Device.create_ray_mesh(self, RayMeshDesc* desc)
+{
+	RayMesh out;
+	check(fx_rhi_create_ray_mesh(self, desc, &out))!;
+	return out;
+}
+fn RayScene? Device.create_ray_scene(self, RaySceneDesc* desc)
+{
+	RayScene out;
+	check(fx_rhi_create_ray_scene(self, desc, &out))!;
+	return out;
+}
+<* Where it is and its size, never waiting. *>
+fn RayInfo? Device.ray_mesh_info(self, RayMesh mesh)
+{
+	RayInfo out;
+	check(fx_rhi_ray_mesh_info_of(self, mesh, &out))!;
+	return out;
+}
+fn RayInfo? Device.ray_scene_info(self, RayScene scene)
+{
+	RayInfo out;
+	check(fx_rhi_ray_scene_info_of(self, scene, &out))!;
+	return out;
+}
+
 fn Surface? Device.create_surface(self, SurfaceDesc* desc)
 {
 	Surface out;
@@ -738,7 +851,11 @@ constset CommandKind : inline uint
 	SET_UNIFORM_BUFFER, SET_TEXTURE, DRAW, DRAW_INDEXED, GENERATE_MIPS, TIMESTAMP,
 	SET_STORAGE_BUFFER, SET_STORAGE_TEXTURE, SET_BINDLESS, DISPATCH, DISPATCH_INDIRECT, DRAW_INDIRECT, DRAW_INDEXED_INDIRECT,
 	DRAW_MESH, DRAW_MESH_INDIRECT, BARRIER, UPSCALE,
+	BUILD_RAY_MESH, COMPACT_RAY_MESH, BUILD_RAY_SCENE, SET_RAY_SCENE,
 }
+
+<* From nothing, or refitted: the triangles it was built with moved to where their vertices are now. *>
+constset RayBuild : inline CInt { BUILD = 0, REFIT = 1 }
 
 <* What a resource shaders write is open to: READ by draws, dispatches, copies
    and indirect arguments, or STORAGE, bound for shaders to write. Every such
@@ -756,7 +873,7 @@ struct DispatchArguments { uint x, y, z; }
 
 <* One command, 48 bytes. slot: the vertex, uniform, texture or storage slot,
    an index buffer's format, a timestamp's mark, a scissor's 1 (rect) or 0
-   (none), a barrier's BarrierOf. A recorded begin_pass keeps a copy of *pass,
+   (none), a barrier's BarrierOf, a ray mesh's RayBuild. A recorded begin_pass keeps a copy of *pass,
    and an upscale of *upscale.
    Outside a pass, pipelines and bindings are a dispatch's; inside, a draw's. *>
 struct Command
@@ -774,6 +891,9 @@ struct Command
 		struct indirect { uint offset, draw_count, stride, count_offset; ulong count_buffer; }
 		struct level { uint mip; }
 		struct barrier { uint after, before; }
+		<* The buffer of the vertices is in sampler, as a ray scene's instances are. *>
+		struct ray_mesh { uint vertex_offset, index_offset; ulong index_buffer; }
+		struct ray_instances { uint offset, count; }
 		Viewport viewport;
 		Rect scissor;
 		PassDesc* pass;
@@ -830,6 +950,17 @@ fn Command barrier_texture(Texture texture, Access after)
 fn Command barrier_all() => { .kind = CommandKind.BARRIER, .slot = BarrierOf.ALL, .barrier = { Access.STORAGE, Access.STORAGE } };
 <* Outside a pass, on the graphics queue, where the caps have UPSCALE. *>
 fn Command upscale(UpscaleDesc* desc) => { .kind = CommandKind.UPSCALE, .upscale = desc };
+<* Outside a pass, on the graphics queue, where the caps have RAY_STRUCTURES: from buffers made with RAYS, in READ. *>
+fn Command build_ray_mesh(RayMesh mesh, Buffer vertices, Buffer indices, RayBuild how = RayBuild.BUILD, uint vertex_offset = 0, uint index_offset = 0)
+	=> { .kind = CommandKind.BUILD_RAY_MESH, .slot = (uint)how, .handle = (ulong)mesh, .sampler = (ulong)vertices,
+	     .ray_mesh = { vertex_offset, index_offset, (ulong)indices } };
+<* Into the memory it needs, once ray_mesh_info has compacted_bytes: its address is then another. *>
+fn Command compact_ray_mesh(RayMesh mesh) => { .kind = CommandKind.COMPACT_RAY_MESH, .handle = (ulong)mesh };
+<* count RayInstances from offset, a multiple of 16; built again after any mesh in it is. *>
+fn Command build_ray_scene(RayScene scene, Buffer instances, uint count, uint offset = 0)
+	=> { .kind = CommandKind.BUILD_RAY_SCENE, .handle = (ulong)scene, .sampler = (ulong)instances, .ray_instances = { offset, count } };
+<* The scene shaders trace, where the caps have RAY_QUERIES. *>
+fn Command set_ray_scene(RayScene scene) => { .kind = CommandKind.SET_RAY_SCENE, .handle = (ulong)scene };
 
 <* Start a frame's list, emptying the last. *>
 extern fn void Device.begin(self) @cname("fx_rhi_begin");
@@ -883,6 +1014,10 @@ extern fn void Device.cmd_draw_mesh_indirect(self, Buffer buffer, uint offset, u
 extern fn void Device.cmd_barrier_buffer(self, Buffer buffer, Access after) @cname("fx_rhi_cmd_barrier_buffer");
 extern fn void Device.cmd_barrier_texture(self, Texture texture, Access after) @cname("fx_rhi_cmd_barrier_texture");
 extern fn void Device.cmd_barrier_all(self) @cname("fx_rhi_cmd_barrier_all");
+extern fn void Device.cmd_build_ray_mesh(self, RayMesh mesh, Buffer vertices, uint vertex_offset, Buffer indices, uint index_offset, RayBuild how) @cname("fx_rhi_cmd_build_ray_mesh");
+extern fn void Device.cmd_compact_ray_mesh(self, RayMesh mesh) @cname("fx_rhi_cmd_compact_ray_mesh");
+extern fn void Device.cmd_build_ray_scene(self, RayScene scene, Buffer instances, uint offset, uint count) @cname("fx_rhi_cmd_build_ray_scene");
+extern fn void Device.cmd_set_ray_scene(self, RayScene scene) @cname("fx_rhi_cmd_set_ray_scene");
 
 <* A frame drawn smaller made into a larger one from it and the frames before, by AMD FidelityFX Super Resolution
    3.1. Colour, depth and motion are sampled textures in READ, as large as the drawn frame or larger; the output is

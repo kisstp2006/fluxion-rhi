@@ -2,8 +2,8 @@
 # Rebuilds the SPIR-V and DXIL the tests read from Data/Base/Shaders/Tests,
 # from the HLSL (and, for the mesh stages, GLSL) beside them: glslang for
 # SPIR-V, Vulkan 1.2; the Windows SDK's dxc for DXIL: shader model 6.5,
-# which Direct3D 12 needs for task and mesh stages, and a 6.0 compute stage
-# the pipeline cache test makes without compiling. Direct3D 11 and 12 compile
+# which Direct3D 12 needs for task and mesh stages and to trace rays, and a
+# 6.0 compute stage the pipeline cache test makes without compiling. Direct3D 11 and 12 compile
 # the rest of the HLSL themselves at run time.
 param(
     [string]$Glslang = 'C:\Tools\RenderDoc\plugins\spirv\glslangValidator.exe',
@@ -21,7 +21,8 @@ $hlslToSpirv = @(
 # GLSL to SPIR-V: glslang reads no HLSL task or mesh stage.
 $glslToSpirv = @(@('columns-mesh', 'mesh'), @('columns-task', 'task'), @('columns-mesh-task', 'mesh'))
 # HLSL to DXIL: name, profile.
-$hlslToDxil = @(@('columns-mesh', 'ms_6_5'), @('columns-task', 'as_6_5'), @('columns-mesh-task', 'ms_6_5'), @('white-pixel', 'ps_6_5'), @('fill', 'cs_6_0'))
+$hlslToDxil = @(@('columns-mesh', 'ms_6_5'), @('columns-task', 'as_6_5'), @('columns-mesh-task', 'ms_6_5'), @('white-pixel', 'ps_6_5'), @('fill', 'cs_6_0'),
+    @('ray-query', 'cs_6_5'), @('ray-query-pixel', 'ps_6_5'), @('fullscreen-vertex', 'vs_6_5'))
 
 function Invoke-Compiler([string]$tool, [string[]]$arguments) {
     & $tool @arguments | Out-Null

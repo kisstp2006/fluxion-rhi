@@ -2,6 +2,7 @@
 // The values and layouts the C core shares, as fluxion_rhi.h has them. Every
 // struct here is blittable and crosses as it is; the ones with pointers are
 // filled by Device from managed arguments.
+using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 
@@ -23,6 +24,8 @@ public readonly record struct Shader(ulong Bits) { public bool IsNone => Bits ==
 public readonly record struct Pipeline(ulong Bits) { public bool IsNone => Bits == 0; }
 public readonly record struct Surface(ulong Bits) { public bool IsNone => Bits == 0; }
 public readonly record struct Bindless(ulong Bits) { public bool IsNone => Bits == 0; }
+public readonly record struct RayMesh(ulong Bits) { public bool IsNone => Bits == 0; }
+public readonly record struct RayScene(ulong Bits) { public bool IsNone => Bits == 0; }
 
 /// <summary>A point in a queue's work: its queue in the top byte, the queue's value below. None waits for nothing.</summary>
 public readonly record struct Fence(ulong Bits) { public bool IsNone => Bits == 0; }
@@ -62,8 +65,8 @@ public struct FormatInfo
 
 public enum BufferKind { Vertex, Index, Uniform, Storage }
 
-/// <summary>What else a buffer is, besides its kind: written by shaders, read as indirect arguments.</summary>
-[Flags] public enum BufferUsage : uint { None = 0, Storage = 1, Indirect = 2 }
+/// <summary>What else a buffer is, besides its kind: written by shaders, read as indirect arguments, built from into ray meshes and scenes.</summary>
+[Flags] public enum BufferUsage : uint { None = 0, Storage = 1, Indirect = 2, Rays = 4 }
 
 internal unsafe struct BufferDesc
 {
@@ -193,6 +196,65 @@ internal unsafe struct BindlessDescNative
     public uint Textures, Samplers;
     public byte* Label;
 }
+
+// --- Rays --------------------------------------------------------------------
+
+/// <summary>A run of a ray mesh's indices, three a triangle, FirstVertex added to each: solid, or cut out, where a
+/// shader decides on every triangle met.</summary>
+public record struct RayRange(uint FirstIndex, uint IndexCount, uint FirstVertex = 0, bool CutOut = false);
+
+/// <summary>Refittable when its vertices moved, FastBuild built faster and traced slower, Compactable into less
+/// memory. A scene's are FastBuild or None.</summary>
+[Flags] public enum RayFlags : uint { None = 0, Refittable = 1, FastBuild = 2, Compactable = 4 }
+
+/// <summary>From nothing, or refitted: the triangles it was built with moved to where their vertices are now.</summary>
+public enum RayBuild { Build, Refit }
+
+internal unsafe struct RayMeshDescNative
+{
+    public RayRange* Ranges;
+    public uint RangeCount, VertexStride, VertexCount;
+    public IndexFormat IndexFormat;
+    public RayFlags Flags;
+    public byte* Label;
+}
+
+internal unsafe struct RaySceneDescNative
+{
+    public uint Capacity;
+    public RayFlags Flags;
+    public byte* Label;
+}
+
+/// <summary>What an instance changes of its mesh: sides no ray culls, the counter-clockwise side the front, every range solid or cut out.</summary>
+[Flags] public enum RayInstanceFlags : byte { None = 0, BothSides = 1, FrontCcw = 2, Solid = 4, CutOut = 8 }
+
+/// <summary>One instance in the buffer a ray scene is built from, 64 bytes; a shader may write it too.</summary>
+public struct RayInstance
+{
+    /// <summary>Mesh to scene: three rows, a row's W its place.</summary>
+    public Vector4 X, Y, Z;
+    private uint numberAndMask, offsetAndFlags;
+    /// <summary>A <see cref="RayInfo.Address"/>; zero is no mesh, never met.</summary>
+    public ulong Mesh;
+
+    private const int HighShift = 24;
+    private const uint LowBits = (1u << HighShift) - 1;
+
+    /// <summary>The caller's own, read at a hit: 24 bits.</summary>
+    public uint Number { readonly get => numberAndMask & LowBits; set => numberAndMask = numberAndMask & ~LowBits | value & LowBits; }
+    /// <summary>Met by a ray whose mask shares a bit; zero is never met.</summary>
+    public byte Mask { readonly get => (byte)(numberAndMask >> HighShift); set => numberAndMask = numberAndMask & LowBits | (uint)value << HighShift; }
+    public RayInstanceFlags Flags
+    {
+        readonly get => (RayInstanceFlags)(offsetAndFlags >> HighShift);
+        set => offsetAndFlags = offsetAndFlags & LowBits | (uint)value << HighShift;
+    }
+}
+
+/// <summary>A ray mesh or scene as it is now: its address on the GPU, which an instance's Mesh is, and its bytes.
+/// CompactedBytes is what a compactable mesh would take: zero until the GPU has said, Bytes once compacted.</summary>
+public record struct RayInfo(ulong Address, ulong Bytes, ulong CompactedBytes);
 
 public enum VertexFormat { Float, Float2, Float3, Float4, UByte4Norm, UByte4, UInt, Int }
 public enum IndexFormat { U16, U32 }
@@ -458,6 +520,10 @@ public enum Features : uint
     Hdr = 8192,
     /// <summary><see cref="CommandList.Upscale"/>: Direct3D 12 and Vulkan on Windows, with AMD's library beside this one.</summary>
     Upscale = 16384,
+    /// <summary>Ray meshes and scenes built, refitted and compacted...</summary>
+    RayStructures = 32768,
+    /// <summary>...and traced from compute and pixel shaders, as t0 of space 2 in HLSL.</summary>
+    RayQueries = 65536,
 }
 
 [InlineArray((int)Format.Count)] public struct FormatSupports { private FormatSupport first; }
@@ -497,6 +563,7 @@ public enum CommandKind : uint
     SetUniformBuffer, SetTexture, Draw, DrawIndexed, GenerateMips, Timestamp,
     SetStorageBuffer, SetStorageTexture, SetBindless, Dispatch, DispatchIndirect, DrawIndirect, DrawIndexedIndirect,
     DrawMesh, DrawMeshIndirect, Barrier, Upscale,
+    BuildRayMesh, CompactRayMesh, BuildRayScene, SetRayScene,
 }
 
 /// <summary>
@@ -520,7 +587,8 @@ public record struct DispatchArguments(uint X, uint Y, uint Z);
 /// <summary>
 /// One command, 48 bytes, as fx_rhi_record takes them. Slot: the vertex,
 /// uniform, texture or storage slot, an index buffer's format, a timestamp's
-/// mark, a scissor's 1 (rect) or 0 (none), a barrier's <see cref="BarrierOf"/>.
+/// mark, a scissor's 1 (rect) or 0 (none), a barrier's <see cref="BarrierOf"/>,
+/// a ray mesh's <see cref="RayBuild"/>.
 /// <see cref="CommandList"/> fills these.
 /// </summary>
 [StructLayout(LayoutKind.Explicit, Size = 48)]
@@ -550,6 +618,10 @@ public unsafe struct Command
     /// <summary>A barrier's access after it; Before is the core's.</summary>
     [FieldOffset(24)] public Access After;
     [FieldOffset(28)] public Access Before;
+    /// <summary>A ray mesh's build: Offset is where its vertices are in the buffer in Sampler, as a ray scene's Offset is of its instances.</summary>
+    [FieldOffset(28)] public uint IndexOffset;
+    [FieldOffset(32)] public ulong IndexBuffer;
+    [FieldOffset(28)] public uint InstanceCount;
     [FieldOffset(24)] public Viewport Viewport;
     [FieldOffset(24)] public Rect Scissor;
     /// <summary>Copied by the core when recorded.</summary>

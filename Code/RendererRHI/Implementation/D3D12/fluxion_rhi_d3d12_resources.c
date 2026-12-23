@@ -152,7 +152,7 @@ fx_rhi_result fx_rhi__d3d12_create_buffer(void *impl, const fx_rhi_buffer_desc *
      * never renamed: it keeps no copy. */
     if (!storage && !(b->shadow = calloc(1, size ? size : 1))) return free(b), FX_RHI_OUT_OF_MEMORY;
     b->size = (uint32_t)size, b->reading = reading_of_kind[desc->kind];
-    b->storage = storage, b->tracked = !upload && (desc->usage & (FX_RHI_BUFFER_STORAGE | FX_RHI_BUFFER_INDIRECT));
+    b->storage = storage, b->tracked = !upload && (desc->usage & (FX_RHI_BUFFER_STORAGE | FX_RHI_BUFFER_INDIRECT | FX_RHI_BUFFER_RAYS));
     size_t initial = desc->data ? (desc->data_size < size ? desc->data_size : size) : 0;
     if (initial && b->shadow) memcpy(b->shadow, desc->data, initial);
     b->written = initial;

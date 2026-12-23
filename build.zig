@@ -63,6 +63,7 @@ const d3d11_sources: []const []const u8 = &.{
 const d3d12_sources: []const []const u8 = &.{
     "D3D12/fluxion_rhi_d3d12_device.c",
     "D3D12/fluxion_rhi_d3d12_queue.c",
+    "D3D12/fluxion_rhi_d3d12_rays.c",
     "D3D12/fluxion_rhi_d3d12_resources.c",
     "D3D12/fluxion_rhi_d3d12_shaders.c",
     "D3D12/fluxion_rhi_d3d12_surface.c",
@@ -188,6 +189,21 @@ pub fn build(b: *std.Build) void {
     const run_compute_test = b.addRunArtifact(compute_test);
     run_compute_test.expectExitCode(0);
     gpu_step.dependOn(&run_compute_test.step);
+
+    // zig build test-rays: ray meshes and scenes, on the software device
+    // alone; test-gpu runs them on each card too.
+    const rays_mod = b.createModule(.{ .target = target, .optimize = optimize, .link_libc = true });
+    includes(b, rays_mod, own);
+    rays_mod.addCSourceFile(.{ .file = b.path(test_dir ++ "rays_c.c"), .flags = embed_flags });
+    rays_mod.linkLibrary(static);
+    const rays_test = b.addExecutable(.{ .name = "fluxion-rhi-rays-tests", .root_module = rays_mod });
+    const run_rays_software = b.addRunArtifact(rays_test);
+    run_rays_software.addArg("software");
+    run_rays_software.expectExitCode(0);
+    b.step("test-rays", "Trace rays on Direct3D 12's software device").dependOn(&run_rays_software.step);
+    const run_rays_test = b.addRunArtifact(rays_test);
+    run_rays_test.expectExitCode(0);
+    gpu_step.dependOn(&run_rays_test.step);
 
     // zig build bench [-- --out rhi.json]: draws, state changes, recording
     // and uploads on every backend this machine opens.

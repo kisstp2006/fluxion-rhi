@@ -25,6 +25,11 @@ static void root_table(d3d12_device *d, uint32_t side, UINT index, D3D12_GPU_DES
     else ID3D12GraphicsCommandList_SetComputeRootDescriptorTable(d->list, index, table);
 }
 
+static void root_scene(d3d12_device *d, uint32_t side, D3D12_GPU_VIRTUAL_ADDRESS address) {
+    if (side == D3D12_DRAWING) ID3D12GraphicsCommandList_SetGraphicsRootShaderResourceView(d->list, D3D12_ROOT_RAY_SCENE, address);
+    else ID3D12GraphicsCommandList_SetComputeRootShaderResourceView(d->list, D3D12_ROOT_RAY_SCENE, address);
+}
+
 static void set_rect(d3d12_device *d, LONG left, LONG top, LONG right, LONG bottom) {
     d->scissor = (D3D12_RECT){left, top, right, bottom};
     ID3D12GraphicsCommandList_RSSetScissorRects(d->list, 1, &d->scissor);
@@ -78,6 +83,7 @@ static void say_again(d3d12_device *d) {
         for (UINT i = 0; i < D3D12_STORAGE_BUFFERS; i++)
             if (side->storage[i].ptr) root_table(d, which, D3D12_ROOT_STORAGE + i, side->storage[i]);
         if (side->bindless) bindless_tables(d, which, side->bindless);
+        if (side->scene) root_scene(d, which, side->scene);
         side->textures_dirty = side->samplers_dirty = side->images_dirty = true;
     }
 }
@@ -220,6 +226,7 @@ static fx_rhi_result add_resolve(d3d12_device *d, fx_rhi_device *device, const f
 static fx_rhi_result begin_pass(d3d12_device *d, fx_rhi_device *device, const fx_rhi_pass_desc *pass) {
     d3d12_target *tg = &d->target;
     memset(tg, 0, sizeof *tg);
+    if (d->sides[D3D12_DRAWING].scene) fx_rhi__d3d12_before_tracing(d); /* set in a pass before, and maybe built since */
     d->in_pass = true;
     for (uint32_t i = 0; i < pass->color_count; i++) {
         const fx_rhi_color_attachment *a = &pass->colors[i];
@@ -384,12 +391,18 @@ static void set_bindless(d3d12_device *d, fx_rhi_device *device, const fx_rhi_co
     bindless_tables(d, which, t);
 }
 
-/* ---- Barriers ----------------------------------------------------------- */
-
-static void uav_barrier(d3d12_device *d, ID3D12Resource *resource) {
-    D3D12_RESOURCE_BARRIER b = {.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV, .UAV = {resource}};
-    ID3D12GraphicsCommandList_ResourceBarrier(d->list, 1, &b);
+/* No build goes in a pass: what its draws trace is ready from here on. A
+ * dispatch looks for itself, as a build may come between. */
+static void set_ray_scene(d3d12_device *d, fx_rhi_device *device, const fx_rhi_command *c) {
+    uint32_t which = side_now(d);
+    const d3d12_ray_scene *s = fx_rhi_ray_scene_of(device, c->handle)->native;
+    if (d->in_pass) fx_rhi__d3d12_before_tracing(d);
+    if (d->sides[which].scene == s->structure.address) return;
+    d->sides[which].scene = s->structure.address;
+    root_scene(d, which, s->structure.address);
 }
+
+/* ---- Barriers ----------------------------------------------------------- */
 
 /* A storage resource moved between read and storage access; from storage to
  * storage, its writes seen by what comes after. A texture waits where its
@@ -397,19 +410,19 @@ static void uav_barrier(d3d12_device *d, ID3D12Resource *resource) {
 static void barrier(d3d12_device *d, fx_rhi_device *device, const fx_rhi_command *c) {
     uint32_t before = c->u.barrier.before, after = c->u.barrier.after;
     if (c->slot == FX_RHI_BARRIER_ALL) {
-        uav_barrier(d, NULL);
+        fx_rhi__d3d12_uav_barrier(d, NULL);
         return;
     }
     if (c->slot == FX_RHI_BARRIER_BUFFER) {
         d3d12_buffer *b = buffer_native(device, c->handle);
         b->access = (fx_rhi_access)after;
         fx_rhi__d3d12_move_buffer(d, b, fx_rhi__d3d12_wanted(d, b));
-        if (before == FX_RHI_ACCESS_STORAGE && after == FX_RHI_ACCESS_STORAGE) uav_barrier(d, b->local);
+        if (before == FX_RHI_ACCESS_STORAGE && after == FX_RHI_ACCESS_STORAGE) fx_rhi__d3d12_uav_barrier(d, b->local);
         return;
     }
     d3d12_texture *t = texture_native(device, (fx_rhi_texture){c->handle});
     if (before == FX_RHI_ACCESS_STORAGE && after == FX_RHI_ACCESS_STORAGE) {
-        uav_barrier(d, t->resource);
+        fx_rhi__d3d12_uav_barrier(d, t->resource);
         return;
     }
     D3D12_RESOURCE_STATES to = after == FX_RHI_ACCESS_STORAGE ? D3D12_RESOURCE_STATE_UNORDERED_ACCESS : D3D12_SAMPLED;
@@ -527,8 +540,10 @@ static fx_rhi_result run_indirect(d3d12_device *d, fx_rhi_device *device, const 
     ID3D12CommandSignature *signature;
     uint32_t stride = c->u.indirect.stride > size ? c->u.indirect.stride : size;
     fx_rhi_result r = signature_of(d, kind, stride, &signature);
-    if (!r) r = prepare(d, kind == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH ? D3D12_DISPATCHING : D3D12_DRAWING);
+    bool dispatch = kind == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH;
+    if (!r) r = prepare(d, dispatch ? D3D12_DISPATCHING : D3D12_DRAWING);
     if (r) return r;
+    if (dispatch && d->sides[D3D12_DISPATCHING].scene) fx_rhi__d3d12_before_tracing(d);
     ID3D12GraphicsCommandList_ExecuteIndirect(d->list, signature, c->u.indirect.draw_count, arguments->current.resource, c->u.indirect.offset,
                                               count ? count->current.resource : NULL, c->u.indirect.count_offset);
     return FX_RHI_OK;
@@ -589,12 +604,21 @@ static fx_rhi_result run(d3d12_device *d, fx_rhi_device *device, const fx_rhi_co
         return run_indirect(d, device, c, D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH, sizeof(fx_rhi_dispatch_arguments));
     case FX_RHI_CMD_DISPATCH:
         if ((r = prepare(d, D3D12_DISPATCHING))) return r;
+        if (d->sides[D3D12_DISPATCHING].scene) fx_rhi__d3d12_before_tracing(d);
         ID3D12GraphicsCommandList_Dispatch(d->list, c->u.groups.x, c->u.groups.y, c->u.groups.z);
         return FX_RHI_OK;
     case FX_RHI_CMD_DISPATCH_INDIRECT: return run_indirect(d, device, c, D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH, sizeof(fx_rhi_dispatch_arguments));
     case FX_RHI_CMD_BARRIER: barrier(d, device, c); return FX_RHI_OK;
     case FX_RHI_CMD_GENERATE_MIPS: return generate_mips(d, texture_native(device, (fx_rhi_texture){c->handle}));
     case FX_RHI_CMD_UPSCALE: return upscale(d, device, c);
+    case FX_RHI_CMD_BUILD_RAY_MESH:
+        return fx_rhi__d3d12_build_ray_mesh(d, fx_rhi_ray_mesh_of(device, c->handle)->native, buffer_native(device, c->sampler),
+                                            buffer_native(device, c->u.ray_mesh.index_buffer), c);
+    case FX_RHI_CMD_COMPACT_RAY_MESH: return fx_rhi__d3d12_compact_ray_mesh(d, fx_rhi_ray_mesh_of(device, c->handle)->native);
+    case FX_RHI_CMD_BUILD_RAY_SCENE:
+        return fx_rhi__d3d12_build_ray_scene(d, fx_rhi_ray_scene_of(device, c->handle)->native,
+                                             c->u.ray_instances.count ? buffer_native(device, c->sampler) : NULL, c);
+    case FX_RHI_CMD_SET_RAY_SCENE: set_ray_scene(d, device, c); return FX_RHI_OK;
     case FX_RHI_CMD_TIMESTAMP: {
         /* The marks are the direct queue's: its clock is the one they read. */
         if (!d->query_heap || d->list_queue != D3D12_GRAPHICS) return FX_RHI_OK;
@@ -609,6 +633,7 @@ static fx_rhi_result run(d3d12_device *d, fx_rhi_device *device, const fx_rhi_co
 
 static fx_rhi_result record(d3d12_device *d, fx_rhi_device *device, const fx_rhi_command *commands, size_t count, const fx_rhi_pass_desc *passes) {
     reset_bindings(d);
+    d->rays.built_count = 0;
     fx_rhi_result r = FX_RHI_OK;
     for (size_t i = 0; i < count && !r; i++) r = run(d, device, &commands[i], passes);
     return r;
@@ -621,7 +646,7 @@ fx_rhi_result fx_rhi__d3d12_submit(void *impl, fx_rhi_device *device, const fx_r
     d3d12_device *d = impl;
     fx_rhi_result r = d->recording ? FX_RHI_OK : fx_rhi__d3d12_begin_recording(d);
     if (r) return r;
-    if ((r = record(d, device, commands, count, passes))) {
+    if ((r = record(d, device, commands, count, passes)) || (r = fx_rhi__d3d12_ask_sizes(d))) {
         fx_rhi__d3d12_abandon(d);
         return r;
     }

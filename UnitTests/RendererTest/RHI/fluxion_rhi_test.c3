@@ -22,6 +22,11 @@ fn void layouts_match_the_c_core() @test
 	assert(rhi::ComputePipelineDesc::size == 16 && rhi::BindlessDesc::size == 16);
 	assert(rhi::DrawIndexedArguments::size == 20 && rhi::DispatchArguments::size == 12);
 	assert(rhi::UpscaleDesc::size == 80);
+	assert(rhi::RayRange::size == 16 && rhi::RayMeshDesc::size == 40 && rhi::RaySceneDesc::size == 16);
+	assert(rhi::RayInstance::size == 64 && rhi::RayInfo::size == 24);
+	rhi::RayInstance instance = { .number = 0x123456, .mask = 0xFF, .flags = rhi::RayInstanceFlags.CUT_OUT };
+	assert(((uint*)&instance)[12] == 0xFF12_3456 && ((uint*)&instance)[13] == 0x0800_0000);
+	assert(rhi::set_ray_scene((rhi::RayScene)1).kind == (rhi::CommandKind)27);
 }
 
 fn void formats_know_their_sizes() @test
@@ -100,6 +105,19 @@ fn void a_frame_goes_through_or_is_named() @test
 	device.record(&&(rhi::Command[*]){ rhi::upscale(&upscale) });
 	assert(@catch(device.submit()) == rhi::UNSUPPORTED);
 	assert(device.diagnostics().str_view().contains("no upscaler"));
+
+	// Ray structures where the device builds none.
+	assert(!(device.caps().features & (rhi::Feature.RAY_STRUCTURES | rhi::Feature.RAY_QUERIES)));
+	rhi::RayRange range = { .index_count = 3 };
+	assert(@catch(device.create_ray_mesh(&&(rhi::RayMeshDesc){ .ranges = &range, .range_count = 1, .vertex_count = 3 })) == rhi::UNSUPPORTED);
+	assert(@catch(device.create_ray_scene(&&(rhi::RaySceneDesc){ .capacity = 1 })) == rhi::UNSUPPORTED);
+	foreach (command : (rhi::Command[*]){ rhi::build_ray_mesh((rhi::RayMesh)0, quad, quad), rhi::compact_ray_mesh((rhi::RayMesh)0),
+	                                      rhi::build_ray_scene((rhi::RayScene)0, quad, 0), rhi::set_ray_scene((rhi::RayScene)0) })
+	{
+		device.begin();
+		device.record(&&(rhi::Command[*]){ command });
+		assert(@catch(device.submit()) == rhi::UNSUPPORTED);
+	}
 
 	// A destroyed handle is found.
 	device.destroy_buffer(quad);

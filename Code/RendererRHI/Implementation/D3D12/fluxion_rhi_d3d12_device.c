@@ -41,7 +41,8 @@ static void compute_caps(d3d12_device *d) {
                   FX_RHI_FEATURE_COMPUTE | FX_RHI_FEATURE_GRAPHICS_STORAGE | FX_RHI_FEATURE_INDIRECT | FX_RHI_FEATURE_INDIRECT_COUNT |
                   FX_RHI_FEATURE_HDR | (tiered ? FX_RHI_FEATURE_BINDLESS : 0) | (d->list6 ? FX_RHI_FEATURE_MESH_SHADERS : 0) |
                   (d->compute.queue ? FX_RHI_FEATURE_ASYNC_COMPUTE : 0) | (d->keeps_pipelines ? FX_RHI_FEATURE_PIPELINE_CACHE : 0) |
-                  (d->upscaler ? FX_RHI_FEATURE_UPSCALE : 0);
+                  (d->upscaler ? FX_RHI_FEATURE_UPSCALE : 0) | (d->rays.device ? FX_RHI_FEATURE_RAY_STRUCTURES : 0) |
+                  (d->rays.queries ? FX_RHI_FEATURE_RAY_QUERIES : 0);
     for (uint32_t f = 1; f < FX_RHI_FORMAT_COUNT; f++) {
         const fx_rhi_d3d_format *n = fx_rhi_d3d_format_of((fx_rhi_format)f);
         if (!n) continue;
@@ -93,7 +94,9 @@ static D3D12_ROOT_PARAMETER table_of(const D3D12_DESCRIPTOR_RANGE *range) {
 /* A root CBV a uniform slot, a table of textures, one of samplers, a table
  * of one raw view a storage buffer (a root UAV has no size for a shader to
  * ask); with a binding tier of 2, a table of storage textures and the
- * bindless tables, unbounded, in space 1. Every stage sees all of them. */
+ * bindless tables, unbounded, in space 1; where shaders trace rays, a root
+ * SRV of the scene they trace, in a space of its own. Every stage sees all
+ * of them. */
 static bool make_root(d3d12_device *d) {
     D3D12_DESCRIPTOR_RANGE textures = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, D3D12_TEXTURE_SLOTS, 0, 0, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND};
     D3D12_DESCRIPTOR_RANGE samplers = {D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER, D3D12_TEXTURE_SLOTS, 0, 0, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND};
@@ -101,7 +104,7 @@ static bool make_root(d3d12_device *d) {
     D3D12_DESCRIPTOR_RANGE bindless_textures = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, UINT_MAX, 0, 1, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND};
     D3D12_DESCRIPTOR_RANGE bindless_samplers = {D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER, UINT_MAX, 0, 1, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND};
     D3D12_DESCRIPTOR_RANGE storage[D3D12_STORAGE_BUFFERS];
-    D3D12_ROOT_PARAMETER params[D3D12_ROOT_PARAMETERS];
+    D3D12_ROOT_PARAMETER params[D3D12_ROOT_WITH_RAYS];
     for (UINT i = 0; i < D3D12_UNIFORM_SLOTS; i++)
         params[i] = (D3D12_ROOT_PARAMETER){.ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV, .Descriptor = {i, 0}, .ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL};
     for (UINT i = 0; i < D3D12_STORAGE_BUFFERS; i++) {
@@ -113,7 +116,9 @@ static bool make_root(d3d12_device *d) {
     params[D3D12_ROOT_IMAGES] = table_of(&images);
     params[D3D12_ROOT_BINDLESS_TEXTURES] = table_of(&bindless_textures);
     params[D3D12_ROOT_BINDLESS_SAMPLERS] = table_of(&bindless_samplers);
-    UINT count = d->tier >= D3D12_RESOURCE_BINDING_TIER_2 ? D3D12_ROOT_PARAMETERS : D3D12_ROOT_TIER1;
+    params[D3D12_ROOT_RAY_SCENE] = (D3D12_ROOT_PARAMETER){.ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV, .Descriptor = {0, D3D12_RAY_SPACE},
+                                                          .ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL};
+    UINT count = d->rays.queries ? D3D12_ROOT_WITH_RAYS : d->tier >= D3D12_RESOURCE_BINDING_TIER_2 ? D3D12_ROOT_PARAMETERS : D3D12_ROOT_TIER1;
     D3D12_ROOT_SIGNATURE_DESC desc = {count, params, 0, NULL, D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT};
     PFN_D3D12_SERIALIZE_ROOT_SIGNATURE serialize = (PFN_D3D12_SERIALIZE_ROOT_SIGNATURE)(void *)d->lib.D3D12SerializeRootSignature;
     ID3DBlob *blob = NULL, *errors = NULL;
@@ -196,6 +201,7 @@ static void close_device(void *impl) {
     if (d->queue && d->fence) fx_rhi__d3d12_wait_idle(d);
     fx_rhi__d3d12_save_library(d);
     fx_rhi__ffx_close(d->upscaler);
+    fx_rhi__d3d12_close_rays(d);
     D3D12_RELEASE(d->library1);
     D3D12_RELEASE(d->library);
     free(d->library_bytes); /* the library read it for its life */
@@ -367,6 +373,12 @@ static const fx_rhi_backend_vtable vtable = {
     .texture_native = texture_native,
     .wrap_texture = fx_rhi__d3d12_wrap_texture,
     .flush = flush,
+    .create_ray_mesh = fx_rhi__d3d12_create_ray_mesh,
+    .destroy_ray_mesh = fx_rhi__d3d12_destroy_ray_mesh,
+    .ray_mesh_info = fx_rhi__d3d12_ray_mesh_info,
+    .create_ray_scene = fx_rhi__d3d12_create_ray_scene,
+    .destroy_ray_scene = fx_rhi__d3d12_destroy_ray_scene,
+    .ray_scene_info = fx_rhi__d3d12_ray_scene_info,
 };
 
 /* The card its LUID names, else the fastest where a machine has two, or WARP;
@@ -477,6 +489,7 @@ fx_rhi_result fx_rhi__d3d12_open(const fx_rhi_device_desc *desc, void **impl, co
         return FX_RHI_NO_DEVICE;
     }
     ask_features(d);
+    fx_rhi__d3d12_open_rays(d);
     if (!make_root(d) || !make_heaps(d)) {
         close_device(d);
         return FX_RHI_NO_DEVICE;

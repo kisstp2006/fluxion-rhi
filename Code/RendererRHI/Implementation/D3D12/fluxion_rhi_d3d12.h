@@ -39,7 +39,15 @@
  * at once, behind the other queue's fence where it is told to wait, and
  * behind the list that last copied a buffer's bytes up. It binds buffers
  * only. Pipelines are made through a pipeline library kept in the
- * shader cache under a key of the card. */
+ * shader cache under a key of the card.
+ *
+ * A ray mesh or scene is a buffer of its own in the one state a structure
+ * has. The open list builds them, in scratch memory that is kept and used
+ * over; what one build or trace leaves for the next is a UAV barrier, put in
+ * only where something written is about to be read or something read written.
+ * What a compactable mesh needs is copied where the CPU reads it by the
+ * submit that built it. The scene traced is a root SRV, there only where
+ * shaders can trace. */
 #ifndef FLUXION_RHI_D3D12_H
 #define FLUXION_RHI_D3D12_H
 
@@ -68,6 +76,8 @@ static const GUID fx_rhi_iid_d3d12_device1 = {0x77acce80, 0x638e, 0x4e65, {0x88,
 static const GUID fx_rhi_iid_d3d12_device2 = {0x30baa41e, 0xb15b, 0x475c, {0xa0, 0xbb, 0x1a, 0xf5, 0xc5, 0xb6, 0x43, 0x28}};
 static const GUID fx_rhi_iid_d3d12_library = {0xc64226a8, 0x9201, 0x46af, {0xb4, 0xcc, 0x53, 0xfb, 0x9f, 0xf7, 0x41, 0x4f}};
 static const GUID fx_rhi_iid_d3d12_library1 = {0x80eabf42, 0x2568, 0x4e5e, {0xbd, 0x82, 0xc3, 0x7f, 0x86, 0x96, 0x1d, 0xc3}};
+static const GUID fx_rhi_iid_d3d12_device5 = {0x8b4f173b, 0x2fea, 0x4b80, {0x8f, 0x58, 0x43, 0x07, 0x19, 0x1a, 0xb9, 0x5d}};
+static const GUID fx_rhi_iid_d3d12_list4 = {0x8754318e, 0xd3a9, 0x4541, {0x98, 0xcf, 0x64, 0x5b, 0x50, 0xdc, 0x48, 0x74}};
 
 enum {
     D3D12_VERTEX_SLOTS = 8,
@@ -85,6 +95,9 @@ enum {
     D3D12_ROOT_BINDLESS_SAMPLERS = D3D12_ROOT_BINDLESS_TEXTURES + 1,
     D3D12_ROOT_TIER1 = D3D12_ROOT_IMAGES,
     D3D12_ROOT_PARAMETERS = D3D12_ROOT_BINDLESS_SAMPLERS + 1,
+    D3D12_ROOT_RAY_SCENE = D3D12_ROOT_PARAMETERS, /* after them all, where shaders trace rays */
+    D3D12_ROOT_WITH_RAYS = D3D12_ROOT_RAY_SCENE + 1,
+    D3D12_RAY_SPACE = 2,                   /* the traced scene is its t0 */
     D3D12_SRV_DESCRIPTORS = 4096,          /* a heap cannot grow: textures and their storage levels alive at once */
     D3D12_SAMPLER_DESCRIPTORS = 256,
     D3D12_RTV_DESCRIPTORS = 256,
@@ -124,6 +137,7 @@ enum {
     D3D12_RESTLESS = 8,
     D3D12_ARENA = 1 << 20,                 /* a slot's upload arena, at least */
     D3D12_QUIET_FRAMES = 120,              /* presents with no new pipeline before the library is kept */
+    D3D12_COMPACT_SIZES = 65536,           /* compactable ray meshes alive at once: a 64 KiB page each, 4 GiB of them */
 };
 
 /* What a binding goes to: the core's draws, inside passes, and dispatches. */
@@ -158,7 +172,7 @@ typedef struct d3d12_buffer {
     D3D12_RESOURCE_STATES reading; /* what a draw reads a local one as */
     uint32_t rewrites;
     bool storage;                /* written by shaders: on the card, its bytes the GPU's */
-    bool tracked;                /* local and storage or indirect: its states are said, never promoted */
+    bool tracked;                /* local and storage, indirect or for rays: its states are said, never promoted */
     fx_rhi_access access;
     d3d12_held held[D3D12_QUEUES];
     d3d12_view *views;           /* a storage buffer's, kept until it goes */
@@ -270,7 +284,52 @@ typedef struct d3d12_side {
     uint32_t image_mips[D3D12_STORAGE_TEXTURES];
     bool textures_dirty, samplers_dirty, images_dirty;
     const d3d12_bindless *bindless;
+    D3D12_GPU_VIRTUAL_ADDRESS scene; /* the ray scene its shaders trace */
 } d3d12_side;
+
+/* A ray mesh's or scene's memory: in the one state a structure has, from its
+ * making on. */
+typedef struct d3d12_structure {
+    ID3D12Resource *resource;
+    D3D12_GPU_VIRTUAL_ADDRESS address;
+    uint64_t bytes;
+    uint64_t full;               /* what a build of its shape needs */
+    uint64_t build_scratch, refit_scratch;
+    D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS flags;
+    uint64_t written;            /* the run of builds, d3d12_rays' run, that wrote it last */
+} d3d12_structure;
+
+typedef struct d3d12_ray_mesh {
+    d3d12_structure structure;
+    D3D12_RAYTRACING_GEOMETRY_DESC *geometry; /* a range each, its buffers' addresses filled in by a build */
+    fx_rhi_ray_range *ranges;
+    uint32_t range_count, vertex_stride, index_size;
+    bool compactable;
+    uint32_t size_index;         /* a compactable one's among the sizes */
+    uint64_t size_told;          /* the fence value its size is copied by; 0: none asked */
+    uint64_t compacted;          /* that size, once read */
+    bool moved;                  /* into it, since its last build */
+} d3d12_ray_mesh;
+
+typedef struct d3d12_ray_scene { d3d12_structure structure; } d3d12_ray_scene;
+
+/* What builds share: the newer interfaces they are made with, scratch
+ * memory, what the lists so far have written and read of structures with no
+ * barrier after, and the compactable meshes' sizes. */
+typedef struct d3d12_rays {
+    ID3D12Device5 *device;       /* NULL: no structures */
+    ID3D12GraphicsCommandList4 *list; /* the graphics list's */
+    bool queries;                /* shaders trace */
+    ID3D12Resource *scratch;
+    uint64_t scratch_size, scratch_used;
+    bool wrote, read;
+    uint64_t run;                /* the builds since the last barrier, numbered from 1 */
+    ID3D12Resource *sizes, *sizes_landing; /* a uint64 a compactable mesh, on the card and where the CPU reads it */
+    const uint64_t *sizes_mapped;
+    d3d12_slots size_slots;
+    d3d12_ray_mesh **built;      /* the compactable meshes this submit built */
+    uint32_t built_count, built_capacity;
+} d3d12_rays;
 
 /* An ExecuteIndirect signature, made the first time a kind and stride is. */
 typedef struct d3d12_signature { D3D12_INDIRECT_ARGUMENT_TYPE kind; uint32_t stride; ID3D12CommandSignature *signature; } d3d12_signature;
@@ -317,6 +376,7 @@ typedef struct d3d12_device {
     D3D_SHADER_MODEL shader_model; /* the highest DXIL it takes; 5.1: none */
     bool keeps_pipelines;        /* a pipeline library can be made */
     fx_rhi__ffx *upscaler;       /* AMD's library, where it is beside this one */
+    d3d12_rays rays;
 
     ID3D12RootSignature *root;
     ID3D12DescriptorHeap *srv_heap, *sampler_heap, *rtv_heap, *dsv_heap, *ring_srv_heap, *ring_sampler_heap;
@@ -401,6 +461,7 @@ void fx_rhi__d3d12_bury_view(d3d12_device *d, uint32_t view);
 fx_rhi_result fx_rhi__d3d12_storage_view(d3d12_device *d, d3d12_buffer *b, uint32_t offset, uint32_t size, D3D12_GPU_DESCRIPTOR_HANDLE *out);
 void fx_rhi__d3d12_transition(d3d12_device *d, d3d12_texture *t, D3D12_RESOURCE_STATES to);
 void fx_rhi__d3d12_barrier(d3d12_device *d, ID3D12Resource *resource, UINT subresource, D3D12_RESOURCE_STATES from, D3D12_RESOURCE_STATES to);
+void fx_rhi__d3d12_uav_barrier(d3d12_device *d, ID3D12Resource *resource);
 void fx_rhi__d3d12_abandon(d3d12_device *d);
 fx_rhi_result fx_rhi__d3d12_staging(d3d12_device *d, uint64_t size, uint64_t alignment, d3d12_staging *out);
 fx_rhi_result fx_rhi__d3d12_mapped_upload(d3d12_device *d, uint64_t size, ID3D12Resource **out, uint8_t **mapped);
@@ -425,8 +486,17 @@ void fx_rhi__d3d12_open_library(d3d12_device *d, const fx_rhi_shader_cache *cach
 void fx_rhi__d3d12_save_library(d3d12_device *d);
 void fx_rhi__d3d12_frame_shown(d3d12_device *d);
 
+/* Rays (fluxion_rhi_d3d12_rays.c). */
+void fx_rhi__d3d12_open_rays(d3d12_device *d);
+void fx_rhi__d3d12_close_rays(d3d12_device *d);
+fx_rhi_result fx_rhi__d3d12_build_ray_mesh(d3d12_device *d, d3d12_ray_mesh *m, d3d12_buffer *vertices, d3d12_buffer *indices, const fx_rhi_command *c);
+fx_rhi_result fx_rhi__d3d12_compact_ray_mesh(d3d12_device *d, d3d12_ray_mesh *m);
+fx_rhi_result fx_rhi__d3d12_build_ray_scene(d3d12_device *d, d3d12_ray_scene *s, d3d12_buffer *instances, const fx_rhi_command *c);
+void fx_rhi__d3d12_before_tracing(d3d12_device *d);
+fx_rhi_result fx_rhi__d3d12_ask_sizes(d3d12_device *d);
+
 #define D3D12_SAMPLED (D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)
-/* What a storage or indirect buffer is read as between its writes: all a
+/* What a tracked buffer is read as between its writes: all a
  * queue's lists can read it as at once. */
 #define D3D12_READS_GRAPHICS                                                                                                                   \
     (D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER | D3D12_RESOURCE_STATE_INDEX_BUFFER | D3D12_SAMPLED |                                     \
@@ -455,6 +525,12 @@ fx_rhi_result fx_rhi__d3d12_create_bindless(void *impl, const fx_rhi_bindless_de
 void fx_rhi__d3d12_destroy_bindless(void *impl, void *native);
 fx_rhi_result fx_rhi__d3d12_bindless_texture(void *impl, void *table, uint32_t index, void *texture);
 fx_rhi_result fx_rhi__d3d12_bindless_sampler(void *impl, void *table, uint32_t index, void *sampler);
+fx_rhi_result fx_rhi__d3d12_create_ray_mesh(void *impl, const fx_rhi_ray_mesh_desc *desc, void **native);
+void fx_rhi__d3d12_destroy_ray_mesh(void *impl, void *native);
+void fx_rhi__d3d12_ray_mesh_info(void *impl, void *native, fx_rhi_ray_info *out);
+fx_rhi_result fx_rhi__d3d12_create_ray_scene(void *impl, const fx_rhi_ray_scene_desc *desc, void **native);
+void fx_rhi__d3d12_destroy_ray_scene(void *impl, void *native);
+void fx_rhi__d3d12_ray_scene_info(void *impl, void *native, fx_rhi_ray_info *out);
 fx_rhi_result fx_rhi__d3d12_create_shader(void *impl, const fx_rhi_shader_desc *desc, fx_rhi_log *log, void **native);
 void fx_rhi__d3d12_destroy_shader(void *impl, void *native);
 fx_rhi_result fx_rhi__d3d12_create_pipeline(void *impl, const fx_rhi_pipeline_desc *desc, void *shader, fx_rhi_log *log, void **native);

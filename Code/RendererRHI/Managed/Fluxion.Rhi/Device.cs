@@ -310,6 +310,55 @@ public sealed unsafe class Device : IDisposable
     public void Put(Bindless table, uint index, Texture texture) => Check(Interop.fx_rhi_bindless_texture(Live, table, index, texture));
     public void Put(Bindless table, uint index, Sampler sampler) => Check(Interop.fx_rhi_bindless_sampler(Live, table, index, sampler));
 
+    // --- Rays ----------------------------------------------------------------
+
+    /// <summary>A ray mesh of these ranges' size, holding nothing until a list builds it from vertexCount positions,
+    /// three floats each vertexStride bytes apart (zero: 12). One destroyed must be in no scene traced after.</summary>
+    public RayMesh CreateRayMesh(ReadOnlySpan<RayRange> ranges, uint vertexCount, uint vertexStride = 0, IndexFormat indexFormat = IndexFormat.U16,
+                                 RayFlags flags = RayFlags.None, string? label = null)
+    {
+        using var arena = new Utf8Arena();
+        fixed (RayRange* r = ranges)
+        {
+            var desc = new RayMeshDescNative
+            {
+                Ranges = r, RangeCount = (uint)ranges.Length, VertexStride = vertexStride, VertexCount = vertexCount, IndexFormat = indexFormat, Flags = flags,
+                Label = arena.Add(label),
+            };
+            RayMesh out_;
+            Check(Interop.fx_rhi_create_ray_mesh(Live, &desc, &out_));
+            return out_;
+        }
+    }
+
+    /// <summary>A ray scene of up to capacity instances, holding nothing until a list builds it.</summary>
+    public RayScene CreateRayScene(uint capacity, RayFlags flags = RayFlags.None, string? label = null)
+    {
+        using var arena = new Utf8Arena();
+        var desc = new RaySceneDescNative { Capacity = capacity, Flags = flags, Label = arena.Add(label) };
+        RayScene out_;
+        Check(Interop.fx_rhi_create_ray_scene(Live, &desc, &out_));
+        return out_;
+    }
+
+    public void Destroy(RayMesh mesh) => Interop.fx_rhi_destroy_ray_mesh(Live, mesh);
+    public void Destroy(RayScene scene) => Interop.fx_rhi_destroy_ray_scene(Live, scene);
+
+    /// <summary>Where it is and its size, never waiting.</summary>
+    public RayInfo InfoOf(RayMesh mesh)
+    {
+        RayInfo out_;
+        Check(Interop.fx_rhi_ray_mesh_info_of(Live, mesh, &out_));
+        return out_;
+    }
+
+    public RayInfo InfoOf(RayScene scene)
+    {
+        RayInfo out_;
+        Check(Interop.fx_rhi_ray_scene_info_of(Live, scene, &out_));
+        return out_;
+    }
+
     // --- Surfaces ------------------------------------------------------------
 
     public Surface CreateSurface(SurfaceDesc desc)
@@ -429,6 +478,11 @@ public sealed unsafe class Device : IDisposable
     public void CmdBarrier(GpuBuffer buffer, Access after) => Interop.fx_rhi_cmd_barrier_buffer(Live, buffer, after);
     public void CmdBarrier(Texture texture, Access after) => Interop.fx_rhi_cmd_barrier_texture(Live, texture, after);
     public void CmdBarrierAll() => Interop.fx_rhi_cmd_barrier_all(Live);
+    public void CmdBuildRayMesh(RayMesh mesh, GpuBuffer vertices, GpuBuffer indices, RayBuild how = RayBuild.Build, uint vertexOffset = 0, uint indexOffset = 0) =>
+        Interop.fx_rhi_cmd_build_ray_mesh(Live, mesh, vertices, vertexOffset, indices, indexOffset, how);
+    public void CmdCompactRayMesh(RayMesh mesh) => Interop.fx_rhi_cmd_compact_ray_mesh(Live, mesh);
+    public void CmdBuildRayScene(RayScene scene, GpuBuffer instances, uint count, uint offset = 0) => Interop.fx_rhi_cmd_build_ray_scene(Live, scene, instances, offset, count);
+    public void CmdSetRayScene(RayScene scene) => Interop.fx_rhi_cmd_set_ray_scene(Live, scene);
 
     public void CmdUpscale(in UpscaleDesc upscale)
     {

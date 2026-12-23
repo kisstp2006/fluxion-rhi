@@ -49,7 +49,7 @@ struct fx_rhi_device {
     fx_rhi_clip clip;
     fx_rhi_caps caps;
 
-    fx_rhi__pool buffers, textures, samplers, shaders, pipelines, surfaces, bindless, readbacks;
+    fx_rhi__pool buffers, textures, samplers, shaders, pipelines, surfaces, bindless, ray_meshes, ray_scenes, readbacks;
 
     fx_rhi_pass_desc *passes;
     uint32_t pass_count, pass_capacity;
@@ -57,8 +57,9 @@ struct fx_rhi_device {
     uint32_t upscale_count, upscale_capacity;
     bool out_of_memory;
 
-    /* The storage resources a list being checked moves, and its number:
-     * their access is theirs once the backend has taken the list. */
+    /* The storage resources a list being checked moves and the ray meshes
+     * and scenes it builds, and its number: their access, and that they are
+     * built, is theirs once the backend has taken the list. */
     uint32_t list_number;
     void **moved;
     uint32_t moved_count, moved_capacity;

@@ -129,6 +129,15 @@ void (fx_rhi_cmd_draw_mesh_indirect)(fx_rhi_device *device, fx_rhi_buffer buffer
 void (fx_rhi_cmd_barrier_buffer)(fx_rhi_device *device, fx_rhi_buffer buffer, fx_rhi_access after) { fx_rhi__cmd_barrier_buffer(device, buffer, after); }
 void (fx_rhi_cmd_barrier_texture)(fx_rhi_device *device, fx_rhi_texture texture, fx_rhi_access after) { fx_rhi__cmd_barrier_texture(device, texture, after); }
 void (fx_rhi_cmd_barrier_all)(fx_rhi_device *device) { fx_rhi__cmd_barrier_all(device); }
+void (fx_rhi_cmd_build_ray_mesh)(fx_rhi_device *device, fx_rhi_ray_mesh mesh, fx_rhi_buffer vertices, uint32_t vertex_offset, fx_rhi_buffer indices,
+                                 uint32_t index_offset, fx_rhi_ray_build how) {
+    fx_rhi__cmd_build_ray_mesh(device, mesh, vertices, vertex_offset, indices, index_offset, how);
+}
+void (fx_rhi_cmd_compact_ray_mesh)(fx_rhi_device *device, fx_rhi_ray_mesh mesh) { fx_rhi__cmd_compact_ray_mesh(device, mesh); }
+void (fx_rhi_cmd_build_ray_scene)(fx_rhi_device *device, fx_rhi_ray_scene scene, fx_rhi_buffer instances, uint32_t offset, uint32_t count) {
+    fx_rhi__cmd_build_ray_scene(device, scene, instances, offset, count);
+}
+void (fx_rhi_cmd_set_ray_scene)(fx_rhi_device *device, fx_rhi_ray_scene scene) { fx_rhi__cmd_set_ray_scene(device, scene); }
 
 /* A fence is its queue in the top byte and the queue's value below. */
 enum { FENCE_QUEUE_SHIFT = 56 };

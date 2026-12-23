@@ -164,6 +164,34 @@ public sealed unsafe class CommandList(int capacity = 256)
     /// <summary>Every storage write so far, before every read and write after.</summary>
     public void BarrierAll() => Barrier(BarrierOf.All, 0, Access.Storage);
 
+    /// <summary>Outside a pass, on the graphics queue, where the caps have <see cref="Features.RayStructures"/>: from
+    /// buffers made with <see cref="BufferUsage.Rays"/>, in Read.</summary>
+    public void BuildRayMesh(RayMesh mesh, GpuBuffer vertices, GpuBuffer indices, RayBuild how = RayBuild.Build, uint vertexOffset = 0, uint indexOffset = 0)
+    {
+        ref Command c = ref Push(CommandKind.BuildRayMesh, (uint)how);
+        c.Handle = mesh.Bits;
+        c.Sampler = vertices.Bits;
+        c.Offset = vertexOffset;
+        c.IndexOffset = indexOffset;
+        c.IndexBuffer = indices.Bits;
+    }
+
+    /// <summary>Into the memory it needs, once its <see cref="RayInfo"/> has CompactedBytes: its address is then another.</summary>
+    public void CompactRayMesh(RayMesh mesh) => Push(CommandKind.CompactRayMesh).Handle = mesh.Bits;
+
+    /// <summary>count <see cref="RayInstance"/> from offset, a multiple of 16; built again after any mesh in it is.</summary>
+    public void BuildRayScene(RayScene scene, GpuBuffer instances, uint count, uint offset = 0)
+    {
+        ref Command c = ref Push(CommandKind.BuildRayScene);
+        c.Handle = scene.Bits;
+        c.Sampler = instances.Bits;
+        c.Offset = offset;
+        c.InstanceCount = count;
+    }
+
+    /// <summary>The scene shaders trace, a draw's inside a pass and a dispatch's outside, where the caps have <see cref="Features.RayQueries"/>.</summary>
+    public void SetRayScene(RayScene scene) => Push(CommandKind.SetRayScene).Handle = scene.Bits;
+
     /// <summary>Outside a pass, on the graphics queue, where the caps have <see cref="Features.Upscale"/>. The
     /// upscaler binds its own pipelines and tables: what a later draw or dispatch uses is bound again.</summary>
     public void Upscale(in UpscaleDesc upscale)
