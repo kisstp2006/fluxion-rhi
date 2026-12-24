@@ -210,13 +210,15 @@ static unsafe partial class Program
             HlslVertex = Hlsl("fullscreen-vertex"), HlslFragment = Hlsl("count-pixel"),
             SpirvVertex = Spirv("fullscreen-vertex"), SpirvFragment = Spirv("count-pixel"),
         });
+        // Every other one through a scheduler given for it.
+        var scheduler = new ConcurrentExclusiveSchedulerPair().ConcurrentScheduler;
         var making = new PipelineInMaking[Made];
         for (int at = 0; at < Made; at++)
             making[at] = device.BeginPipeline(new PipelineSetup
             {
                 Shader = shader, ColorFormats = [Format.Rgba8Unorm], Cull = at % 2 == 0 ? Cull.None : Cull.Back, Depth = new DepthState { Bias = at },
                 Attributes = [new VertexAttribute(0, VertexFormat.Float2)], Buffers = [new VertexBufferLayout(8)],
-            });
+            }, at % 2 == 0 ? null : scheduler);
         for (int frame = 0; frame < Made; frame++)
         {
             list.Clear();
