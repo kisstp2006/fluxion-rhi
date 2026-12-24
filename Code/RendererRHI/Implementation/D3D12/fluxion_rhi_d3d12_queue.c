@@ -40,6 +40,12 @@ fx_rhi_result fx_rhi__d3d12_begin_recording(d3d12_device *d) {
     d->ring_srv_used = d->ring_sampler_used = 0;
     d->lists = 0;
     d->said_pso = NULL;
+    /* An arena grown for a load is let go once so much is not needed for a while. */
+    slot->arena_quiet = slot->arena_size > D3D12_ARENA && slot->arena_used <= D3D12_ARENA && !slot->own ? slot->arena_quiet + 1 : 0;
+    if (slot->arena_quiet == D3D12_QUIET_RECORDINGS) {
+        D3D12_RELEASE(slot->arena); /* the GPU is done with it */
+        slot->arena = NULL, slot->arena_mapped = NULL, slot->arena_size = 0, slot->arena_quiet = 0;
+    }
     slot->arena_used = 0, slot->own = false;
     fx_rhi__d3d12_open_list(d, d->graphics_list, true);
     return FX_RHI_OK;

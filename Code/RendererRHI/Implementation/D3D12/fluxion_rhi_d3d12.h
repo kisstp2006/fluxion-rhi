@@ -139,6 +139,7 @@ enum {
     D3D12_RESTLESS = 8,
     D3D12_ARENA = 1 << 20,                 /* a slot's upload arena, at least */
     D3D12_QUIET_FRAMES = 120,              /* presents with no new pipeline before the library is kept */
+    D3D12_QUIET_RECORDINGS = 60,           /* a slot's recordings that upload little before a grown arena is let go */
 };
 
 /* What a binding goes to: the core's draws, inside passes, and dispatches. */
@@ -259,6 +260,7 @@ typedef struct d3d12_slot {
     ID3D12Resource *arena;
     uint8_t *arena_mapped;
     uint64_t arena_size, arena_used;
+    uint32_t arena_quiet; /* recordings in a row that needed no more than D3D12_ARENA of it */
     bool own;
 } d3d12_slot;
 
@@ -399,11 +401,11 @@ typedef struct d3d12_device {
     d3d12_signature *signatures;
     uint32_t signature_count;
 
-    /* Pipelines kept between runs: the library, the bytes it was opened
-     * from (which it reads for its life), the cache's key for it. */
+    /* Pipelines kept between runs: the library, the cache's bytes it was
+     * opened from (which it reads for its life), the cache's key for it. */
     ID3D12PipelineLibrary *library;
     ID3D12PipelineLibrary1 *library1;
-    void *library_bytes;
+    const void *library_kept;
     bool has_cache;
     fx_rhi_shader_cache cache;
     uint8_t library_key[32];

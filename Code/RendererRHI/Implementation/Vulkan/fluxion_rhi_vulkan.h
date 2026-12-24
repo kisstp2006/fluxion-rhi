@@ -77,6 +77,7 @@ enum {
     VKR_SWAP_IMAGES = 16,
     VKR_RESTLESS = 8,
     VKR_ARENA = 1 << 20,       /* a slot's upload arena, at least */
+    VKR_QUIET_RECORDINGS = 60, /* a slot's recordings that upload little before a grown arena is let go */
     VKR_ARENA_MOST = 16 << 20, /* past it a recording is handed over, and a bigger upload has its own */
     VKR_QUIET_FRAMES = 120,    /* presents with no new pipeline before the cache is kept */
 };
@@ -204,6 +205,7 @@ typedef struct vkr_slot {
     VkSemaphore acquires[VKR_SURFACES];
     vkr_version arena;
     uint64_t arena_size, arena_used;
+    uint32_t arena_quiet; /* recordings in a row that needed no more than VKR_ARENA of it */
     bool own;
 } vkr_slot;
 

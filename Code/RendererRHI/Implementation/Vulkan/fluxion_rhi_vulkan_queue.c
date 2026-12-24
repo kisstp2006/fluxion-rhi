@@ -125,6 +125,12 @@ fx_rhi_result fx_rhi__vk_record(vkr_device *d) {
     fx_rhi_result r = fx_rhi__vk_wait_for(d, s->serial);
     if (r) return r;
     for (uint32_t i = 0; i < s->pool_count; i++) d->vk.resetDescriptorPool(d->device, s->pools[i], 0);
+    /* An arena grown for a load is let go once so much is not needed for a while. */
+    s->arena_quiet = s->arena_size > VKR_ARENA && s->arena_used <= VKR_ARENA && !s->own ? s->arena_quiet + 1 : 0;
+    if (s->arena_quiet == VKR_QUIET_RECORDINGS) {
+        fx_rhi__vk_free_version(d, &s->arena); /* the GPU is done with it */
+        s->arena = (vkr_version){0}, s->arena_size = 0, s->arena_quiet = 0;
+    }
     s->pool_at = 0, s->arena_used = 0, s->own = false;
     fx_rhi__vk_poll(d);
     fx_rhi__vk_collect(d);

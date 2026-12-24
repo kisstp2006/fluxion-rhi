@@ -203,7 +203,7 @@ static void close_device(void *impl) {
     fx_rhi__d3d12_close_rays(d);
     D3D12_RELEASE(d->library1);
     D3D12_RELEASE(d->library);
-    free(d->library_bytes); /* the library read it for its life */
+    if (d->library_kept && d->cache.release) d->cache.release(d->cache.context, d->library_kept); /* the library read it for its life */
     for (uint32_t i = 0; i < d->signature_count; i++) D3D12_RELEASE(d->signatures[i].signature);
     free(d->signatures);
     d3d12_compute *c = &d->compute;
