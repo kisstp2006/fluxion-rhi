@@ -660,7 +660,9 @@ typedef enum fx_rhi_adapter { FX_RHI_ADAPTER_HIGH_PERFORMANCE = 0, FX_RHI_ADAPTE
  * so, the driver's compiled pipelines, under a key of the GPU and driver. */
 typedef struct fx_rhi_shader_cache {
     void *context;
-    /* The bytes under key, which stay the cache's until release; false: none. */
+    /* The bytes under key, which stay as they are until release, whatever is
+     * stored under the key meanwhile: a device may read them all its life.
+     * false: none. */
     bool (*load)(void *context, const uint8_t key[32], const void **bytes, size_t *size);
     void (*release)(void *context, const void *bytes); /* may be NULL */
     void (*store)(void *context, const uint8_t key[32], const void *bytes, size_t size);

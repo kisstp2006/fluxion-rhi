@@ -517,7 +517,7 @@ static unsafe partial class Program
     {
         public nint Context;
         public delegate* unmanaged<nint, byte*, byte**, nuint*, byte> Load;
-        public nint Release;
+        public delegate* unmanaged<nint, byte*, void> Release;
         public delegate* unmanaged<nint, byte*, byte*, nuint, void> Store;
         public nint KeepSource;
     }
@@ -530,7 +530,9 @@ static unsafe partial class Program
     {
         public readonly Dictionary<string, nint> Kept = new();
         public readonly Dictionary<string, nuint> Sizes = new();
-        public int PipelineHits, PipelineStores, Stores;
+        /// <summary>What was stored over: it may still be held.</summary>
+        public readonly List<nint> Old = [];
+        public int PipelineHits, PipelineStores, Stores, Held;
     }
 
     static MemoryCache? cacheInUse;
@@ -549,8 +551,15 @@ static unsafe partial class Program
             *bytes = (byte*)kept;
             *size = cache.Sizes[name];
             if (IsPipelines(*bytes, *size)) cache.PipelineHits++;
+            cache.Held++;
             return 1;
         }
+    }
+
+    [UnmanagedCallersOnly]
+    static void CacheRelease(nint context, byte* bytes)
+    {
+        lock (cacheInUse!) cacheInUse!.Held--;
     }
 
     [UnmanagedCallersOnly]
@@ -560,7 +569,7 @@ static unsafe partial class Program
         string name = KeyOf(key);
         lock (cache)
         {
-            if (cache.Kept.TryGetValue(name, out nint old)) NativeMemory.Free((void*)old);
+            if (cache.Kept.TryGetValue(name, out nint old)) cache.Old.Add(old);
             void* copy = NativeMemory.Alloc(size);
             Buffer.MemoryCopy(bytes, copy, (long)size, (long)size);
             cache.Kept[name] = (nint)copy;
@@ -570,22 +579,29 @@ static unsafe partial class Program
         }
     }
 
-    /// <summary>A pipeline made, kept at close and found by the next device, from SPIR-V and DXIL.</summary>
+    /// <summary>A pipeline made, kept at close and found by the next device, from SPIR-V and DXIL; and another one after that, which is
+    /// kept beside it while what the cache gave is still held.</summary>
     static void PipelinesAreKept(DeviceDesc desc)
     {
         var kept = cacheInUse = new MemoryCache();
-        var cache = new NativeCache { Load = &CacheLoad, Store = &CacheStore };
+        var cache = new NativeCache { Load = &CacheLoad, Store = &CacheStore, Release = &CacheRelease };
         desc.ShaderCache = (nint)(&cache);
-        for (int round = 0; round < 2; round++)
+        var stores = new int[4];
+        for (int round = 0; round < stores.Length; round++)
         {
             using (Device device = Device.Open(desc))
             {
                 Shader shader = device.CreateShader(new ShaderSources { SpirvCompute = Spirv("fill"), DxilCompute = Dxil("fill") });
                 device.CreateComputePipeline(shader);
+                if (round < 2) continue;
+                DrawPipeline(device, new ShaderSources { HlslVertex = Hlsl("fullscreen-vertex"), HlslFragment = Hlsl("white-pixel"), SpirvVertex = Spirv("fullscreen-vertex"), SpirvFragment = Spirv("white-pixel") });
             }
+            stores[round] = kept.PipelineStores;
             Check(round == 0 ? kept.PipelineHits == 0 && kept.PipelineStores >= 1 : kept.PipelineHits >= 1, "a pipeline kept and found");
+            Check(kept.Held == 0, "what the cache gave is let go");
         }
-        foreach (nint bytes in kept.Kept.Values) NativeMemory.Free((void*)bytes);
+        Check(stores[2] > stores[1], "a pipeline made beside those that were kept is kept with them");
+        foreach (nint bytes in kept.Kept.Values.Concat(kept.Old)) NativeMemory.Free((void*)bytes);
         cacheInUse = null;
     }
 

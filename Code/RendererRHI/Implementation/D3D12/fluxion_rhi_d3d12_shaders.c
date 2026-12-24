@@ -72,7 +72,10 @@ void fx_rhi__d3d12_destroy_shader(void *impl, void *native) {
 
 /* ---- The pipeline library ----------------------------------------------- */
 
-static const char library_magic[8] = {'F', 'X', 'D', '3', 'P', 'L', '0', '1'};
+static const char library_magic[8] = {'F', 'X', 'D', '3', 'P', 'L', '0', '2'};
+/* What stands before the library's own bytes, the magic and then nothing: so
+ * long that they start as straight as the cache's memory does. */
+enum { LIBRARY_HEADER = 64 };
 
 static bool make_library(d3d12_device *d, ID3D12Device1 *device1, const void *bytes, size_t size) {
     if (SUCCEEDED(ID3D12Device1_CreatePipelineLibrary(device1, bytes, size, &fx_rhi_iid_d3d12_library, (void **)&d->library))) return true;
@@ -81,14 +84,15 @@ static bool make_library(d3d12_device *d, ID3D12Device1 *device1, const void *by
 }
 
 /* Under a key of the card: one another card or driver wrote is turned down
- * as it is opened, and an empty one made instead. Without a cache to keep
+ * as it is opened, and an empty one made instead. The cache's bytes are
+ * read as long as the library lives, and not copied. Without a cache to keep
  * it in there is none, only the knowing that one can be made. */
 void fx_rhi__d3d12_open_library(d3d12_device *d, const fx_rhi_shader_cache *cache) {
     ID3D12Device1 *device1 = NULL;
     if (FAILED(ID3D12Device_QueryInterface(d->device, &fx_rhi_iid_d3d12_device1, (void **)&device1))) return;
     fx_rhi_sha256 h;
     fx_rhi_sha256_init(&h);
-    static const char tag[] = "fluxion-rhi d3d12 pipeline library FXD3PL01";
+    static const char tag[] = "fluxion-rhi d3d12 pipeline library FXD3PL02";
     fx_rhi_sha256_update(&h, tag, sizeof tag); /* the NUL too */
     fx_rhi_sha256_update(&h, d->renderer, strlen(d->renderer));
     /* The root signature with a ray scene in it is another: so are its pipelines. */
@@ -101,12 +105,10 @@ void fx_rhi__d3d12_open_library(d3d12_device *d, const fx_rhi_shader_cache *cach
         d->cache = *cache, d->has_cache = true;
         if (!cache->load(cache->context, d->library_key, &kept, &size)) kept = NULL;
     }
-    size_t body = size - sizeof library_magic;
-    if (kept && size > sizeof library_magic && !memcmp(kept, library_magic, sizeof library_magic) && (d->library_bytes = malloc(body))) {
-        memcpy(d->library_bytes, (const uint8_t *)kept + sizeof library_magic, body);
-        if (!make_library(d, device1, d->library_bytes, body)) free(d->library_bytes), d->library_bytes = NULL;
-    }
-    if (kept && cache->release) cache->release(cache->context, kept);
+    const uint8_t *body = (const uint8_t *)kept + LIBRARY_HEADER;
+    if (kept && size > LIBRARY_HEADER && !memcmp(kept, library_magic, sizeof library_magic) && make_library(d, device1, body, size - LIBRARY_HEADER))
+        d->library_kept = kept;
+    else if (kept && cache->release) cache->release(cache->context, kept);
     d->keeps_pipelines = d->library || make_library(d, device1, NULL, 0);
     if (d->library && !d->has_cache) D3D12_RELEASE(d->library), d->library = NULL;
     if (d->library && FAILED(ID3D12PipelineLibrary_QueryInterface(d->library, &fx_rhi_iid_d3d12_library1, (void **)&d->library1))) d->library1 = NULL;
@@ -117,11 +119,11 @@ void fx_rhi__d3d12_save_library(d3d12_device *d) {
     if (!d->pipelines_unsaved || !d->library) return;
     d->pipelines_unsaved = 0;
     SIZE_T size = ID3D12PipelineLibrary_GetSerializedSize(d->library);
-    uint8_t *bytes = size ? malloc(sizeof library_magic + size) : NULL;
+    uint8_t *bytes = size ? calloc(1, LIBRARY_HEADER + size) : NULL;
     if (!bytes) return;
     memcpy(bytes, library_magic, sizeof library_magic);
-    if (SUCCEEDED(ID3D12PipelineLibrary_Serialize(d->library, bytes + sizeof library_magic, size)))
-        d->cache.store(d->cache.context, d->library_key, bytes, sizeof library_magic + size);
+    if (SUCCEEDED(ID3D12PipelineLibrary_Serialize(d->library, bytes + LIBRARY_HEADER, size)))
+        d->cache.store(d->cache.context, d->library_key, bytes, LIBRARY_HEADER + size);
     free(bytes);
 }
 
