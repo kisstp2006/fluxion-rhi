@@ -225,6 +225,7 @@ static void close_device(void *impl) {
     fx_rhi_hlsl_release(&d->hlsl, &d->mip_pixel);
     fx_rhi_hlsl_release(&d->hlsl, &d->mip_layered);
     D3D12_RELEASE(d->landing);
+    for (uint32_t i = 0; i < d->kept_landings; i++) D3D12_RELEASE(d->landings[i].buffer);
     D3D12_RELEASE(d->query_heap);
     D3D12_RELEASE(d->query_landing);
     D3D12_RELEASE(d->ring_sampler_heap);

@@ -133,6 +133,7 @@ enum {
     D3D12_VISIBLE_BINDLESS = D3D12_VISIBLE_STORAGE + D3D12_STORAGE_VIEWS,
     D3D12_VISIBLE_SRVS = D3D12_VISIBLE_BINDLESS + D3D12_BINDLESS_TEXTURES,
     D3D12_VISIBLE_SAMPLERS = D3D12_RING_SAMPLERS * D3D12_SLOTS + D3D12_BINDLESS_SAMPLERS,
+    D3D12_KEPT_LANDINGS = 8,               /* readbacks' landing buffers kept for the next ones */
     D3D12_TABLES = 64,                     /* bindless tables alive at once */
     D3D12_MAX_LISTS = 64,
     D3D12_RESTLESS = 8,
@@ -341,6 +342,12 @@ typedef struct d3d12_compute {
     uint64_t fence_value, completed;
 } d3d12_compute;
 
+/* A buffer in memory a readback lands in, and the fence value once its copy is made. */
+typedef struct d3d12_landing {
+    ID3D12Resource *buffer;
+    uint64_t size, done;
+} d3d12_landing;
+
 typedef struct d3d12_device {
     fx_rhi_dxgi dxgi;
     fx_d3d_d3d12 lib;
@@ -405,6 +412,8 @@ typedef struct d3d12_device {
     /* What readbacks land in, kept and grown: one at a time, as each waits. */
     ID3D12Resource *landing;
     uint64_t landing_size;
+    d3d12_landing landings[D3D12_KEPT_LANDINGS]; /* those of readbacks taken or dropped */
+    uint32_t kept_landings;
 
     ID3D12QueryHeap *query_heap;
     ID3D12Resource *query_landing;

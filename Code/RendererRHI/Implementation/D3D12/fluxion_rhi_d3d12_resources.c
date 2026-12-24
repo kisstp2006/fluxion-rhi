@@ -235,59 +235,70 @@ fx_rhi_result fx_rhi__d3d12_read_buffer(void *impl, void *native, size_t offset,
     return FX_RHI_OK;
 }
 
-/* A readback's own landing buffer, and the fence value once its copy is made. */
-typedef struct d3d12_later {
-    ID3D12Resource *landing;
-    uint64_t done;
-} d3d12_later;
+/* A landing buffer for a readback: one let go of that is large enough and no
+ * longer copied into, or a new one. */
+static fx_rhi_result take_landing(d3d12_device *d, uint64_t size, d3d12_landing *out) {
+    for (uint32_t i = 0; i < d->kept_landings; i++) {
+        d3d12_landing kept = d->landings[i];
+        if (kept.size < size || kept.done > d->completed) continue;
+        d->landings[i] = d->landings[--d->kept_landings];
+        *out = kept;
+        return FX_RHI_OK;
+    }
+    /* A buffer fills whole pages of memory anyway. */
+    out->size = (size + D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT - 1) / D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT * D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
+    return fx_rhi__d3d12_committed_buffer(d, D3D12_HEAP_TYPE_READBACK, out->size, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST, &out->buffer);
+}
 
-/* Copied as read_buffer copies, into a landing buffer of its own, by a list executed now and not waited for. */
+static void let_landing_go(d3d12_device *d, const d3d12_landing *landing) {
+    if (d->kept_landings < D3D12_KEPT_LANDINGS) d->landings[d->kept_landings++] = *landing;
+    else fx_rhi__d3d12_bury(d, landing->buffer);
+}
+
+/* Copied as read_buffer copies, into a landing buffer of its own, by the open list, which goes with the frame. */
 fx_rhi_result fx_rhi__d3d12_read_later(void *impl, void *native, size_t offset, size_t size, void **out) {
     d3d12_device *d = impl;
     d3d12_buffer *b = native;
-    d3d12_later *later = calloc(1, sizeof *later);
+    d3d12_landing *later = calloc(1, sizeof *later);
     if (!later) return FX_RHI_OUT_OF_MEMORY;
-    fx_rhi_result r = fx_rhi__d3d12_committed_buffer(d, D3D12_HEAP_TYPE_READBACK, size, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST, &later->landing);
-    if (!r && !d->recording) r = fx_rhi__d3d12_begin_recording(d);
-    if (!r) {
-        D3D12_RESOURCE_STATES rest = fx_rhi__d3d12_wanted(d, b);
-        fx_rhi__d3d12_move_buffer(d, b, rest & D3D12_RESOURCE_STATE_COPY_SOURCE ? rest : D3D12_RESOURCE_STATE_COPY_SOURCE);
-        ID3D12GraphicsCommandList_CopyBufferRegion(d->list, later->landing, 0, b->local, offset, size);
-        fx_rhi__d3d12_move_buffer(d, b, rest);
-        r = fx_rhi__d3d12_execute(d);
-    }
+    fx_rhi_result r = d->recording ? FX_RHI_OK : fx_rhi__d3d12_begin_recording(d);
+    if (!r) r = take_landing(d, size, later);
     if (r) {
-        if (later->landing) fx_rhi__d3d12_bury(d, later->landing);
         free(later);
         return r;
     }
-    later->done = d->fence_value;
+    D3D12_RESOURCE_STATES rest = fx_rhi__d3d12_wanted(d, b);
+    fx_rhi__d3d12_move_buffer(d, b, rest & D3D12_RESOURCE_STATE_COPY_SOURCE ? rest : D3D12_RESOURCE_STATE_COPY_SOURCE);
+    ID3D12GraphicsCommandList_CopyBufferRegion(d->list, later->buffer, 0, b->local, offset, size);
+    fx_rhi__d3d12_move_buffer(d, b, rest);
+    later->done = d3d12_next(d, D3D12_GRAPHICS);
     *out = later;
     return FX_RHI_OK;
 }
 
 bool fx_rhi__d3d12_take_later(void *impl, void *pending, void *out, size_t size) {
     d3d12_device *d = impl;
-    d3d12_later *later = pending;
+    d3d12_landing *later = pending;
     if (later->done > d->completed) {
+        /* Asked for before the frame went out: the list goes now, so that whoever asks again and again gets it. */
+        if (later->done > d->fence_value && fx_rhi__d3d12_flush(d)) return false;
         uint64_t now = ID3D12Fence_GetCompletedValue(d->fence);
         if (now > d->completed) d->completed = now;
         if (later->done > d->completed) return false;
     }
     D3D12_RANGE range = {0, size}, none = {0, 0};
     uint8_t *mapped;
-    if (FAILED(ID3D12Resource_Map(later->landing, 0, &range, (void **)&mapped))) return false;
+    if (FAILED(ID3D12Resource_Map(later->buffer, 0, &range, (void **)&mapped))) return false;
     memcpy(out, mapped, size);
-    ID3D12Resource_Unmap(later->landing, 0, &none);
-    ID3D12Resource_Release(later->landing);
+    ID3D12Resource_Unmap(later->buffer, 0, &none);
+    let_landing_go(d, later);
     free(later);
     return true;
 }
 
 void fx_rhi__d3d12_drop_later(void *impl, void *pending) {
-    d3d12_later *later = pending;
-    fx_rhi__d3d12_bury(impl, later->landing);
-    free(later);
+    let_landing_go(impl, pending);
+    free(pending);
 }
 
 /* ---- Textures ----------------------------------------------------------- */
