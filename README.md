@@ -494,6 +494,10 @@ zig build test-managed            # the C# layer (.NET 10), on none and on each 
 zig build bench [-- --out rhi.json]
 ```
 
+On an x86-64 computer it is built for processors with AVX2 and FMA (x86-64-v3),
+whichever computer that is. `-Dcpu=` names another, `-Dcpu=native` its own; with
+`-Dtarget=` alone it is the plainest of that kind.
+
 Nothing a system may not have is linked: OpenGL's commands, `d3d11.dll`,
 `d3d12.dll`, the shader compiler and the Vulkan loader are opened at run time
 through [Fluxion Dyn](https://github.com/kisstp2006/fluxion-dyn), and a missing
