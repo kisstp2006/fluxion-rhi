@@ -72,7 +72,7 @@ fx_rhi_result fx_rhi_dxgi_swap_chain(fx_rhi_dxgi *dxgi, IUnknown *device, uintpt
         .Format = DXGI_FORMAT_R8G8B8A8_UNORM,
         .SampleDesc = {1, 0},
         .BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT,
-        .BufferCount = 2,
+        .BufferCount = FX_RHI_BACK_BUFFERS,
         .Scaling = DXGI_SCALING_NONE,
         .SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD,
         .Flags = *flags,

@@ -223,9 +223,9 @@ typedef struct d3d12_spans { d3d12_span used[D3D12_TABLES]; uint32_t count, limi
 
 typedef struct d3d12_surface {
     IDXGISwapChain3 *chain;
-    ID3D12Resource *back_buffers[2];
-    int32_t rtv_index[2];        /* in the device's RTV heap; -1: none */
-    D3D12_CPU_DESCRIPTOR_HANDLE rtvs[2];
+    ID3D12Resource *back_buffers[FX_RHI_BACK_BUFFERS];
+    int32_t rtv_index[FX_RHI_BACK_BUFFERS]; /* in the device's RTV heap; -1: none */
+    D3D12_CPU_DESCRIPTOR_HANDLE rtvs[FX_RHI_BACK_BUFFERS];
     uint32_t width, height, flags;
     fx_rhi_color_space space;
 } d3d12_surface;

@@ -1,10 +1,10 @@
 /* SPDX-License-Identifier: MIT OR Apache-2.0 */
-/* A window's swap chain on the queue, its two back buffers and their views,
+/* A window's swap chain on the queue, its back buffers and their views,
  * which live in the device's RTV heap. */
 #include "fluxion_rhi_d3d12.h"
 
 static fx_rhi_result attach_back_buffers(d3d12_device *d, d3d12_surface *s) {
-    for (UINT i = 0; i < 2; i++) {
+    for (UINT i = 0; i < FX_RHI_BACK_BUFFERS; i++) {
         if (FAILED(IDXGISwapChain3_GetBuffer(s->chain, i, &fx_rhi_iid_d3d12_resource, (void **)&s->back_buffers[i]))) return FX_RHI_FAILED;
         ID3D12Device_CreateRenderTargetView(d->device, s->back_buffers[i], NULL, s->rtvs[i]);
     }
@@ -18,12 +18,12 @@ static fx_rhi_result attach_back_buffers(d3d12_device *d, d3d12_surface *s) {
  * uses them. */
 static void let_go(d3d12_device *d, d3d12_surface *s) {
     fx_rhi__d3d12_wait_idle(d);
-    for (uint32_t i = 0; i < 2; i++) D3D12_RELEASE(s->back_buffers[i]), s->back_buffers[i] = NULL;
+    for (uint32_t i = 0; i < FX_RHI_BACK_BUFFERS; i++) D3D12_RELEASE(s->back_buffers[i]), s->back_buffers[i] = NULL;
 }
 
 static void release_surface(d3d12_device *d, d3d12_surface *s) {
     let_go(d, s);
-    for (uint32_t i = 0; i < 2; i++)
+    for (uint32_t i = 0; i < FX_RHI_BACK_BUFFERS; i++)
         if (s->rtv_index[i] >= 0) fx_rhi__give(&d->rtv_slots, (uint32_t)s->rtv_index[i]);
     D3D12_RELEASE(s->chain);
     free(s);
@@ -33,12 +33,12 @@ fx_rhi_result fx_rhi__d3d12_create_surface(void *impl, const fx_rhi_surface_desc
     d3d12_device *d = impl;
     d3d12_surface *s = calloc(1, sizeof *s);
     if (!s) return FX_RHI_OUT_OF_MEMORY;
-    s->rtv_index[0] = s->rtv_index[1] = -1;
+    for (uint32_t i = 0; i < FX_RHI_BACK_BUFFERS; i++) s->rtv_index[i] = -1;
     IDXGISwapChain1 *chain = NULL;
     fx_rhi_result r = fx_rhi_dxgi_swap_chain(&d->dxgi, (IUnknown *)d->queue, desc->native_window, desc->width, desc->height, &chain, &s->flags);
     if (!r && FAILED(IDXGISwapChain1_QueryInterface(chain, &fx_rhi_iid_swap_chain3, (void **)&s->chain))) r = FX_RHI_FAILED;
     D3D12_RELEASE(chain);
-    for (uint32_t i = 0; i < 2 && !r; i++) {
+    for (uint32_t i = 0; i < FX_RHI_BACK_BUFFERS && !r; i++) {
         uint32_t index;
         if (!fx_rhi__take(&d->rtv_slots, &index)) r = FX_RHI_OUT_OF_MEMORY;
         else s->rtv_index[i] = (int32_t)index, s->rtvs[i] = d3d12_at(d->rtv_start, index, d->rtv_step);

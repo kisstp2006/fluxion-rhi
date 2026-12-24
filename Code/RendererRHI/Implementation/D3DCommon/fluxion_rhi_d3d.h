@@ -49,7 +49,11 @@ IDXGIAdapter1 *fx_rhi_dxgi_preferred(fx_rhi_dxgi *dxgi, fx_rhi_adapter adapter);
 IDXGIAdapter1 *fx_rhi_dxgi_by_luid(fx_rhi_dxgi *dxgi, uint64_t luid);
 /* The card's name for the log line: adapter's, the first one's where NULL. */
 void fx_rhi_dxgi_name(fx_rhi_dxgi *dxgi, IDXGIAdapter1 *adapter, bool software, char out[128]);
-/* A flip-model swap chain of two RGBA8 buffers on hwnd, for device (11) or
+/* A swap chain's buffers: one on the screen, one waiting to be and one to draw
+ * into, so that the card begins a frame without waiting for the screen to let
+ * go of the one before. */
+enum { FX_RHI_BACK_BUFFERS = 3 };
+/* A flip-model swap chain of RGBA8 buffers on hwnd, for device (11) or
  * queue (12). */
 fx_rhi_result fx_rhi_dxgi_swap_chain(fx_rhi_dxgi *dxgi, IUnknown *device, uintptr_t hwnd, uint32_t width, uint32_t height,
                                      IDXGISwapChain1 **out, uint32_t *flags);
