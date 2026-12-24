@@ -105,8 +105,8 @@ void fx_rhi__d3d12_open_library(d3d12_device *d, const fx_rhi_shader_cache *cach
         d->cache = *cache, d->has_cache = true;
         if (!cache->load(cache->context, d->library_key, &kept, &size)) kept = NULL;
     }
-    const uint8_t *body = (const uint8_t *)kept + LIBRARY_HEADER;
-    if (kept && size > LIBRARY_HEADER && !memcmp(kept, library_magic, sizeof library_magic) && make_library(d, device1, body, size - LIBRARY_HEADER))
+    if (kept && size > LIBRARY_HEADER && !memcmp(kept, library_magic, sizeof library_magic) &&
+        make_library(d, device1, (const uint8_t *)kept + LIBRARY_HEADER, size - LIBRARY_HEADER))
         d->library_kept = kept;
     else if (kept && cache->release) cache->release(cache->context, kept);
     d->keeps_pipelines = d->library || make_library(d, device1, NULL, 0);
