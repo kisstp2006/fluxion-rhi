@@ -99,7 +99,7 @@ enum {
     D3D12_ROOT_RAY_SCENE = D3D12_ROOT_PARAMETERS, /* after them all, where shaders trace rays */
     D3D12_ROOT_WITH_RAYS = D3D12_ROOT_RAY_SCENE + 1,
     D3D12_RAY_SPACE = 2,                   /* the traced scene is its t0 */
-    D3D12_SRV_DESCRIPTORS = 4096,          /* a heap cannot grow: textures and their storage levels alive at once */
+    D3D12_SRV_DESCRIPTORS = 16384,         /* a heap cannot grow: textures and their storage levels alive at once */
     D3D12_SAMPLER_DESCRIPTORS = 256,
     D3D12_RTV_DESCRIPTORS = 256,
     D3D12_DSV_DESCRIPTORS = 64,
