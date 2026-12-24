@@ -267,11 +267,12 @@ public sealed unsafe class Device : IDisposable
     /// <summary>A pipeline made on another thread while this one goes on, for a shader the driver takes long over;
     /// <see cref="PipelineInMaking.Finish"/> gives it. Its shader stays until then. Where only the device's own thread makes
     /// pipelines, on Direct3D 11 and OpenGL, it is made before this returns.</summary>
-    public PipelineInMaking BeginPipeline(PipelineSetup setup)
+    /// <param name="scheduler">Whose threads make it; the thread pool's with none.</param>
+    public PipelineInMaking BeginPipeline(PipelineSetup setup, TaskScheduler? scheduler = null)
     {
         void* work;
         Make(setup, null, &work);
-        return new PipelineInMaking(this, (nint)work);
+        return new PipelineInMaking(this, (nint)work, scheduler ?? TaskScheduler.Default);
     }
 
     internal Pipeline Finish(nint work)

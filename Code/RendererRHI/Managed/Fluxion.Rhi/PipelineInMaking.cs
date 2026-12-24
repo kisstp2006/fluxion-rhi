@@ -12,10 +12,10 @@ public sealed unsafe class PipelineInMaking
     private readonly Task _making;
     private bool _finished;
 
-    internal PipelineInMaking(Device device, nint work)
+    internal PipelineInMaking(Device device, nint work, TaskScheduler scheduler)
     {
         (_device, _work) = (device, work);
-        _making = Task.Run(() => Interop.fx_rhi_make_pipeline((void*)work));
+        _making = Task.Factory.StartNew(() => Interop.fx_rhi_make_pipeline((void*)work), CancellationToken.None, TaskCreationOptions.DenyChildAttach, scheduler);
     }
 
     /// <summary>Whether <see cref="Finish"/> would return at once.</summary>
