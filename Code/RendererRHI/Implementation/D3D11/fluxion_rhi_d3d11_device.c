@@ -217,6 +217,9 @@ static const fx_rhi_backend_vtable vtable = {
     .destroy_buffer = fx_rhi__d3d11_destroy_buffer,
     .update_buffer = fx_rhi__d3d11_update_buffer,
     .create_texture = fx_rhi__d3d11_create_texture,
+    /* The device is free threaded; only the context, which data goes through, is one thread's. */
+    .allocate_texture = fx_rhi__d3d11_create_texture,
+    .buffers_on_any_thread = true,
     .destroy_texture = fx_rhi__d3d11_destroy_texture,
     .write_texture = fx_rhi__d3d11_write_texture,
     .read_texture = fx_rhi__d3d11_read_texture,

@@ -211,6 +211,13 @@ typedef struct fx_rhi_backend_vtable {
     void (*ray_scene_info)(void *impl, void *native, fx_rhi_ray_info *out);
 
     bool pipelines_on_any_thread; /* create_pipeline may be called from any, while the device is used from its own */
+    bool buffers_on_any_thread;   /* and create_buffer, for a buffer without data */
+    /* May be NULL: textures are made on the device's thread alone. The part of
+     * create_texture that takes the driver long, its memory, for a texture
+     * without data, on any thread; and then the rest of it on the device's
+     * (NULL: there is none). Refused, destroy_texture is called. */
+    fx_rhi_result (*allocate_texture)(void *impl, const fx_rhi_texture_desc *desc, void **native);
+    fx_rhi_result (*settle_texture)(void *impl, void *native, const fx_rhi_texture_desc *desc);
 } fx_rhi_backend_vtable;
 
 struct fx_rhi_opener {

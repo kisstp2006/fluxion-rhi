@@ -339,6 +339,15 @@ under a key of the card and the driver, read at open and written at close.
 From C#, `Device.ShaderCache` is the cache a device was opened with, for what
 compiles its shaders - Fluxion Shader's DXIL, say - to keep them there too.
 
+A texture or a buffer of many megabytes takes the driver milliseconds to make.
+`fx_rhi_begin_texture` and `fx_rhi_begin_buffer` check it on the device's
+thread, `fx_rhi_make_store` has the driver make it on any thread, and
+`fx_rhi_finish_texture` and `fx_rhi_finish_buffer` give the handle on the
+device's thread again; Direct3D 11, Direct3D 12 and Vulkan make it beside the
+frames, OpenGL and WebGL, whose context is one thread's, in the finishing. It
+is begun without data. From C#, `Device.BeginTexture` and
+`Device.BeginBuffer`, on the thread pool or a scheduler of yours.
+
 ## The backends
 
 | Backend | Where | Needs | How it presents |

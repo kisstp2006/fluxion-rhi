@@ -418,7 +418,8 @@ static fx_rhi_result make_views(d3d12_device *d, d3d12_texture *t, const fx_rhi_
     return FX_RHI_OK;
 }
 
-fx_rhi_result fx_rhi__d3d12_create_texture(void *impl, const fx_rhi_texture_desc *desc, void **native) {
+/* The texture's memory, which takes the driver long: on any thread, as nothing of the device's own is written. */
+fx_rhi_result fx_rhi__d3d12_allocate_texture(void *impl, const fx_rhi_texture_desc *desc, void **native) {
     d3d12_device *d = impl;
     const fx_rhi_d3d_format *n = fx_rhi_d3d_format_of(desc->format);
     const fx_rhi_format_support *support = &d->caps.formats[desc->format];
@@ -462,12 +463,27 @@ fx_rhi_result fx_rhi__d3d12_create_texture(void *impl, const fx_rhi_texture_desc
         free(t);
         return hr == E_OUTOFMEMORY ? FX_RHI_OUT_OF_MEMORY : FX_RHI_FAILED;
     }
-    fx_rhi_result r = make_views(d, t, n, desc->usage, depth);
+    *native = t;
+    return FX_RHI_OK;
+}
+
+/* Its views, whose places the device hands out on its own thread. */
+fx_rhi_result fx_rhi__d3d12_settle_texture(void *impl, void *native, const fx_rhi_texture_desc *desc) {
+    return make_views(impl, native, fx_rhi_d3d_format_of(desc->format), desc->usage, fx_rhi_format_describe(desc->format)->depth);
+}
+
+fx_rhi_result fx_rhi__d3d12_create_texture(void *impl, const fx_rhi_texture_desc *desc, void **native) {
+    d3d12_device *d = impl;
+    d3d12_texture *t = NULL;
+    fx_rhi_result r = fx_rhi__d3d12_allocate_texture(impl, desc, (void **)&t);
+    if (r) return r;
+    r = fx_rhi__d3d12_settle_texture(impl, t, desc);
     /* Level zero of everything, layer after layer. */
     if (!r && desc->data) {
         fx_rhi_texture_region whole = {0, 0, 0, 0, desc->width, desc->height, desc->depth_or_layers};
-        r = depth || multisampled ? FX_RHI_UNSUPPORTED
-                                  : write_region(d, t, &whole, desc->data, desc->row_pitch, desc->row_pitch * fx_rhi_format_row_count(desc->format, desc->height));
+        r = fx_rhi_format_describe(desc->format)->depth || desc->samples > 1
+                ? FX_RHI_UNSUPPORTED
+                : write_region(d, t, &whole, desc->data, desc->row_pitch, desc->row_pitch * fx_rhi_format_row_count(desc->format, desc->height));
     }
     if (r) {
         release_texture(d, t);

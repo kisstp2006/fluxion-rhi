@@ -126,6 +126,27 @@ public sealed unsafe class Device : IDisposable
     public GpuBuffer CreateBuffer(BufferKind kind, nuint size, bool dynamic = false, string? label = null, BufferUsage usage = BufferUsage.None) =>
         CreateBuffer<byte>(kind, default, dynamic, size, label, usage);
 
+    /// <summary>A buffer made on another thread while this one goes on, for one so large that the driver takes long over its memory;
+    /// <see cref="BufferInMaking.Finish"/> gives it. Where only the device's own thread makes them, on OpenGL, it is made as it is
+    /// finished.</summary>
+    /// <param name="scheduler">Whose threads make it; the thread pool's with none.</param>
+    public BufferInMaking BeginBuffer(BufferKind kind, nuint size, bool dynamic = false, string? label = null, BufferUsage usage = BufferUsage.None,
+                                      TaskScheduler? scheduler = null)
+    {
+        var desc = new BufferDesc { Kind = kind, Usage = usage, Dynamic = dynamic, Size = size };
+        void* work;
+        Check(Interop.fx_rhi_begin_buffer(Live, &desc, &work));
+        return new BufferInMaking(this, (nint)work, size, label, scheduler ?? TaskScheduler.Default);
+    }
+
+    internal GpuBuffer FinishBuffer(nint work, nuint size, string? label)
+    {
+        GpuBuffer made;
+        Check(Interop.fx_rhi_finish_buffer(Live, (void*)work, &made));
+        Held.Add(made, size, label);
+        return made;
+    }
+
     public void UpdateBuffer<T>(GpuBuffer buffer, nuint offset, ReadOnlySpan<T> data) where T : unmanaged
     {
         fixed (T* p = data) Check(Interop.fx_rhi_update_buffer(Live, buffer, offset, p, (nuint)(data.Length * sizeof(T))));
@@ -178,6 +199,25 @@ public sealed unsafe class Device : IDisposable
             Held.Add(out_, desc, label);
             return out_;
         }
+    }
+
+    /// <summary>A texture made on another thread while this one goes on, for one so large that the driver takes long over its memory;
+    /// <see cref="TextureInMaking.Finish"/> gives it, with what its memory happens to hold but on Direct3D 12, which begins it at nought.
+    /// Where only the device's own thread makes them, on OpenGL, it is made as it is finished.</summary>
+    /// <param name="scheduler">Whose threads make it; the thread pool's with none.</param>
+    public TextureInMaking BeginTexture(TextureDesc desc, string? label = null, TaskScheduler? scheduler = null)
+    {
+        void* work;
+        Check(Interop.fx_rhi_begin_texture(Live, &desc, &work));
+        return new TextureInMaking(this, (nint)work, desc, label, scheduler ?? TaskScheduler.Default);
+    }
+
+    internal Texture FinishTexture(nint work, in TextureDesc desc, string? label)
+    {
+        Texture made;
+        Check(Interop.fx_rhi_finish_texture(Live, (void*)work, &made));
+        Held.Add(made, desc, label);
+        return made;
     }
 
     /// <summary>A box of one level (null: all of level zero, every layer); rows top first, zero pitch tight.</summary>

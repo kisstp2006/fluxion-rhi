@@ -151,6 +151,44 @@ static void a_pass_clears(fx_rhi_device *device) {
     fx_rhi_destroy_texture(device, t);
 }
 
+/* A texture and a buffer made in the steps another thread takes its part in:
+ * drawn into, written and read as those made at once are, and refused where
+ * those are, or with data. */
+static void stores_are_made_in_steps(fx_rhi_device *device) {
+    static const uint8_t yellow[4] = {255, 255, 0, 255};
+    fx_rhi_texture_desc td = {.width = SIDE, .height = SIDE, .format = FX_RHI_RGBA8_UNORM, .usage = FX_RHI_USAGE_RENDER_TARGET | FX_RHI_USAGE_SAMPLED};
+    fx_rhi_buffer_desc bd = {.size = 64};
+    fx_rhi_store_work *texture_work, *buffer_work;
+    fx_rhi_texture texture;
+    fx_rhi_buffer buffer;
+    td.data = yellow, td.data_size = sizeof yellow, bd.data = yellow, bd.data_size = sizeof yellow;
+    FX_CHECK(fx_rhi_begin_texture(device, &td, &texture_work) == FX_RHI_INVALID_ARGUMENT && !texture_work);
+    FX_CHECK(fx_rhi_begin_buffer(device, &bd, &buffer_work) == FX_RHI_INVALID_ARGUMENT && !buffer_work);
+    td.data = bd.data = NULL, td.data_size = bd.data_size = 0;
+    bd.size = 0, td.width = 0;
+    FX_CHECK(fx_rhi_begin_buffer(device, &bd, &buffer_work) == FX_RHI_INVALID_ARGUMENT && !buffer_work);
+    FX_CHECK(fx_rhi_begin_texture(device, &td, &texture_work) == FX_RHI_INVALID_ARGUMENT && !texture_work);
+    bd.size = 64, td.width = SIDE;
+    FX_REQUIRE(fx_rhi_begin_texture(device, &td, &texture_work) == FX_RHI_OK);
+    FX_REQUIRE(fx_rhi_begin_buffer(device, &bd, &buffer_work) == FX_RHI_OK);
+    fx_rhi_make_store(texture_work);
+    fx_rhi_make_store(buffer_work);
+    FX_REQUIRE(fx_rhi_finish_buffer(device, buffer_work, &buffer) == FX_RHI_OK);
+    FX_REQUIRE(fx_rhi_finish_texture(device, texture_work, &texture) == FX_RHI_OK);
+    FX_CHECK(fx_rhi_update_buffer(device, buffer, 60, yellow, sizeof yellow) == FX_RHI_OK);
+    fx_rhi_pass_desc pass = clear_to(texture, 1, 0, 0);
+    fx_rhi_begin(device);
+    fx_rhi_cmd_begin_pass(device, &pass);
+    fx_rhi_cmd_end_pass(device);
+    FX_CHECK(fx_rhi_submit(device) == FX_RHI_OK);
+    fx_rhi_texture_region corner = {.width = 1, .height = 1, .depth = 1};
+    FX_CHECK(fx_rhi_write_texture(device, texture, &corner, yellow, sizeof yellow, 0, 0) == FX_RHI_OK);
+    FX_REQUIRE(read(device, texture, 0));
+    FX_CHECK(is(at(0, 0, SIDE), 255, 255, 0) && is(at(1, 0, SIDE), 255, 0, 0) && is(at(SIDE - 1, SIDE - 1, SIDE), 255, 0, 0));
+    fx_rhi_destroy_buffer(device, buffer);
+    fx_rhi_destroy_texture(device, texture);
+}
+
 /* A green triangle over the top-left quarter of a blue target, by viewport,
  * drawn plainly and by index: the picture's top row is read back first. */
 static void a_draw_lands_where_the_viewport_says(fx_rhi_device *device) {
@@ -1322,6 +1360,7 @@ static void on(fx_rhi_backend backend, const fx_rhi_gl_hooks *gl, bool software)
     }
     printf("gpu: %s on %s\n", fx_rhi_device_info(device).name, fx_rhi_device_info(device).renderer);
     a_pass_clears(device);
+    stores_are_made_in_steps(device);
     a_draw_lands_where_the_viewport_says(device);
     a_write_reads_back_as_given(device);
     many_writes_land_as_given(device);

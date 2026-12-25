@@ -62,9 +62,16 @@ static partial class Program
             Blend = BlendState.Alpha,
         });
         PipelineSetup Setup(params Format[] formats) => new() { Shader = shader, Attributes = [new VertexAttribute(0, VertexFormat.Float2)], Buffers = [new VertexBufferLayout(8)], ColorFormats = formats };
+        Check(Fails(() => device.BeginBuffer(BufferKind.Vertex, 0)) == Result.InvalidArgument, "a buffer of nothing, refused as it is begun");
         Check(Fails(() => device.BeginPipeline(Setup())) == Result.InvalidArgument, "a pipeline that draws into nothing, refused as it is begun");
         PipelineInMaking making = device.BeginPipeline(Setup(Format.Rgba8Unorm));
         device.Destroy(making.Finish());
+        BufferInMaking bufferMaking = device.BeginBuffer(BufferKind.Vertex, 64);
+        TextureInMaking textureMaking = device.BeginTexture(new TextureDesc { Width = 8, Height = 4, Format = Format.Rgba8Unorm });
+        device.Destroy(bufferMaking.Finish());
+        Texture madeBeside = textureMaking.Finish();
+        Check(device.InfoOf(madeBeside).Height == 4, "the shape of a texture made beside the frames");
+        device.Destroy(madeBeside);
         GpuBuffer quad = device.CreateBuffer<float>(BufferKind.Vertex, [0, 0, 1, 0, 0, 1, 1, 1]);
         device.UpdateBuffer<float>(quad, 8, [2, 2]);
         Texture target = device.CreateTexture(new TextureDesc { Width = 8, Height = 8, Format = Format.Rgba8Unorm, Usage = Usage.RenderTarget | Usage.Sampled });

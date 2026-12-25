@@ -250,6 +250,46 @@ static unsafe partial class Program
         device.Destroy(texture);
     }
 
+    /// <summary>Volumes and buffers of megabytes made on other threads while this one submits, each written and copied out of by a
+    /// dispatch once it is finished, as one made at once is.</summary>
+    static void StoresAreMadeBesideTheFrames(Device device, CommandList list)
+    {
+        const int Made = 6;
+        const uint Words = 1 << 20;
+        Texture texture = Target(device);
+        var scheduler = new ConcurrentExclusiveSchedulerPair().ConcurrentScheduler;
+        var desc = new TextureDesc { Dimension = Dimension.D3, Width = 128, Height = 128, DepthOrLayers = 32, Format = Format.Rgba8Unorm, Usage = Usage.Sampled | Usage.Storage };
+        var volumes = new TextureInMaking[Made];
+        var buffers = new BufferInMaking[Made];
+        for (int at = 0; at < Made; at++)
+        {
+            volumes[at] = device.BeginTexture(desc, "a volume", at % 2 == 0 ? null : scheduler);
+            buffers[at] = device.BeginBuffer(BufferKind.Storage, Words * sizeof(uint), label: "a buffer", scheduler: at % 2 == 0 ? null : scheduler);
+        }
+        for (int frame = 0; frame < Made; frame++)
+        {
+            list.Clear();
+            list.BeginPass(PassDesc.To(texture));
+            list.EndPass();
+            device.Submit(list);
+        }
+        Span<byte> slice = stackalloc byte[128 * 128 * 4];
+        for (int at = Made - 1; at >= 0; at--)
+        {
+            Texture volume = volumes[at].Finish();
+            GpuBuffer buffer = buffers[at].Finish();
+            Check(volumes[at].IsReady && buffers[at].IsReady && device.InfoOf(volume).DepthOrLayers == 32, "a store finished is made, in the shape asked");
+            device.WriteTexture(volume, (ReadOnlySpan<byte>)[(byte)at, 2, 3, 4], new TextureRegion(0, 127, 127, 31, 1, 1, 1));
+            device.ReadTexture(volume, slice, new Subresource(0, 31));
+            Check(slice[^4] == at && slice[^1] == 4, "a volume made beside the frames keeps what is written");
+            device.UpdateBuffer<uint>(buffer, (Words - 1) * sizeof(uint), [(uint)at + 7]);
+            Check(ReadWord(device, buffer, (Words - 1) * sizeof(uint)) == (uint)at + 7, "and so does a buffer");
+            device.Destroy(volume);
+            device.Destroy(buffer);
+        }
+        device.Destroy(texture);
+    }
+
     // ---- Indirect ------------------------------------------------------------
 
     /// <summary>Six vertices a column, the columns one after another: a draw's first vertex picks its column.</summary>
@@ -830,6 +870,7 @@ static unsafe partial class Program
                 ADispatchWritesATexture(device, list);
                 ADrawWritesStorage(device, list);
                 PipelinesAreMadeBesideTheFrames(device, list);
+                StoresAreMadeBesideTheFrames(device, list);
                 IndirectCommandsReadTheirArguments(device, list);
                 MeshletsDraw(device, list);
                 ATablePicksByIndex(device, list);

@@ -333,7 +333,9 @@ fx_rhi_result fx_rhi__vk_write_texture(void *impl, void *native, const fx_rhi_te
 
 /* Waiting where shaders read it, every level of it: a multisampled one where
  * colour is written, an unread depth one where depth is. */
-fx_rhi_result fx_rhi__vk_create_texture(void *impl, const fx_rhi_texture_desc *desc, void **native) {
+/* The image, its memory, which takes the driver long, and its views: on any thread, as nothing of the device's own is
+ * written. */
+fx_rhi_result fx_rhi__vk_allocate_texture(void *impl, const fx_rhi_texture_desc *desc, void **native) {
     vkr_device *d = impl;
     VkFormat format = fx_rhi__vk_format(desc->format);
     if (!format || !(d->caps.formats[desc->format].dimensions >> desc->dimension & 1)) return FX_RHI_UNSUPPORTED;
@@ -390,17 +392,38 @@ fx_rhi_result fx_rhi__vk_create_texture(void *impl, const fx_rhi_texture_desc *d
         r = make_view(d, t, types[desc->dimension], vkr_range(VK_IMAGE_ASPECT_DEPTH_BIT, 0, t->mip_levels, 0, t->layers), &alone);
         if (!r) t->read_view = alone;
     }
-    if (!r) r = fx_rhi__vk_ensure(d);
-    if (!r) {
-        vkr_barriers b = {0};
-        fx_rhi__vk_move(&b, t->image, vkr_range(t->aspect, 0, t->mip_levels, 0, t->layers), VK_IMAGE_LAYOUT_UNDEFINED, t->rest, true);
-        fx_rhi__vk_barrier(d, &b);
-        d->has_work = true;
+    if (r) {
+        fx_rhi__vk_free_texture(d, t);
+        return r;
     }
+    *native = t;
+    return FX_RHI_OK;
+}
+
+/* Into the layout it rests in, by the list being recorded. */
+fx_rhi_result fx_rhi__vk_settle_texture(void *impl, void *native, const fx_rhi_texture_desc *desc) {
+    (void)desc;
+    vkr_device *d = impl;
+    vkr_texture *t = native;
+    fx_rhi_result r = fx_rhi__vk_ensure(d);
+    if (r) return r;
+    vkr_barriers b = {0};
+    fx_rhi__vk_move(&b, t->image, vkr_range(t->aspect, 0, t->mip_levels, 0, t->layers), VK_IMAGE_LAYOUT_UNDEFINED, t->rest, true);
+    fx_rhi__vk_barrier(d, &b);
+    d->has_work = true;
+    return FX_RHI_OK;
+}
+
+fx_rhi_result fx_rhi__vk_create_texture(void *impl, const fx_rhi_texture_desc *desc, void **native) {
+    vkr_device *d = impl;
+    vkr_texture *t = NULL;
+    fx_rhi_result r = fx_rhi__vk_allocate_texture(impl, desc, (void **)&t);
+    if (r) return r;
+    r = fx_rhi__vk_settle_texture(impl, t, desc);
     if (!r && desc->data) {
         fx_rhi_texture_region whole = {0, 0, 0, 0, desc->width, desc->height, desc->depth_or_layers};
         size_t pitch = desc->row_pitch ? desc->row_pitch : fx_rhi_format_row_bytes(desc->format, desc->width);
-        r = depth || multisampled ? FX_RHI_UNSUPPORTED : write_region(d, t, &whole, desc->data, pitch, pitch * fx_rhi_format_row_count(desc->format, desc->height));
+        r = t->is_depth || desc->samples > 1 ? FX_RHI_UNSUPPORTED : write_region(d, t, &whole, desc->data, pitch, pitch * fx_rhi_format_row_count(desc->format, desc->height));
     }
     if (r) {
         fx_rhi__vk_bury(d, (vkr_grave){.kind = VKR_GRAVE_TEXTURE, .u.texture = t});

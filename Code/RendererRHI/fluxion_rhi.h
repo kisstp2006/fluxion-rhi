@@ -53,7 +53,8 @@
  * STORAGE or READ, as the barriers recorded say; the core checks every use
  * against that, and the backends make the barriers.
  *
- * One thread: a device is used from the thread that opened it. */
+ * One thread: a device is used from the thread that opened it, but for the
+ * making of pipelines, buffers and textures begun on it. */
 #ifndef FLUXION_RHI_H
 #define FLUXION_RHI_H
 
@@ -953,6 +954,24 @@ typedef struct fx_rhi_pipeline_work fx_rhi_pipeline_work;
 FX_RHI_API fx_rhi_result fx_rhi_begin_pipeline(fx_rhi_device *device, const fx_rhi_pipeline_desc *desc, fx_rhi_pipeline_work **out);
 FX_RHI_API void fx_rhi_make_pipeline(fx_rhi_pipeline_work *work);
 FX_RHI_API fx_rhi_result fx_rhi_finish_pipeline(fx_rhi_device *device, fx_rhi_pipeline_work *work, fx_rhi_pipeline *out);
+
+/* A buffer or a texture made beside the frames, where a driver takes tens of
+ * milliseconds for the memory of a large one. fx_rhi_begin_buffer and
+ * fx_rhi_begin_texture refuse what their create calls do, and any data: what
+ * is made is written once it is finished. fx_rhi_make_store then does the
+ * slow part, on any one thread, while the device is used on its own;
+ * fx_rhi_finish_buffer or fx_rhi_finish_texture, whichever was begun, back on
+ * the device's thread and once that has returned, gives it or why there is
+ * none, and frees the work. Every work begun is finished, and before the
+ * device is closed. Direct3D 11, 12 and Vulkan make it where they are asked
+ * to; OpenGL and WebGL, whose context is one thread's, and the backend that
+ * draws nothing when it is finished. */
+typedef struct fx_rhi_store_work fx_rhi_store_work;
+FX_RHI_API fx_rhi_result fx_rhi_begin_buffer(fx_rhi_device *device, const fx_rhi_buffer_desc *desc, fx_rhi_store_work **out);
+FX_RHI_API fx_rhi_result fx_rhi_begin_texture(fx_rhi_device *device, const fx_rhi_texture_desc *desc, fx_rhi_store_work **out);
+FX_RHI_API void fx_rhi_make_store(fx_rhi_store_work *work);
+FX_RHI_API fx_rhi_result fx_rhi_finish_buffer(fx_rhi_device *device, fx_rhi_store_work *work, fx_rhi_buffer *out);
+FX_RHI_API fx_rhi_result fx_rhi_finish_texture(fx_rhi_device *device, fx_rhi_store_work *work, fx_rhi_texture *out);
 
 FX_RHI_API fx_rhi_result fx_rhi_create_bindless(fx_rhi_device *device, const fx_rhi_bindless_desc *desc, fx_rhi_bindless *out);
 FX_RHI_API void fx_rhi_destroy_bindless(fx_rhi_device *device, fx_rhi_bindless table);

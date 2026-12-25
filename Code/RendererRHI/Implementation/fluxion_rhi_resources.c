@@ -23,9 +23,9 @@ static fx_rhi_format_support support_of(const fx_rhi_device *device, fx_rhi_form
 
 static bool has(const fx_rhi_device *device, uint32_t feature) { return (device->caps.features & feature) != 0; }
 
-fx_rhi_result fx_rhi_create_buffer(fx_rhi_device *device, const fx_rhi_buffer_desc *in, fx_rhi_buffer *out) {
-    out->bits = 0;
-    fx_rhi_buffer_desc desc = *in;
+/* A buffer's description resolved in place, and what the core keeps of it but the native object. */
+static fx_rhi_result check_buffer(fx_rhi_device *device, fx_rhi_buffer_desc *resolved, fx_rhi_buffer_entry *entry) {
+    fx_rhi_buffer_desc desc = *resolved;
     if (desc.size == 0) return FX_RHI_REFUSE(device, "create_buffer: a buffer of zero bytes");
     if (desc.data && desc.data_size > desc.size) return FX_RHI_REFUSE(device, "create_buffer: more data than size");
     if ((unsigned)desc.kind > FX_RHI_STORAGE_BUFFER) return FX_RHI_REFUSE(device, "create_buffer: no such kind");
@@ -39,13 +39,22 @@ fx_rhi_result fx_rhi_create_buffer(fx_rhi_device *device, const fx_rhi_buffer_de
         return FX_RHI_LACKS(device, "create_buffer: this device has no indirect draws or dispatches");
     if ((desc.usage & FX_RHI_BUFFER_RAYS) && !has(device, FX_RHI_FEATURE_RAY_STRUCTURES))
         return FX_RHI_LACKS(device, "create_buffer: this device has no ray structures");
-    fx_rhi_buffer_entry entry = {0};
-    fx_rhi_result r = device->vt->create_buffer(device->impl, &desc, &entry.native);
+    memset(entry, 0, sizeof *entry);
+    entry->kind = desc.kind;
+    entry->usage = desc.usage;
+    entry->size = desc.size;
+    entry->dynamic = desc.dynamic || desc.kind == FX_RHI_UNIFORM_BUFFER;
+    *resolved = desc;
+    return FX_RHI_OK;
+}
+
+fx_rhi_result fx_rhi_create_buffer(fx_rhi_device *device, const fx_rhi_buffer_desc *in, fx_rhi_buffer *out) {
+    out->bits = 0;
+    fx_rhi_buffer_desc desc = *in;
+    fx_rhi_buffer_entry entry;
+    fx_rhi_result r = check_buffer(device, &desc, &entry);
     if (r) return r;
-    entry.kind = desc.kind;
-    entry.usage = desc.usage;
-    entry.size = desc.size;
-    entry.dynamic = desc.dynamic || desc.kind == FX_RHI_UNIFORM_BUFFER;
+    if ((r = device->vt->create_buffer(device->impl, &desc, &entry.native))) return r;
     return keep(device, &device->buffers, &entry, device->vt->destroy_buffer, &out->bits);
 }
 
@@ -246,6 +255,87 @@ fx_rhi_result fx_rhi_create_texture(fx_rhi_device *device, const fx_rhi_texture_
     void *native = NULL;
     if ((r = device->vt->create_texture(device->impl, &desc, &native))) return r;
     return keep_texture(device, &desc, native, NULL, out);
+}
+
+/* ---- Buffers and textures made on another thread ------------------------ */
+
+struct fx_rhi_store_work {
+    const fx_rhi_backend_vtable *vt;
+    void *impl, *native;
+    bool is_texture, done;
+    fx_rhi_buffer_desc buffer;
+    fx_rhi_buffer_entry entry;
+    fx_rhi_texture_desc texture;
+    fx_rhi_result result;
+};
+
+static fx_rhi_store_work *begin_store(fx_rhi_device *device) {
+    fx_rhi_store_work *work = calloc(1, sizeof *work);
+    if (work) work->vt = device->vt, work->impl = device->impl;
+    return work;
+}
+
+fx_rhi_result fx_rhi_begin_buffer(fx_rhi_device *device, const fx_rhi_buffer_desc *in, fx_rhi_store_work **out) {
+    *out = NULL;
+    if (in->data) return FX_RHI_REFUSE(device, "begin_buffer: a buffer made beside the frames is written once it is finished");
+    fx_rhi_buffer_desc desc = *in;
+    fx_rhi_buffer_entry entry;
+    fx_rhi_result r = check_buffer(device, &desc, &entry);
+    if (r) return r;
+    fx_rhi_store_work *work = begin_store(device);
+    if (!work) return FX_RHI_OUT_OF_MEMORY;
+    work->buffer = desc, work->buffer.label = NULL, work->entry = entry;
+    *out = work;
+    return FX_RHI_OK;
+}
+
+fx_rhi_result fx_rhi_begin_texture(fx_rhi_device *device, const fx_rhi_texture_desc *in, fx_rhi_store_work **out) {
+    *out = NULL;
+    if (in->data) return FX_RHI_REFUSE(device, "begin_texture: a texture made beside the frames is written once it is finished");
+    fx_rhi_texture_desc desc = *in;
+    fx_rhi_result r = resolve_texture(device, &desc, "begin_texture");
+    if (r) return r;
+    fx_rhi_store_work *work = begin_store(device);
+    if (!work) return FX_RHI_OUT_OF_MEMORY;
+    work->texture = desc, work->texture.label = NULL, work->is_texture = true;
+    *out = work;
+    return FX_RHI_OK;
+}
+
+void fx_rhi_make_store(fx_rhi_store_work *work) {
+    if (work->done) return;
+    if (work->is_texture ? !work->vt->allocate_texture : !work->vt->buffers_on_any_thread) return;
+    work->result = work->is_texture ? work->vt->allocate_texture(work->impl, &work->texture, &work->native)
+                                    : work->vt->create_buffer(work->impl, &work->buffer, &work->native);
+    work->done = true;
+}
+
+fx_rhi_result fx_rhi_finish_buffer(fx_rhi_device *device, fx_rhi_store_work *work, fx_rhi_buffer *out) {
+    out->bits = 0;
+    if (work->is_texture) return FX_RHI_REFUSE(device, "finish_buffer: a texture was begun");
+    fx_rhi_make_store(work);
+    if (!work->done) work->result = work->vt->create_buffer(work->impl, &work->buffer, &work->native);
+    fx_rhi_result r = work->result;
+    work->entry.native = work->native;
+    if (!r) r = keep(device, &device->buffers, &work->entry, device->vt->destroy_buffer, &out->bits);
+    free(work);
+    return r;
+}
+
+fx_rhi_result fx_rhi_finish_texture(fx_rhi_device *device, fx_rhi_store_work *work, fx_rhi_texture *out) {
+    out->bits = 0;
+    if (!work->is_texture) return FX_RHI_REFUSE(device, "finish_texture: a buffer was begun");
+    fx_rhi_make_store(work);
+    if (!work->done) {
+        work->result = work->vt->create_texture(work->impl, &work->texture, &work->native);
+    } else if (!work->result && work->vt->settle_texture) {
+        work->result = work->vt->settle_texture(work->impl, work->native, &work->texture);
+        if (work->result) work->vt->destroy_texture(work->impl, work->native);
+    }
+    fx_rhi_result r = work->result;
+    if (!r) r = keep_texture(device, &work->texture, work->native, NULL, out);
+    free(work);
+    return r;
 }
 
 fx_rhi_result fx_rhi_wrap_texture(fx_rhi_device *device, const fx_rhi_outside_texture_desc *in, fx_rhi_texture *out) {
