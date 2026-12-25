@@ -70,6 +70,10 @@ public sealed unsafe class Device : IDisposable
         fixed (MemoryInfo* p = &memory) return Interop.fx_rhi_device_memory(Live, p);
     }
 
+    /// <summary>What the textures and buffers made here and not destroyed yet take, by who holds them. Pictures wrapped from outside and
+    /// ray structures are not in it.</summary>
+    public HeldMemory Held { get; } = new();
+
     /// <summary>The marks of the newest finished frame, never waiting.</summary>
     public bool TryGetTimings(out Timings timings)
     {
@@ -114,6 +118,7 @@ public sealed unsafe class Device : IDisposable
             };
             GpuBuffer out_;
             Check(Interop.fx_rhi_create_buffer(Live, &desc, &out_));
+            Held.Add(out_, desc.Size, label);
             return out_;
         }
     }
@@ -151,7 +156,11 @@ public sealed unsafe class Device : IDisposable
     /// <summary>A readback not wanted any more.</summary>
     public void Drop(Readback readback) => Interop.fx_rhi_drop_readback(Live, readback);
 
-    public void Destroy(GpuBuffer buffer) => Interop.fx_rhi_destroy_buffer(Live, buffer);
+    public void Destroy(GpuBuffer buffer)
+    {
+        Interop.fx_rhi_destroy_buffer(Live, buffer);
+        Held.Remove(buffer);
+    }
 
     // --- Textures ------------------------------------------------------------
 
@@ -166,6 +175,7 @@ public sealed unsafe class Device : IDisposable
             desc.Label = arena.Add(label);
             Texture out_;
             Check(Interop.fx_rhi_create_texture(Live, &desc, &out_));
+            Held.Add(out_, desc, label);
             return out_;
         }
     }
@@ -205,7 +215,11 @@ public sealed unsafe class Device : IDisposable
         return out_;
     }
 
-    public void Destroy(Texture texture) => Interop.fx_rhi_destroy_texture(Live, texture);
+    public void Destroy(Texture texture)
+    {
+        Interop.fx_rhi_destroy_texture(Live, texture);
+        Held.Remove(texture);
+    }
 
     // --- Samplers, shaders and pipelines -------------------------------------
 

@@ -142,6 +142,24 @@ static partial class Program
         Check(Throws<ObjectDisposedException>(() => device.Begin()), "used after disposing");
     }
 
+    /// <summary>What lives on a device is counted by who holds it, and no more once it is destroyed.</summary>
+    static void WhatIsHeldIsCounted()
+    {
+        using var device = Device.Open(Backend.None);
+        TextureDesc Of(Dimension dimension, uint layers, uint levels, Format format) =>
+            new() { Dimension = dimension, Width = 16, Height = 8, DepthOrLayers = layers, MipLevels = levels, Format = format, Usage = Usage.Sampled };
+        var brick = device.CreateTexture(Of(Dimension.D2, 1, Rhi.FullMips, Format.Rgba8Unorm), label: "picture: brick");
+        device.CreateTexture(Of(Dimension.D2Array, 3, 1, Format.Rgba8Unorm), label: "picture: grass");
+        device.CreateTexture(Of(Dimension.D3, 4, 2, Format.R8Unorm));
+        var corners = device.CreateBuffer(BufferKind.Vertex, 100, label: "corners");
+        device.CreateBuffer<float>(BufferKind.Vertex, [1, 2, 3], label: "corners");
+        const ulong Brick = (16 * 8 + 8 * 4 + 4 * 2 + 2 + 1) * 4, Grass = 16 * 8 * 4 * 3, Volume = 16 * 8 * 4 + 8 * 4 * 2;
+        Check(device.Held.List() is [("picture", 2, Brick + Grass), ("", 1, Volume), ("corners", 2, 112)], $"what is held, by holder: {string.Join(", ", device.Held.List())}");
+        device.Destroy(brick);
+        device.Destroy(corners);
+        Check(device.Held.List() is [("picture", 1, Grass), ("", 1, Volume), ("corners", 1, 12)] && device.Held.Bytes == Grass + Volume + 12, "what is destroyed is counted no more");
+    }
+
     static bool Throws<T>(Action call) where T : Exception
     {
         try { call(); }
@@ -154,6 +172,7 @@ static partial class Program
         Layouts();
         Formats();
         AFrame();
+        WhatIsHeldIsCounted();
         HlslIsCompiledAhead();
         RaysMeetATriangle();
         BeyondDrawingOnEachCard();
