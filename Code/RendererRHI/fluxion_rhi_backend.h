@@ -218,6 +218,7 @@ typedef struct fx_rhi_backend_vtable {
      * (NULL: there is none). Refused, destroy_texture is called. */
     fx_rhi_result (*allocate_texture)(void *impl, const fx_rhi_texture_desc *desc, void **native);
     fx_rhi_result (*settle_texture)(void *impl, void *native, const fx_rhi_texture_desc *desc);
+    const char *(*fault)(void *impl); /* why the card stopped, "" while it goes; NULL where it is not known */
 } fx_rhi_backend_vtable;
 
 struct fx_rhi_opener {

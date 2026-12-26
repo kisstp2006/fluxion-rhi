@@ -317,12 +317,12 @@ fx_rhi_result fx_rhi__d3d12_create_pipeline(void *impl, const fx_rhi_pipeline_de
     p->topology = fx_rhi_d3d_topology(desc->topology);
     p->buffer_count = desc->buffer_count;
     for (uint32_t i = 0; i < desc->buffer_count; i++) p->strides[i] = desc->buffers[i].stride;
+    if (d->debug && desc->label) p->label = _strdup(desc->label);
     *native = p;
     return FX_RHI_OK;
 }
 
 fx_rhi_result fx_rhi__d3d12_create_compute_pipeline(void *impl, const fx_rhi_compute_pipeline_desc *desc, void *shader, fx_rhi_log *log, void **native) {
-    (void)desc;
     d3d12_device *d = impl;
     const fx_rhi_hlsl_code *cs = &((const d3d12_shader *)shader)->code[D3D12_CS];
     D3D12_COMPUTE_PIPELINE_STATE_DESC pd = {d->root, {cs->bytes, cs->size}, 0, {NULL, 0}, D3D12_PIPELINE_STATE_FLAG_NONE};
@@ -343,6 +343,7 @@ fx_rhi_result fx_rhi__d3d12_create_compute_pipeline(void *impl, const fx_rhi_com
         free(p);
         return FX_RHI_PIPELINE_FAILED;
     }
+    if (d->debug && desc->label) p->label = _strdup(desc->label);
     *native = p;
     return FX_RHI_OK;
 }
@@ -351,6 +352,7 @@ void fx_rhi__d3d12_destroy_pipeline(void *impl, void *native) {
     d3d12_device *d = impl;
     d3d12_pipeline *p = native;
     fx_rhi__d3d12_bury(d, p->pso);
+    free(p->label);
     free(p);
 }
 

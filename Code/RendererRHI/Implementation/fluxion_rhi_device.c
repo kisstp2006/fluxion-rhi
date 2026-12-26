@@ -177,7 +177,10 @@ fx_rhi_info fx_rhi_device_info(const fx_rhi_device *device) {
 
 fx_rhi_clip fx_rhi_device_clip(const fx_rhi_device *device) { return device->clip; }
 const fx_rhi_caps *fx_rhi_device_caps(const fx_rhi_device *device) { return &device->caps; }
-const char *fx_rhi_device_diagnostics(const fx_rhi_device *device) { return device->log_text; }
+const char *fx_rhi_device_diagnostics(const fx_rhi_device *device) {
+    const char *fault = device->vt->fault ? device->vt->fault(device->impl) : "";
+    return fault[0] ? fault : device->log_text;
+}
 
 bool fx_rhi_device_memory(fx_rhi_device *device, fx_rhi_memory *out) {
     return device->vt->memory && device->vt->memory(device->impl, out);

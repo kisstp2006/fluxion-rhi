@@ -349,6 +349,7 @@ static void set_pipeline(d3d12_device *d, d3d12_pipeline *p) {
     d3d12_side *side = &d->sides[side_now(d)];
     if (side->pipeline == p) return;
     side->pipeline = p;
+    if (p->label) fx_rhi__d3d12_say(d, p->label);
     if (d->in_pass) d->bindings_dirty = true;
 }
 

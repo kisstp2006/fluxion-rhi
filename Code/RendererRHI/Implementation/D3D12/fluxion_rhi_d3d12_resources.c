@@ -164,6 +164,7 @@ fx_rhi_result fx_rhi__d3d12_create_buffer(void *impl, const fx_rhi_buffer_desc *
         D3D12_RESOURCE_FLAGS flags = storage ? D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS : D3D12_RESOURCE_FLAG_NONE;
         r = fx_rhi__d3d12_committed_buffer(d, D3D12_HEAP_TYPE_DEFAULT, size, flags, D3D12_RESOURCE_STATE_COMMON, &b->local);
         if (!r) {
+            fx_rhi__d3d12_name(d, b->local, desc->label);
             b->current = (d3d12_version){b->local, NULL, ID3D12Resource_GetGPUVirtualAddress(b->local), {0, 0}};
             if (initial) r = copy_local(d, b, 0, desc->data, initial);
         }
@@ -463,6 +464,7 @@ fx_rhi_result fx_rhi__d3d12_allocate_texture(void *impl, const fx_rhi_texture_de
         free(t);
         return hr == E_OUTOFMEMORY ? FX_RHI_OUT_OF_MEMORY : FX_RHI_FAILED;
     }
+    fx_rhi__d3d12_name(d, t->resource, desc->label);
     *native = t;
     return FX_RHI_OK;
 }

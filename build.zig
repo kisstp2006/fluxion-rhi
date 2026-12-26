@@ -62,6 +62,7 @@ const d3d11_sources: []const []const u8 = &.{
 /// The Direct3D 12 backend, on Windows.
 const d3d12_sources: []const []const u8 = &.{
     "D3D12/fluxion_rhi_d3d12_device.c",
+    "D3D12/fluxion_rhi_d3d12_fault.c",
     "D3D12/fluxion_rhi_d3d12_queue.c",
     "D3D12/fluxion_rhi_d3d12_rays.c",
     "D3D12/fluxion_rhi_d3d12_resources.c",

@@ -61,7 +61,7 @@ public sealed unsafe class Device : IDisposable
     public Backend Backend => Info.Backend;
     public Clip Clip => Interop.fx_rhi_device_clip(Live);
     public ref readonly Caps Caps => ref *Interop.fx_rhi_device_caps(Live);
-    /// <summary>The last shader log or refusal, "" when nothing went wrong.</summary>
+    /// <summary>Why the card stopped, once it has, where the backend can tell; else the last shader log or refusal, "" when nothing went wrong.</summary>
     public string Diagnostics => Interop.Text(Interop.fx_rhi_device_diagnostics(Live));
 
     /// <summary>How full the card is, where the driver says.</summary>

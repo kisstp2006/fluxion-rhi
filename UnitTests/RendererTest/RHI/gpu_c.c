@@ -926,6 +926,28 @@ static bool flushed_on_d3d12(fx_rhi_device *device, uintptr_t image) {
     if (allocator) ID3D12CommandAllocator_Release(allocator);
     return found;
 }
+
+/* Why a card stopped, once it has: taken out here on purpose, on the software
+ * device, which nobody else draws on. */
+static void a_stopped_card_says_why(bool debug) {
+    static const GUID iid_device5 = {0x8b4f173b, 0x2fea, 0x4b80, {0x8f, 0x58, 0x43, 0x07, 0x19, 0x1a, 0xb9, 0x5d}};
+    fx_rhi_device_desc desc = {.backend = FX_RHI_D3D12, .debug = debug, .software = true};
+    fx_rhi_device *device;
+    if (fx_rhi_device_open(&desc, &device) != FX_RHI_OK) return;
+    a_pass_clears(device);
+    FX_CHECK(!strcmp(fx_rhi_device_diagnostics(device), ""));
+    fx_rhi_native_device native;
+    FX_REQUIRE(fx_rhi_device_native(device, &native));
+    ID3D12Device5 *d3d = NULL;
+    if (SUCCEEDED(ID3D12Device_QueryInterface((ID3D12Device *)native.device, &iid_device5, (void **)&d3d))) {
+        ID3D12Device5_RemoveDevice(d3d);
+        ID3D12Device5_Release(d3d);
+        const char *why = fx_rhi_device_diagnostics(device);
+        FX_CHECK(strstr(why, "the graphics card stopped: it was taken out") == why);
+        FX_CHECK(fx_rhi_device_diagnostics(device) == why && strlen(why) < 1000); /* said once, however often it is asked */
+    }
+    fx_rhi_device_close(device);
+}
 #endif
 
 /* Vulkan: the device's own instance, device and queue, with the commands of
@@ -1418,6 +1440,8 @@ int main(void) {
     hlsl_compiled_ahead_is_found(true);
     a_flush_keeps_the_pipeline_cache(FX_RHI_D3D12);
     a_flush_keeps_the_pipeline_cache(FX_RHI_VULKAN);
+    a_stopped_card_says_why(false);
+    a_stopped_card_says_why(true);
 #endif
     return fx_test_result("fluxion_rhi on the GPU");
 }

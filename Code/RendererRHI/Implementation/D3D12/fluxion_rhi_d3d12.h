@@ -213,6 +213,7 @@ typedef struct d3d12_pipeline {
     UINT strides[D3D12_VERTEX_SLOTS];
     uint32_t buffer_count;
     bool mesh;
+    char *label; /* for debugging alone */
 } d3d12_pipeline;
 
 /* Where a bindless table's textures and samplers start in the visible heaps,
@@ -377,6 +378,7 @@ typedef struct d3d12_device {
     uint32_t outside_count, outside_capacity;
     uint32_t lists;
     bool recording, debug;
+    char fault[4096];            /* what was told of a card that stopped; "" while it goes */
     char renderer[128];
     fx_rhi_caps caps;
     D3D12_RESOURCE_BINDING_TIER tier;
@@ -545,6 +547,12 @@ void fx_rhi__d3d12_destroy_shader(void *impl, void *native);
 fx_rhi_result fx_rhi__d3d12_create_pipeline(void *impl, const fx_rhi_pipeline_desc *desc, void *shader, fx_rhi_log *log, void **native);
 fx_rhi_result fx_rhi__d3d12_create_compute_pipeline(void *impl, const fx_rhi_compute_pipeline_desc *desc, void *shader, fx_rhi_log *log, void **native);
 void fx_rhi__d3d12_destroy_pipeline(void *impl, void *native);
+
+enum { D3D12_NAME = 128 }; /* the most letters of one that is told */
+void fx_rhi__d3d12_watch(d3d12_device *d);
+void fx_rhi__d3d12_name(d3d12_device *d, void *object, const char *label);
+void fx_rhi__d3d12_say(d3d12_device *d, const char *label);
+const char *fx_rhi__d3d12_fault(void *impl);
 fx_rhi_result fx_rhi__d3d12_create_surface(void *impl, const fx_rhi_surface_desc *desc, void **native);
 void fx_rhi__d3d12_destroy_surface(void *impl, void *native);
 fx_rhi_result fx_rhi__d3d12_resize_surface(void *impl, void *native, uint32_t width, uint32_t height);

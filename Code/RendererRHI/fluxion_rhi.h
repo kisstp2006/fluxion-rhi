@@ -830,7 +830,8 @@ FX_RHI_API const fx_rhi_caps *fx_rhi_device_caps(const fx_rhi_device *device);
 FX_RHI_API bool fx_rhi_device_memory(fx_rhi_device *device, fx_rhi_memory *out);
 /* The marks of the newest finished frame, never waiting; false if none. */
 FX_RHI_API bool fx_rhi_device_timings(fx_rhi_device *device, fx_rhi_timings *out);
-/* The last shader log or refusal, "" when nothing went wrong. */
+/* Why the card stopped, once it has, where the backend can tell; else the last
+ * shader log or refusal, "" when nothing went wrong. */
 FX_RHI_API const char *fx_rhi_device_diagnostics(const fx_rhi_device *device);
 /* Every stage a shader has, in any of its languages (FX_RHI_STAGE_*). */
 FX_RHI_API uint32_t fx_rhi_shader_stages(const fx_rhi_shader_desc *desc);

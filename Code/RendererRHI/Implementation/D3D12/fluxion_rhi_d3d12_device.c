@@ -333,6 +333,7 @@ static fx_rhi_result flush(void *impl) {
 static const fx_rhi_backend_vtable vtable = {
     .close = close_device,
     .renderer = renderer,
+    .fault = fx_rhi__d3d12_fault,
     .caps = caps,
     .create_buffer = fx_rhi__d3d12_create_buffer,
     .destroy_buffer = fx_rhi__d3d12_destroy_buffer,
@@ -502,7 +503,7 @@ fx_rhi_result fx_rhi__d3d12_open(const fx_rhi_device_desc *desc, void **impl, co
     }
     /* Before any device, or it is not given it. Graphics Tools is a
      * developer's machine's, not every machine's. */
-    if (desc->debug) fx_d3d_d3d12_enable_debug_layer(&d->lib);
+    if (desc->debug) fx_d3d_d3d12_enable_debug_layer(&d->lib), fx_rhi__d3d12_watch(d);
     fx_rhi_hlsl_init(&d->hlsl, desc);
     d->debug = desc->debug;
     if (!make_device(d, desc) || !make_queue(d)) {
