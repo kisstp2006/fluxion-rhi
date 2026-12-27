@@ -194,6 +194,12 @@ void fx_rhi__d3d11_drop_later(void *impl, void *pending);
 fx_rhi_result fx_rhi__d3d11_create_texture(void *impl, const fx_rhi_texture_desc *desc, void **native);
 void fx_rhi__d3d11_destroy_texture(void *impl, void *native);
 fx_rhi_result fx_rhi__d3d11_wrap_texture(void *impl, const fx_rhi_outside_texture_desc *desc, void **native);
+bool fx_rhi__d3d11_opens_shared(const d3d11_device *d);
+fx_rhi_result fx_rhi__d3d11_open_shared_texture(void *impl, uintptr_t handle, const fx_rhi_texture_desc *desc, void **native);
+fx_rhi_result fx_rhi__d3d11_open_shared_fence(void *impl, uintptr_t handle, void **native);
+void fx_rhi__d3d11_destroy_shared_fence(void *impl, void *native);
+fx_rhi_result fx_rhi__d3d11_signal_shared_fence(void *impl, void *native, uint64_t value);
+uint64_t fx_rhi__d3d11_shared_fence_value(void *impl, void *native);
 fx_rhi_result fx_rhi__d3d11_write_texture(void *impl, void *native, const fx_rhi_texture_entry *entry, const fx_rhi_texture_region *region,
                                           const void *bytes, size_t row_pitch, size_t slice_pitch);
 fx_rhi_result fx_rhi__d3d11_read_texture(void *impl, void *native, const fx_rhi_texture_entry *entry, fx_rhi_subresource sub, void *out);

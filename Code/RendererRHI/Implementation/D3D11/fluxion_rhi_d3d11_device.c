@@ -83,7 +83,8 @@ static void compute_caps(d3d11_device *d) {
         .max_dispatch = D3D11_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION,
     };
     c->features = FX_RHI_FEATURE_SAMPLER_BORDER | FX_RHI_FEATURE_SAMPLER_LOD_BIAS | (d->timed ? FX_RHI_FEATURE_TIMESTAMPS : 0) |
-                  FX_RHI_FEATURE_COMPUTE | FX_RHI_FEATURE_INDIRECT | FX_RHI_FEATURE_HDR;
+                  FX_RHI_FEATURE_COMPUTE | FX_RHI_FEATURE_INDIRECT | FX_RHI_FEATURE_HDR |
+                  (fx_rhi__d3d11_opens_shared(d) ? FX_RHI_FEATURE_OPENS_SHARED : 0);
     for (uint32_t f = 0; f < FX_RHI_FORMAT_COUNT; f++) {
         d->probes[f] = probe_format(d->device, (fx_rhi_format)f);
         c->formats[f] = fx_rhi__d3d11_support((fx_rhi_format)f, &d->probes[f]);
@@ -254,6 +255,11 @@ static const fx_rhi_backend_vtable vtable = {
     .native_format = native_format,
     .texture_native = texture_native,
     .wrap_texture = fx_rhi__d3d11_wrap_texture,
+    .open_shared_texture = fx_rhi__d3d11_open_shared_texture,
+    .open_shared_fence = fx_rhi__d3d11_open_shared_fence,
+    .destroy_shared_fence = fx_rhi__d3d11_destroy_shared_fence,
+    .signal_shared_fence = fx_rhi__d3d11_signal_shared_fence,
+    .shared_fence_value = fx_rhi__d3d11_shared_fence_value,
     .flush = flush,
 };
 

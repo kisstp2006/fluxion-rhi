@@ -39,7 +39,8 @@ static void compute_caps(d3d12_device *d) {
         .shading_rate_tile = d->rate_tile,
         .shading_rates = d->rates,
     };
-    c->features = FX_RHI_FEATURE_SAMPLER_BORDER | FX_RHI_FEATURE_SAMPLER_LOD_BIAS | (d->query_heap ? FX_RHI_FEATURE_TIMESTAMPS : 0) |
+    c->features = FX_RHI_FEATURE_OPENS_SHARED | FX_RHI_FEATURE_MAKES_SHARED |
+                  FX_RHI_FEATURE_SAMPLER_BORDER | FX_RHI_FEATURE_SAMPLER_LOD_BIAS | (d->query_heap ? FX_RHI_FEATURE_TIMESTAMPS : 0) |
                   FX_RHI_FEATURE_COMPUTE | FX_RHI_FEATURE_GRAPHICS_STORAGE | FX_RHI_FEATURE_INDIRECT | FX_RHI_FEATURE_INDIRECT_COUNT |
                   FX_RHI_FEATURE_HDR | (tiered ? FX_RHI_FEATURE_BINDLESS : 0) | (d->list6 ? FX_RHI_FEATURE_MESH_SHADERS : 0) |
                   (d->compute.queue ? FX_RHI_FEATURE_ASYNC_COMPUTE : 0) | (d->keeps_pipelines ? FX_RHI_FEATURE_PIPELINE_CACHE : 0) |
@@ -387,6 +388,13 @@ static const fx_rhi_backend_vtable vtable = {
     .native_format = native_format,
     .texture_native = texture_native,
     .wrap_texture = fx_rhi__d3d12_wrap_texture,
+    .create_shared_texture = fx_rhi__d3d12_create_shared_texture,
+    .open_shared_texture = fx_rhi__d3d12_open_shared_texture,
+    .create_shared_fence = fx_rhi__d3d12_create_shared_fence,
+    .open_shared_fence = fx_rhi__d3d12_open_shared_fence,
+    .destroy_shared_fence = fx_rhi__d3d12_destroy_shared_fence,
+    .signal_shared_fence = fx_rhi__d3d12_signal_shared_fence,
+    .shared_fence_value = fx_rhi__d3d12_shared_fence_value,
     .flush = flush,
     .create_ray_mesh = fx_rhi__d3d12_create_ray_mesh,
     .destroy_ray_mesh = fx_rhi__d3d12_destroy_ray_mesh,

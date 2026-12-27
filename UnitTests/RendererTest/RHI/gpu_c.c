@@ -1389,6 +1389,145 @@ static void the_card_says_how_full_it_is(fx_rhi_device *device) {
     fx_rhi_destroy_texture(device, large);
 }
 
+/* ---- Shared with another program ---------------------------------------- */
+
+#if defined(_WIN32)
+enum { SHARED_PATIENCE_MS = 5000, SHARED_TURNS = 24 };
+
+/* Whether the fence gets as far as value, as a device sees it. */
+static bool gets_to(fx_rhi_device *device, fx_rhi_shared_fence fence, uint64_t value) {
+    for (int waited = 0; waited < SHARED_PATIENCE_MS; waited++) {
+        if (fx_rhi_shared_fence_value(device, fence) >= value) return fx_rhi_shared_fence_value(device, fence) != UINT64_MAX;
+        Sleep(1);
+    }
+    return false;
+}
+
+static bool shows(fx_rhi_device *device, fx_rhi_texture t, uint8_t r, uint8_t g, uint8_t b) {
+    return read(device, t, 0) && is(at(0, 0, SIDE), r, g, b) && is(at(SIDE / 2, SIDE / 2, SIDE), r, g, b) && is(at(SIDE - 1, SIDE - 1, SIDE), r, g, b);
+}
+
+/* One device's picture opened by another on the same card, as a game's window
+ * is by the program that shows it: each draws in turn, says so by the fence,
+ * and the other finds it, its handles closed long since. */
+static void a_picture_goes_between(fx_rhi_device *maker, fx_rhi_device *opener, uint32_t usage) {
+    fx_rhi_texture_desc shape = {.width = SIDE, .height = SIDE, .format = FX_RHI_RGBA8_UNORM, .usage = usage};
+    uintptr_t picture_handle, fence_handle;
+    fx_rhi_texture own, theirs;
+    fx_rhi_shared_fence fence, their_fence;
+    FX_REQUIRE(fx_rhi_create_shared_texture(maker, &shape, &own, &picture_handle) == FX_RHI_OK && picture_handle);
+    FX_REQUIRE(fx_rhi_create_shared_fence(maker, &fence, &fence_handle) == FX_RHI_OK && fence_handle);
+    fx_rhi_result opened = fx_rhi_open_shared_texture(opener, picture_handle, &shape, &theirs);
+    if (opened) fprintf(stderr, "open_shared_texture: %s\n", fx_rhi_device_diagnostics(opener));
+    FX_REQUIRE(opened == FX_RHI_OK);
+    FX_REQUIRE(fx_rhi_open_shared_fence(opener, fence_handle, &their_fence) == FX_RHI_OK);
+    fx_rhi_texture none = {0};
+    fx_rhi_shared_fence no_fence = {0};
+    fx_rhi_backend opened_by = fx_rhi_device_backend(opener);
+    if (opened_by != FX_RHI_VULKAN) { /* a driver of Vulkan's may take any handle for what it is told it is */
+        fx_rhi_texture_desc larger = shape;
+        larger.width *= 2;
+        FX_CHECK(fx_rhi_open_shared_texture(opener, picture_handle, &larger, &none) == FX_RHI_INVALID_ARGUMENT && !none.bits);
+        fx_rhi_texture_desc other = shape;
+        other.format = FX_RHI_BGRA8_UNORM;
+        FX_CHECK(fx_rhi_open_shared_texture(opener, picture_handle, &other, &none) == FX_RHI_INVALID_ARGUMENT);
+        FX_CHECK(fx_rhi_open_shared_texture(opener, fence_handle, &shape, &none) == FX_RHI_FAILED);
+        FX_CHECK(fx_rhi_open_shared_fence(opener, picture_handle, &no_fence) == FX_RHI_FAILED && !no_fence.bits);
+    }
+    CloseHandle((HANDLE)picture_handle);
+    CloseHandle((HANDLE)fence_handle);
+    FX_CHECK(fx_rhi_shared_fence_value(opener, their_fence) == 0);
+    bool goes = true;
+    for (uint64_t turn = 1; goes && turn < SHARED_TURNS; turn += 2) {
+        uint8_t shade = (uint8_t)(turn * 10);
+        goes = cleared(opener, theirs, shade / 255.0f, 0, 1) && fx_rhi_signal_shared_fence(opener, their_fence, turn) == FX_RHI_OK &&
+               gets_to(maker, fence, turn) && shows(maker, own, shade, 0, 255) &&
+               cleared(maker, own, 0, shade / 255.0f, 0) && fx_rhi_signal_shared_fence(maker, fence, turn + 1) == FX_RHI_OK &&
+               gets_to(opener, their_fence, turn + 1) && shows(opener, theirs, 0, shade, 0);
+        if (!goes) fprintf(stderr, "turn %d: maker says %s; opener says %s\n", (int)turn, fx_rhi_device_diagnostics(maker), fx_rhi_device_diagnostics(opener));
+    }
+    FX_CHECK(goes);
+    FX_CHECK(fx_rhi_signal_shared_fence(maker, fence, SHARED_TURNS) == FX_RHI_INVALID_ARGUMENT); /* not twice */
+    /* The other's picture outlives its maker's, and is destroyed in the middle of its work. */
+    fx_rhi_destroy_texture(maker, own);
+    FX_CHECK(cleared(opener, theirs, 1, 0, 0) && shows(opener, theirs, 255, 0, 0));
+    FX_CHECK(cleared(opener, theirs, 0, 0, 0) && fx_rhi_signal_shared_fence(opener, their_fence, SHARED_TURNS + 1) == FX_RHI_OK);
+    fx_rhi_destroy_texture(opener, theirs);
+    fx_rhi_destroy_shared_fence(opener, their_fence);
+    FX_CHECK(gets_to(maker, fence, SHARED_TURNS + 1));
+    fx_rhi_destroy_shared_fence(maker, fence);
+}
+
+/* What one draws with a shader the other samples, both where shaders read it. */
+static void a_shared_picture_is_drawn(fx_rhi_device *maker, fx_rhi_device *opener) {
+    fx_rhi_texture_desc shape = {.width = SIDE, .height = SIDE, .format = FX_RHI_RGBA8_UNORM};
+    uintptr_t handle;
+    fx_rhi_texture own, theirs;
+    FX_REQUIRE(fx_rhi_create_shared_texture(maker, &shape, &own, &handle) == FX_RHI_OK);
+    FX_REQUIRE(fx_rhi_open_shared_texture(opener, handle, &shape, &theirs) == FX_RHI_OK);
+    CloseHandle((HANDLE)handle);
+    triangle drawn = triangle_for(opener, 1, false);
+    fx_rhi_pass_desc pass = clear_to(theirs, 0, 0, 1);
+    fx_rhi_begin(opener);
+    fx_rhi_cmd_begin_pass(opener, &pass);
+    draw_triangle(opener, &drawn);
+    fx_rhi_cmd_end_pass(opener);
+    FX_CHECK(submitted(opener));
+    FX_CHECK(read(opener, theirs, 0) && read(maker, own, 0)); /* reading waits, so the maker finds it done */
+    FX_CHECK(is(at(SIDE / 2, SIDE / 2, SIDE), 0, 255, 0) && is(at(0, 0, SIDE), 0, 0, 255));
+    drop_triangle(opener, &drawn);
+    fx_rhi_destroy_texture(maker, own);
+    fx_rhi_destroy_texture(opener, theirs);
+}
+
+/* A device that stops says so as it signals, and whoever asks sees that
+ * nothing will come any more. In one program all devices on a card are one to
+ * Direct3D 12, so this is the software one, and the maker's last. */
+static void a_stopped_sharer_is_seen(fx_rhi_device *device) {
+    static const GUID iid_device5 = {0x8b4f173b, 0x2fea, 0x4b80, {0x8f, 0x58, 0x43, 0x07, 0x19, 0x1a, 0xb9, 0x5d}};
+    fx_rhi_shared_fence fence;
+    FX_REQUIRE(fx_rhi_create_shared_fence(device, &fence, NULL) == FX_RHI_OK);
+    FX_CHECK(fx_rhi_signal_shared_fence(device, fence, 1) == FX_RHI_OK && gets_to(device, fence, 1));
+    fx_rhi_native_device native;
+    ID3D12Device5 *d3d = NULL;
+    if (fx_rhi_device_native(device, &native) && SUCCEEDED(ID3D12Device_QueryInterface((ID3D12Device *)native.device, &iid_device5, (void **)&d3d))) {
+        ID3D12Device5_RemoveDevice(d3d);
+        ID3D12Device5_Release(d3d);
+        FX_CHECK(fx_rhi_signal_shared_fence(device, fence, 2) == FX_RHI_DEVICE_LOST);
+        FX_CHECK(fx_rhi_shared_fence_value(device, fence) == UINT64_MAX);
+    }
+    fx_rhi_destroy_shared_fence(device, fence);
+}
+
+static void pictures_are_shared(bool software) {
+    fx_rhi_device_desc desc = {.backend = FX_RHI_D3D12, .debug = true, .software = software};
+    fx_rhi_device *maker;
+    if (fx_rhi_device_open(&desc, &maker) != FX_RHI_OK) return;
+    FX_CHECK(fx_rhi_device_caps(maker)->features & FX_RHI_FEATURE_MAKES_SHARED);
+    fx_rhi_native_device native;
+    FX_REQUIRE(fx_rhi_device_native(maker, &native));
+    fx_rhi_shared_fence alone;
+    FX_CHECK(fx_rhi_create_shared_fence(maker, &alone, NULL) == FX_RHI_OK && fx_rhi_signal_shared_fence(maker, alone, 7) == FX_RHI_OK && gets_to(maker, alone, 7));
+    static const fx_rhi_backend openers[] = {FX_RHI_D3D12, FX_RHI_D3D11, FX_RHI_VULKAN};
+    for (size_t i = 0; i < sizeof openers / sizeof *openers; i++) {
+        fx_rhi_device_desc other = {.backend = openers[i], .debug = true, .software = software, .adapter_luid = software ? 0 : native.adapter_luid};
+        fx_rhi_device *opener;
+        if (fx_rhi_device_open(&other, &opener) != FX_RHI_OK) continue;
+        bool opens = fx_rhi_device_caps(opener)->features & FX_RHI_FEATURE_OPENS_SHARED;
+        printf("gpu: %s %s Direct3D 12's pictures%s\n", fx_rhi_device_info(opener).name, opens ? "opens" : "does not open", software ? ", in software" : "");
+        if (opens) {
+            a_picture_goes_between(maker, opener, 0);
+            a_picture_goes_between(maker, opener, FX_RHI_USAGE_RENDER_TARGET);
+            a_shared_picture_is_drawn(maker, opener);
+        }
+        fx_rhi_device_close(opener);
+        FX_CHECK(fx_rhi_shared_fence_value(maker, alone) == 7);
+    }
+    if (software) a_stopped_sharer_is_seen(maker);
+    fx_rhi_device_close(maker); /* and the fence with it */
+}
+#endif
+
 static void on(fx_rhi_backend backend, const fx_rhi_gl_hooks *gl, bool software) {
     fx_rhi_device_desc desc = {.backend = backend, .gl = gl, .debug = true, .software = software};
     fx_rhi_device *device;
@@ -1457,6 +1596,8 @@ int main(void) {
     hlsl_compiled_ahead_is_found(true);
     a_flush_keeps_the_pipeline_cache(FX_RHI_D3D12);
     a_flush_keeps_the_pipeline_cache(FX_RHI_VULKAN);
+    pictures_are_shared(false);
+    pictures_are_shared(true);
     a_stopped_card_says_why(false);
     a_stopped_card_says_why(true);
 #endif

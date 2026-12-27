@@ -364,6 +364,94 @@ fx_rhi_result fx_rhi_wrap_texture(fx_rhi_device *device, const fx_rhi_outside_te
     return keep_texture(device, shape, native, &desc, out);
 }
 
+/* ---- Shared with another program ---------------------------------------- */
+
+/* The description of a picture that can be shared, resolved, as an outside
+ * texture's: it rests as one does, and is sampled where its usage says so. */
+static fx_rhi_result resolve_shared(fx_rhi_device *device, const fx_rhi_texture_desc *in, fx_rhi_outside_texture_desc *out, const char *call) {
+    fx_rhi_texture_desc desc = *in;
+    if (desc.data) return REFUSE_TEXTURE("a shared picture takes no data");
+    if (desc.dimension != FX_RHI_D2) return REFUSE_TEXTURE("a shared picture is D2");
+    if (desc.mip_levels > 1) return REFUSE_TEXTURE("a shared picture has one mip level");
+    if (desc.samples > 1) return REFUSE_TEXTURE("a shared picture is not multisampled");
+    if (!desc.usage) desc.usage = FX_RHI_USAGE_SAMPLED | FX_RHI_USAGE_RENDER_TARGET;
+    if (desc.usage & ~(uint32_t)(FX_RHI_USAGE_SAMPLED | FX_RHI_USAGE_RENDER_TARGET)) return REFUSE_TEXTURE("a shared picture is drawn into and sampled only");
+    fx_rhi_result r = resolve_texture(device, &desc, call);
+    if (r) return r;
+    if (fx_rhi_format_describe(desc.format)->depth || fx_rhi_format_is_compressed(desc.format)) return REFUSE_TEXTURE("a shared picture is of colours, not compressed");
+    *out = (fx_rhi_outside_texture_desc){.texture = desc, .state = desc.usage & FX_RHI_USAGE_SAMPLED ? FX_RHI_OUTSIDE_SAMPLED : FX_RHI_OUTSIDE_RENDER_TARGET};
+    return FX_RHI_OK;
+}
+
+fx_rhi_result fx_rhi_create_shared_texture(fx_rhi_device *device, const fx_rhi_texture_desc *in, fx_rhi_texture *out, uintptr_t *handle) {
+    out->bits = 0, *handle = 0;
+    fx_rhi_outside_texture_desc desc;
+    fx_rhi_result r = resolve_shared(device, in, &desc, "create_shared_texture");
+    if (r) return r;
+    if (!has(device, FX_RHI_FEATURE_MAKES_SHARED)) return FX_RHI_LACKS(device, "create_shared_texture: this device makes no pictures to share");
+    void *native = NULL;
+    uintptr_t made = 0;
+    if ((r = device->vt->create_shared_texture(device->impl, &desc.texture, &native, &made))) return r;
+    *handle = made;
+    return keep_texture(device, &desc.texture, native, &desc, out);
+}
+
+fx_rhi_result fx_rhi_open_shared_texture(fx_rhi_device *device, uintptr_t handle, const fx_rhi_texture_desc *in, fx_rhi_texture *out) {
+    out->bits = 0;
+    if (!handle) return FX_RHI_REFUSE(device, "open_shared_texture: no handle");
+    fx_rhi_outside_texture_desc desc;
+    fx_rhi_result r = resolve_shared(device, in, &desc, "open_shared_texture");
+    if (r) return r;
+    if (!has(device, FX_RHI_FEATURE_OPENS_SHARED)) return FX_RHI_LACKS(device, "open_shared_texture: this device opens no shared pictures");
+    void *native = NULL;
+    r = device->vt->open_shared_texture(device->impl, handle, &desc.texture, &native);
+    if (r == FX_RHI_INVALID_ARGUMENT) return FX_RHI_REFUSE(device, "open_shared_texture: the picture is not one to share, or not of the shape described");
+    if (r) return r;
+    return keep_texture(device, &desc.texture, native, &desc, out);
+}
+
+static fx_rhi_result keep_shared_fence(fx_rhi_device *device, void *native, fx_rhi_shared_fence *out) {
+    fx_rhi__shared_fence_entry entry = {.native = native};
+    return keep(device, &device->shared_fences, &entry, device->vt->destroy_shared_fence, &out->bits);
+}
+
+fx_rhi_result fx_rhi_create_shared_fence(fx_rhi_device *device, fx_rhi_shared_fence *out, uintptr_t *handle) {
+    out->bits = 0;
+    if (handle) *handle = 0;
+    if (!has(device, FX_RHI_FEATURE_MAKES_SHARED)) return FX_RHI_LACKS(device, "create_shared_fence: this device makes no fences to share");
+    void *native = NULL;
+    fx_rhi_result r = device->vt->create_shared_fence(device->impl, &native, handle);
+    return r ? r : keep_shared_fence(device, native, out);
+}
+
+fx_rhi_result fx_rhi_open_shared_fence(fx_rhi_device *device, uintptr_t handle, fx_rhi_shared_fence *out) {
+    out->bits = 0;
+    if (!handle) return FX_RHI_REFUSE(device, "open_shared_fence: no handle");
+    if (!has(device, FX_RHI_FEATURE_OPENS_SHARED)) return FX_RHI_LACKS(device, "open_shared_fence: this device opens no shared fences");
+    void *native = NULL;
+    fx_rhi_result r = device->vt->open_shared_fence(device->impl, handle, &native);
+    return r ? r : keep_shared_fence(device, native, out);
+}
+
+void fx_rhi_destroy_shared_fence(fx_rhi_device *device, fx_rhi_shared_fence fence) {
+    fx_rhi__shared_fence_entry *entry = fx_rhi__pool_remove(&device->shared_fences, fence.bits);
+    if (entry) device->vt->destroy_shared_fence(device->impl, entry->native);
+}
+
+fx_rhi_result fx_rhi_signal_shared_fence(fx_rhi_device *device, fx_rhi_shared_fence fence, uint64_t value) {
+    fx_rhi__shared_fence_entry *entry = fx_rhi__pool_get(&device->shared_fences, fence.bits);
+    if (!entry) return FX_RHI_REFUSE(device, "signal_shared_fence: no such fence");
+    if (value <= entry->signalled) return FX_RHI_REFUSE(device, "signal_shared_fence: a value is larger than the last");
+    fx_rhi_result r = device->vt->signal_shared_fence(device->impl, entry->native, value);
+    if (!r) entry->signalled = value;
+    return r;
+}
+
+uint64_t fx_rhi_shared_fence_value(fx_rhi_device *device, fx_rhi_shared_fence fence) {
+    fx_rhi__shared_fence_entry *entry = fx_rhi__pool_get(&device->shared_fences, fence.bits);
+    return entry ? device->vt->shared_fence_value(device->impl, entry->native) : 0;
+}
+
 void fx_rhi_destroy_texture(fx_rhi_device *device, fx_rhi_texture texture) {
     fx_rhi_texture_entry *entry = fx_rhi__pool_remove(&device->textures, texture.bits);
     if (entry) device->vt->destroy_texture(device->impl, entry->native);

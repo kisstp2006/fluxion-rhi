@@ -775,6 +775,36 @@ static unsafe partial class Program
         device.Destroy(target);
     }
 
+    /// <summary>A picture made to be shared, opened again on the same device: cleared through the one, found in the other once
+    /// the fence says so.</summary>
+    static void APictureIsShared(Device device, CommandList list)
+    {
+        if (!Has(device, Features.MakesShared)) return;
+        var shape = new TextureDesc { Width = Side, Height = Side, Format = Format.Rgba8Unorm };
+        Texture own = device.CreateShared(shape, out nint handle, "shared"), opened = device.OpenShared(handle, shape);
+        SharedFence fence = device.CreateSharedFence(out nint fenceHandle), openedFence = device.OpenSharedFence(fenceHandle);
+        CloseHandle(handle);
+        CloseHandle(fenceHandle);
+        PassDesc pass = PassDesc.To(opened);
+        pass.Colors[0].ClearColor = new Color4(0, 1, 1, 1);
+        list.Clear();
+        list.BeginPass(pass);
+        list.EndPass();
+        device.Submit(list);
+        device.Signal(openedFence, 1);
+        Check(SpinWait.SpinUntil(() => device.ValueOf(fence) == 1, TimeSpan.FromSeconds(5)), "a shared fence is reached");
+        Check(Fails(() => device.Signal(openedFence, 1)) == Result.InvalidArgument, "a shared fence only grows");
+        device.ReadTexture(own, pixels);
+        ReadOnlySpan<byte> centre = Pixel(Side / 2, Side / 2);
+        Check(centre[0] == 0 && centre[1] == White && centre[2] == White, "a shared picture is drawn into");
+        device.Destroy(own);
+        device.Destroy(opened);
+        device.Destroy(fence);
+        device.Destroy(openedFence);
+    }
+
+    [DllImport("kernel32", ExactSpelling = true)] static extern int CloseHandle(nint handle);
+
     /// <summary>A cleared frame flushed to the queue, then a flush with nothing open: neither throws, and the frame after
     /// them goes through.</summary>
     static void AFrameAfterAFlushGoesThrough(Device device, CommandList list)
@@ -845,7 +875,7 @@ static unsafe partial class Program
 
     static void BeyondDrawingOnEachCard()
     {
-        string[] names = ["compute", "graphics-storage", "indirect", "indirect-count", "mesh", "bindless", "async-compute", "pipeline-cache", "hdr", "upscale", "ray-structures", "ray-queries", "shading-rate"];
+        string[] names = ["compute", "graphics-storage", "indirect", "indirect-count", "mesh", "bindless", "async-compute", "pipeline-cache", "hdr", "upscale", "ray-structures", "ray-queries", "shading-rate", "opens-shared", "makes-shared"];
         var list = new CommandList(32);
         foreach (Backend backend in (ReadOnlySpan<Backend>)[Backend.D3D11, Backend.D3D12, Backend.Vulkan])
             foreach (Adapter adapter in (ReadOnlySpan<Adapter>)[Adapter.HighPerformance, Adapter.LowPower])
@@ -860,6 +890,7 @@ static unsafe partial class Program
                 Console.WriteLine();
                 TheDeviceNamesItsHandles(device, backend);
                 AWrappedImageIsDrawnInto(device, list);
+                APictureIsShared(device, list);
                 AFrameAfterAFlushGoesThrough(device, list);
                 if (!Has(device, Features.Compute))
                 {

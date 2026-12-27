@@ -262,6 +262,70 @@ public sealed unsafe class Device : IDisposable
         Held.Remove(texture);
     }
 
+    // --- Shared with another program ------------------------------------------
+
+    /// <summary>A picture another program on the same card opens with <see cref="OpenShared"/>, nothing copied between the two; both
+    /// say the same width, height and format. It is D2 with one level, drawn into, sampled or both, and holds no data.
+    /// <see cref="SharedFence"/> says when the other has drawn: nothing else keeps the two off it at once. The handle is
+    /// Windows', good in this program until it is given to the other by DuplicateHandle; the caller closes it.</summary>
+    public Texture CreateShared(TextureDesc desc, out nint handle, string? label = null)
+    {
+        using var arena = new Utf8Arena();
+        desc.Label = arena.Add(label);
+        Texture out_;
+        nint made;
+        Check(Interop.fx_rhi_create_shared_texture(Live, &desc, &out_, &made));
+        Held.Add(out_, desc, label);
+        handle = made;
+        return out_;
+    }
+
+    /// <summary>A picture another program made with <see cref="CreateShared"/>, by a handle good in this one. The handle may be closed
+    /// as soon as it is opened. Open it before it is drawn into: opening may lose what it held.</summary>
+    public Texture OpenShared(nint handle, TextureDesc desc, string? label = null)
+    {
+        using var arena = new Utf8Arena();
+        desc.Label = arena.Add(label);
+        Texture out_;
+        Check(Interop.fx_rhi_open_shared_texture(Live, handle, &desc, &out_));
+        return out_;
+    }
+
+    /// <summary>A number that grows from zero, which another program sees too, by a handle as <see cref="CreateShared"/> gives.</summary>
+    public SharedFence CreateSharedFence(out nint handle)
+    {
+        SharedFence out_;
+        nint made;
+        Check(Interop.fx_rhi_create_shared_fence(Live, &out_, &made));
+        handle = made;
+        return out_;
+    }
+
+    /// <summary>And one for this device alone, which tells how far its own work is.</summary>
+    public SharedFence CreateSharedFence()
+    {
+        SharedFence out_;
+        Check(Interop.fx_rhi_create_shared_fence(Live, &out_, null));
+        return out_;
+    }
+
+    public SharedFence OpenSharedFence(nint handle)
+    {
+        SharedFence out_;
+        Check(Interop.fx_rhi_open_shared_fence(Live, handle, &out_));
+        return out_;
+    }
+
+    public void Destroy(SharedFence fence) => Interop.fx_rhi_destroy_shared_fence(Live, fence);
+
+    /// <summary>Hands everything submitted so far to the queue and lets the fence reach value once the card has done it: a value
+    /// larger than the last.</summary>
+    public void Signal(SharedFence fence, ulong value) => Check(Interop.fx_rhi_signal_shared_fence(Live, fence, value));
+
+    /// <summary>What the fence has reached, never waiting; <see cref="ulong.MaxValue"/> once either program's device has stopped,
+    /// whose work is then not done, whatever it said.</summary>
+    public ulong ValueOf(SharedFence fence) => Interop.fx_rhi_shared_fence_value(Live, fence);
+
     // --- Samplers, shaders and pipelines -------------------------------------
 
     public Sampler CreateSampler(SamplerDesc desc)

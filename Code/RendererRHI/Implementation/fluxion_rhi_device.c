@@ -117,6 +117,7 @@ fx_rhi_result fx_rhi_device_open_with(const fx_rhi_device_desc *desc, const fx_r
     fx_rhi__pool_init(&device->ray_meshes, sizeof(fx_rhi_ray_mesh_entry));
     fx_rhi__pool_init(&device->ray_scenes, sizeof(fx_rhi_ray_scene_entry));
     fx_rhi__pool_init(&device->readbacks, sizeof(fx_rhi__readback_entry));
+    fx_rhi__pool_init(&device->shared_fences, sizeof(fx_rhi__shared_fence_entry));
     device->log.text = device->log_text;
     device->log.capacity = sizeof device->log_text;
     *out = device;
@@ -158,6 +159,7 @@ void fx_rhi_device_close(fx_rhi_device *device) {
     DESTROY_ALL(ray_meshes, fx_rhi_ray_mesh_entry, destroy_ray_mesh);
     DESTROY_ALL(samplers, fx_rhi__native, destroy_sampler);
     DESTROY_ALL(textures, fx_rhi_texture_entry, destroy_texture);
+    DESTROY_ALL(shared_fences, fx_rhi__shared_fence_entry, destroy_shared_fence);
     DESTROY_ALL(buffers, fx_rhi_buffer_entry, destroy_buffer);
     DESTROY_ALL(surfaces, fx_rhi_surface_entry, destroy_surface);
     device->vt->close(device->impl);

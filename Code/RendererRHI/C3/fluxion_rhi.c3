@@ -25,7 +25,7 @@
 *>
 module fluxion::rhi;
 
-const uint ABI_VERSION = 7;
+const uint ABI_VERSION = 8;
 const usz MAX_COLOR_ATTACHMENTS = 8;
 const usz MAX_VERTEX_BUFFERS = 32;
 const usz MAX_TEXTURE_SLOTS = 16;
@@ -92,6 +92,8 @@ typedef RayScene = ulong;
 typedef Fence = ulong;
 <* A buffer's bytes on their way back to the CPU. *>
 typedef Readback = ulong;
+<* A number that grows, which two programs see. *>
+typedef SharedFence = ulong;
 typedef Device = void*;
 
 // --- Formats ------------------------------------------------------------------
@@ -604,6 +606,10 @@ constset Feature : inline uint
 	RAY_QUERIES = 65536,
 	<* PassDesc.shading_rate: Direct3D 12 with variable shading rate tier 2. *>
 	SHADING_RATE = 131072,
+	<* Pictures and fences another program shares are opened, on Direct3D 11.4, 12 and Vulkan on Windows... *>
+	OPENS_SHARED = 262144,
+	<* ...and made, on Direct3D 12. *>
+	MAKES_SHARED = 524288,
 }
 
 struct Caps
@@ -707,6 +713,51 @@ fn Texture? Device.wrap_texture(self, OutsideTextureDesc* desc)
 	check(fx_rhi_wrap_texture(self, desc, &out))!;
 	return out;
 }
+
+// --- Shared with another program ----------------------------------------------
+
+extern fn Result fx_rhi_create_shared_texture(Device device, TextureDesc* desc, Texture* out, uptr* handle);
+extern fn Result fx_rhi_open_shared_texture(Device device, uptr handle, TextureDesc* desc, Texture* out);
+extern fn Result fx_rhi_create_shared_fence(Device device, SharedFence* out, uptr* handle);
+extern fn Result fx_rhi_open_shared_fence(Device device, uptr handle, SharedFence* out);
+extern fn void Device.destroy_shared_fence(self, SharedFence fence) @cname("fx_rhi_destroy_shared_fence");
+extern fn Result fx_rhi_signal_shared_fence(Device device, SharedFence fence, ulong value);
+<* What the fence has reached, never waiting; ulong.max once either program's device has stopped, whose work is then not done. *>
+extern fn ulong Device.shared_fence_value(self, SharedFence fence) @cname("fx_rhi_shared_fence_value");
+
+<* A picture another program on the same card opens, nothing copied: D2, one level, no data. The handle is Windows', good in this program until DuplicateHandle gives it to the other; the caller closes it. *>
+fn Texture? Device.create_shared_texture(self, TextureDesc* desc, uptr* handle)
+{
+	Texture out;
+	check(fx_rhi_create_shared_texture(self, desc, &out, handle))!;
+	return out;
+}
+
+<* A picture another program made so; both say the same width, height and format. *>
+fn Texture? Device.open_shared_texture(self, uptr handle, TextureDesc* desc)
+{
+	Texture out;
+	check(fx_rhi_open_shared_texture(self, handle, desc, &out))!;
+	return out;
+}
+
+<* A number that grows from zero; handle null: one for this device alone. *>
+fn SharedFence? Device.create_shared_fence(self, uptr* handle = null)
+{
+	SharedFence out;
+	check(fx_rhi_create_shared_fence(self, &out, handle))!;
+	return out;
+}
+
+fn SharedFence? Device.open_shared_fence(self, uptr handle)
+{
+	SharedFence out;
+	check(fx_rhi_open_shared_fence(self, handle, &out))!;
+	return out;
+}
+
+<* The fence reaches value, larger than the last, once the card has done all submitted so far. *>
+fn void? Device.signal_shared_fence(self, SharedFence fence, ulong value) => check(fx_rhi_signal_shared_fence(self, fence, value));
 
 // --- Resources ----------------------------------------------------------------
 

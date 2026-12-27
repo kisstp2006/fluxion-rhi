@@ -131,6 +131,7 @@ typedef struct vkr_texture {
     VkImageAspectFlags aspect;
     bool volume, is_depth;
     bool outside;              /* an image made outside the device: neither the image nor any memory is the texture's */
+    bool opened;               /* an outside one another program shares: this device's image over its memory, and the texture's */
     VkImageLayout rest;        /* where it waits between submits; an outside one's is where it came in, never moved */
     VkImageLayout layout;      /* where it waits between commands: rest, or where a barrier of this submit put an outside one */
     vkr_target *targets;
@@ -351,6 +352,7 @@ typedef struct vkr_device {
     uint64_t luid;             /* the card's, where the driver says it is valid; else 0 */
     bool unified;              /* static geometry mapped where the card's memory is the CPU's */
     bool hdr;                  /* the instance has VK_EXT_swapchain_colorspace */
+    bool opens_shared;         /* what another program shares: the device's extensions are on, and the driver takes Direct3D 12's */
     char renderer[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE];
     fx_rhi_caps caps;
     VkPipelineStageFlags mesh_stages; /* task and mesh, where the device has them: beside the vertex stage */
@@ -502,6 +504,16 @@ fx_rhi_result fx_rhi__vk_allocate_texture(void *impl, const fx_rhi_texture_desc 
 fx_rhi_result fx_rhi__vk_settle_texture(void *impl, void *native, const fx_rhi_texture_desc *desc);
 void fx_rhi__vk_destroy_texture(void *impl, void *native);
 fx_rhi_result fx_rhi__vk_wrap_texture(void *impl, const fx_rhi_outside_texture_desc *desc, void **native);
+/* A texture over an image the device did not make alone, which waits in rest between submits. */
+fx_rhi_result fx_rhi__vk_adopt(vkr_device *d, VkImage image, const fx_rhi_texture_desc *shape, VkImageLayout rest, vkr_texture **out);
+#if FX_PLATFORM_WINDOWS
+bool fx_rhi__vk_opens_shared(const vkr_device *d);
+fx_rhi_result fx_rhi__vk_open_shared_texture(void *impl, uintptr_t handle, const fx_rhi_texture_desc *desc, void **native);
+fx_rhi_result fx_rhi__vk_open_shared_fence(void *impl, uintptr_t handle, void **native);
+void fx_rhi__vk_destroy_shared_fence(void *impl, void *native);
+fx_rhi_result fx_rhi__vk_signal_shared_fence(void *impl, void *native, uint64_t value);
+uint64_t fx_rhi__vk_shared_fence_value(void *impl, void *native);
+#endif
 fx_rhi_result fx_rhi__vk_write_texture(void *impl, void *native, const fx_rhi_texture_entry *entry, const fx_rhi_texture_region *region, const void *bytes,
                                        size_t row_pitch, size_t slice_pitch);
 fx_rhi_result fx_rhi__vk_read_texture(void *impl, void *native, const fx_rhi_texture_entry *entry, fx_rhi_subresource sub, void *out);

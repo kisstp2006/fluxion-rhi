@@ -219,6 +219,18 @@ typedef struct fx_rhi_backend_vtable {
     fx_rhi_result (*allocate_texture)(void *impl, const fx_rhi_texture_desc *desc, void **native);
     fx_rhi_result (*settle_texture)(void *impl, void *native, const fx_rhi_texture_desc *desc);
     const char *(*fault)(void *impl); /* why the card stopped, "" while it goes; NULL where it is not known */
+    /* May be NULL where the caps have no FX_RHI_FEATURE_MAKES_SHARED, or no
+     * FX_RHI_FEATURE_OPENS_SHARED. The description is resolved, and one of a
+     * picture that can be shared; its texture is handed back after every
+     * submit as an outside one is. A handle is the caller's; handle NULL:
+     * none is asked for. A value signalled is larger than the last. */
+    fx_rhi_result (*create_shared_texture)(void *impl, const fx_rhi_texture_desc *desc, void **native, uintptr_t *handle);
+    fx_rhi_result (*open_shared_texture)(void *impl, uintptr_t handle, const fx_rhi_texture_desc *desc, void **native);
+    fx_rhi_result (*create_shared_fence)(void *impl, void **native, uintptr_t *handle);
+    fx_rhi_result (*open_shared_fence)(void *impl, uintptr_t handle, void **native);
+    void (*destroy_shared_fence)(void *impl, void *native);
+    fx_rhi_result (*signal_shared_fence)(void *impl, void *native, uint64_t value);
+    uint64_t (*shared_fence_value)(void *impl, void *native);
 } fx_rhi_backend_vtable;
 
 struct fx_rhi_opener {

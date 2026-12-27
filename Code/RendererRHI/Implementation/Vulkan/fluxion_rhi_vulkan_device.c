@@ -127,7 +127,8 @@ static void compute_caps(vkr_device *d, const vkr_enabled *enabled, uint32_t bin
                   (indirect ? FX_RHI_FEATURE_INDIRECT : 0) | (indirect && enabled->v12.drawIndirectCount ? FX_RHI_FEATURE_INDIRECT_COUNT : 0) |
                   (mesh ? FX_RHI_FEATURE_MESH_SHADERS : 0) | (bindless ? FX_RHI_FEATURE_BINDLESS : 0) |
                   (d->compute.queue ? FX_RHI_FEATURE_ASYNC_COMPUTE : 0) | (d->pipeline_cache ? FX_RHI_FEATURE_PIPELINE_CACHE : 0) |
-                  (d->hdr ? FX_RHI_FEATURE_HDR : 0) | (d->upscaler ? FX_RHI_FEATURE_UPSCALE : 0) | (d->rays.on ? FX_RHI_FEATURE_RAY_STRUCTURES : 0);
+                  (d->hdr ? FX_RHI_FEATURE_HDR : 0) | (d->upscaler ? FX_RHI_FEATURE_UPSCALE : 0) | (d->rays.on ? FX_RHI_FEATURE_RAY_STRUCTURES : 0) |
+                  (d->opens_shared ? FX_RHI_FEATURE_OPENS_SHARED : 0);
     uint8_t color_counts = (uint8_t)(l->framebufferColorSampleCounts & 0xF) | 1, depth_counts = (uint8_t)(l->framebufferDepthSampleCounts & 0xF) | 1;
     for (uint32_t f = 1; f < FX_RHI_FORMAT_COUNT; f++) {
         if (!formats[f]) continue;
@@ -391,6 +392,13 @@ static const fx_rhi_backend_vtable vtable = {
     .native_format = native_format,
     .texture_native = texture_native,
     .wrap_texture = fx_rhi__vk_wrap_texture,
+#if FX_PLATFORM_WINDOWS
+    .open_shared_texture = fx_rhi__vk_open_shared_texture,
+    .open_shared_fence = fx_rhi__vk_open_shared_fence,
+    .destroy_shared_fence = fx_rhi__vk_destroy_shared_fence,
+    .signal_shared_fence = fx_rhi__vk_signal_shared_fence,
+    .shared_fence_value = fx_rhi__vk_shared_fence_value,
+#endif
     .flush = flush,
 };
 
@@ -475,6 +483,7 @@ typedef struct vkr_candidate {
     uint32_t family, compute_family, compute_index;
     uint64_t luid; /* 0 where the driver has none valid */
     bool needs_extension, swapchain, portability, mesh, rays, subgroup_extension, memory_requirements2, dedicated, budget;
+    bool shared; /* Windows' handles to memory and semaphores */
 } vkr_candidate;
 
 /* Dynamic rendering, a queue that draws and dispatches: Vulkan 1.3, or 1.2
@@ -499,6 +508,8 @@ static bool usable(vkr_device *d, VkPhysicalDevice pd, vkr_candidate *out) {
     out->subgroup_extension = out->needs_extension && fx_vk_has_extension(have, count, VK_EXT_SUBGROUP_SIZE_CONTROL_EXTENSION_NAME);
     out->memory_requirements2 = fx_vk_has_extension(have, count, VK_KHR_GET_MEMORY_REQUIREMENTS_2_EXTENSION_NAME);
     out->dedicated = fx_vk_has_extension(have, count, VK_KHR_DEDICATED_ALLOCATION_EXTENSION_NAME);
+    out->shared = FX_PLATFORM_WINDOWS && fx_vk_has_extension(have, count, "VK_KHR_external_memory_win32") &&
+                  fx_vk_has_extension(have, count, "VK_KHR_external_semaphore_win32");
     out->budget = d->in.getPhysicalDeviceMemoryProperties2 && fx_vk_has_extension(have, count, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
     free(have);
     if (d->in.getPhysicalDeviceProperties2) {
@@ -653,7 +664,7 @@ static void choose_features(vkr_device *d, const vkr_candidate *c, vkr_enabled *
 static fx_rhi_result make_device(vkr_device *d, const vkr_candidate *c, vkr_enabled *on, const fx_rhi_vulkan_hooks *hooks) {
     d->physical = c->physical, d->properties = c->properties, d->family = c->family, d->luid = c->luid;
     choose_features(d, c, on);
-    const char *extensions[9];
+    const char *extensions[11];
     uint32_t n = 0;
     if (c->swapchain) extensions[n++] = VK_KHR_SWAPCHAIN_EXTENSION_NAME;
     if (c->needs_extension) extensions[n++] = VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME;
@@ -665,6 +676,8 @@ static fx_rhi_result make_device(vkr_device *d, const vkr_candidate *c, vkr_enab
     /* Core since Vulkan 1.1, and turned on by their old names too, which the upscaler looks their commands up by. */
     if (c->memory_requirements2) extensions[n++] = VK_KHR_GET_MEMORY_REQUIREMENTS_2_EXTENSION_NAME;
     if (c->dedicated) extensions[n++] = VK_KHR_DEDICATED_ALLOCATION_EXTENSION_NAME;
+    bool shared = c->shared && on->v12.timelineSemaphore;
+    if (shared) extensions[n++] = "VK_KHR_external_memory_win32", extensions[n++] = "VK_KHR_external_semaphore_win32";
     /* The compute queue is waited on through timelines: none without them. */
     bool beside = c->compute_family != UINT32_MAX && on->v12.timelineSemaphore, shares = beside && c->compute_family == c->family;
     static const float priorities[2] = {1, 1};
@@ -689,6 +702,9 @@ static fx_rhi_result make_device(vkr_device *d, const vkr_candidate *c, vkr_enab
         .waitSemaphores = VKR_COMMAND(vkWaitSemaphores),
         .getSemaphoreCounterValue = VKR_COMMAND(vkGetSemaphoreCounterValue),
     };
+#if FX_PLATFORM_WINDOWS
+    d->opens_shared = shared && fx_rhi__vk_opens_shared(d);
+#endif
     if (!d->more.drawIndirectCount || !d->more.drawIndexedIndirectCount) on->v12.drawIndirectCount = VK_FALSE;
     if (beside && d->more.waitSemaphores && d->more.getSemaphoreCounterValue) {
         d->compute.family = c->compute_family;

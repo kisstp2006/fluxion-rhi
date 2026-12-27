@@ -33,6 +33,9 @@ public readonly record struct Fence(ulong Bits) { public bool IsNone => Bits == 
 /// <summary>A buffer's bytes on their way back to the CPU, from <see cref="Device.ReadBufferLater"/>.</summary>
 public readonly record struct Readback(ulong Bits) { public bool IsNone => Bits == 0; }
 
+/// <summary>A number that grows, which two programs see: <see cref="Device.CreateSharedFence()"/>.</summary>
+public readonly record struct SharedFence(ulong Bits) { public bool IsNone => Bits == 0; }
+
 public record struct Color4(float R, float G, float B, float A)
 {
     public static readonly Color4 Black = new(0, 0, 0, 1);
@@ -554,6 +557,11 @@ public enum Features : uint
     RayQueries = 65536,
     /// <summary><see cref="PassDesc.ShadingRate"/>: Direct3D 12 with variable shading rate tier 2.</summary>
     ShadingRate = 131072,
+    /// <summary><see cref="Device.OpenShared"/> and <see cref="Device.OpenSharedFence"/>: Direct3D 11.4 and 12, and Vulkan where
+    /// the driver takes Direct3D 12's, all on Windows.</summary>
+    OpensShared = 262144,
+    /// <summary><see cref="Device.CreateShared"/> and <see cref="Device.CreateSharedFence()"/>: Direct3D 12.</summary>
+    MakesShared = 524288,
 }
 
 [InlineArray((int)Format.Count)] public struct FormatSupports { private FormatSupport first; }

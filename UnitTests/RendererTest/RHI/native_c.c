@@ -231,6 +231,44 @@ static void nothing_wraps_an_outside_image(void) {
     fx_rhi_device_close(device);
 }
 
+/* A picture to share is refused for what no two programs could share, then,
+ * on the device that draws nothing, for its making none. */
+static void nothing_is_shared(void) {
+    fx_rhi_device *device = nothing();
+    static const uint8_t bytes[256];
+    fx_rhi_texture_desc desc = {.width = 8, .height = 8, .format = FX_RHI_RGBA8_UNORM};
+    fx_rhi_texture t = {1};
+    fx_rhi_shared_fence fence = {1};
+    uintptr_t handle = 1;
+    FX_CHECK(fx_rhi_create_shared_texture(device, &desc, &t, &handle) == FX_RHI_UNSUPPORTED && !t.bits && !handle);
+    FX_CHECK(fx_rhi_open_shared_texture(device, 1, &desc, &t) == FX_RHI_UNSUPPORTED && !t.bits);
+    FX_CHECK(fx_rhi_open_shared_texture(device, 0, &desc, &t) == FX_RHI_INVALID_ARGUMENT && says(device, "open_shared_texture: no handle"));
+    handle = 1;
+    FX_CHECK(fx_rhi_create_shared_fence(device, &fence, &handle) == FX_RHI_UNSUPPORTED && !fence.bits && !handle);
+    FX_CHECK(fx_rhi_open_shared_fence(device, 1, &fence) == FX_RHI_UNSUPPORTED);
+    FX_CHECK(fx_rhi_open_shared_fence(device, 0, &fence) == FX_RHI_INVALID_ARGUMENT && says(device, "open_shared_fence: no handle"));
+    FX_CHECK(fx_rhi_signal_shared_fence(device, fence, 1) == FX_RHI_INVALID_ARGUMENT && says(device, "no such fence"));
+    FX_CHECK(fx_rhi_shared_fence_value(device, fence) == 0);
+    fx_rhi_destroy_shared_fence(device, fence);
+    const struct { fx_rhi_texture_desc desc; const char *why; } wrong[] = {
+        {{.width = 8, .height = 8, .format = FX_RHI_RGBA8_UNORM, .data = bytes, .data_size = sizeof bytes}, "takes no data"},
+        {{.width = 8, .height = 8, .format = FX_RHI_RGBA8_UNORM, .dimension = FX_RHI_D2_ARRAY, .depth_or_layers = 2}, "is D2"},
+        {{.width = 8, .height = 8, .format = FX_RHI_RGBA8_UNORM, .mip_levels = 2}, "one mip level"},
+        {{.width = 8, .height = 8, .format = FX_RHI_RGBA8_UNORM, .mip_levels = FX_RHI_FULL_MIPS}, "one mip level"},
+        {{.width = 8, .height = 8, .format = FX_RHI_RGBA8_UNORM, .samples = 4, .usage = FX_RHI_USAGE_RENDER_TARGET}, "not multisampled"},
+        {{.width = 8, .height = 8, .format = FX_RHI_RGBA8_UNORM, .usage = FX_RHI_USAGE_STORAGE}, "drawn into and sampled only"},
+        {{.width = 8, .height = 8, .format = FX_RHI_DEPTH32_FLOAT}, "of colours"},
+        {{.width = 8, .height = 8, .format = FX_RHI_BC1_RGBA_UNORM, .usage = FX_RHI_USAGE_SAMPLED}, "not compressed"},
+        {{.height = 8, .format = FX_RHI_RGBA8_UNORM}, "create_shared_texture: a texture with no area"},
+    };
+    for (size_t i = 0; i < sizeof wrong / sizeof *wrong; i++) {
+        bool refused = fx_rhi_create_shared_texture(device, &wrong[i].desc, &t, &handle) == FX_RHI_INVALID_ARGUMENT && says(device, wrong[i].why);
+        if (!refused) fprintf(stderr, "shared picture %zu: %s\n", i, fx_rhi_device_diagnostics(device));
+        FX_CHECK(refused);
+    }
+    fx_rhi_device_close(device);
+}
+
 /* The device that draws nothing hands its work over as it is submitted: a
  * flush is OK with nothing submitted, and after a frame, and the next frame
  * goes through. */
@@ -1179,6 +1217,7 @@ int main(void) {
     keeps_its_books();
     a_luid_needs_cards();
     nothing_wraps_an_outside_image();
+    nothing_is_shared();
     a_flush_is_ok_where_work_goes_at_once();
     creation_refuses_what_no_backend_could_do();
     a_surface_keeps_its_present_mode();

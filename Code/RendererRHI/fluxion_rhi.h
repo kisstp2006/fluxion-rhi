@@ -76,7 +76,7 @@
 extern "C" {
 #endif
 
-#define FX_RHI_ABI_VERSION 7
+#define FX_RHI_ABI_VERSION 8
 #define FX_RHI_MAX_COLOR_ATTACHMENTS 8
 #define FX_RHI_MAX_VERTEX_BUFFERS 32
 #define FX_RHI_MAX_TEXTURE_SLOTS 16
@@ -135,6 +135,7 @@ FX_RHI_HANDLE(ray_scene);
 typedef struct fx_rhi_fence { uint64_t bits; } fx_rhi_fence;
 /* A buffer's bytes on their way back to the CPU. */
 typedef struct fx_rhi_readback { uint64_t bits; } fx_rhi_readback;
+typedef struct fx_rhi_shared_fence { uint64_t bits; } fx_rhi_shared_fence;
 
 typedef struct fx_rhi_device fx_rhi_device;
 
@@ -771,6 +772,11 @@ enum {
     /* fx_rhi_pass_desc.shading_rate: Direct3D 12 with variable shading rate
      * tier 2. */
     FX_RHI_FEATURE_SHADING_RATE = 131072,
+    /* Pictures and fences another program shares are opened
+     * (fx_rhi_open_shared_texture, fx_rhi_open_shared_fence), and made
+     * (fx_rhi_create_shared_texture, fx_rhi_create_shared_fence). */
+    FX_RHI_FEATURE_OPENS_SHARED = 262144,
+    FX_RHI_FEATURE_MAKES_SHARED = 524288,
 };
 
 typedef struct fx_rhi_caps {
@@ -933,6 +939,47 @@ typedef struct fx_rhi_outside_texture_desc {
  * wrap_texture's name; UNSUPPORTED on NONE, GL, GLES and WebGL, which have no
  * images. */
 FX_RHI_API fx_rhi_result fx_rhi_wrap_texture(fx_rhi_device *device, const fx_rhi_outside_texture_desc *desc, fx_rhi_texture *out);
+
+/* A picture that two programs on one card share, on Windows: one draws into
+ * it, the other shows it, and nothing is copied. It is made on Direct3D 12
+ * and opened on Direct3D 11, 12 and Vulkan, by a device on the same card
+ * (fx_rhi_device_desc.adapter_luid). handle is a Windows handle without a
+ * name, good in the program that made it: it is given to another by
+ * DuplicateHandle, and each program closes its own, which it may do as soon as
+ * the picture is opened; the picture lives until both have destroyed it.
+ *
+ * It is D2, one level, one sample, in a colour format that is not compressed,
+ * without data and drawn into, sampled or both (usage zero is both). Both
+ * programs say the same width, height and format. Beyond that it is a texture
+ * as any other, back at rest after every submit as an outside one is. Nothing
+ * keeps the two programs off it at once: that is what a shared fence is for.
+ * Opening it may lose what it held, so it is opened before it is drawn into.
+ *
+ * Refused as fx_rhi_create_texture refuses the description, under the call's
+ * own name, and with INVALID_ARGUMENT for one that is not such a picture, for
+ * no handle, and for a picture of another shape (which Vulkan cannot tell);
+ * UNSUPPORTED without FX_RHI_FEATURE_MAKES_SHARED or
+ * FX_RHI_FEATURE_OPENS_SHARED; FAILED where the driver does not take the
+ * handle, as when it is of another card. */
+FX_RHI_API fx_rhi_result fx_rhi_create_shared_texture(fx_rhi_device *device, const fx_rhi_texture_desc *desc, fx_rhi_texture *out, uintptr_t *handle);
+FX_RHI_API fx_rhi_result fx_rhi_open_shared_texture(fx_rhi_device *device, uintptr_t handle, const fx_rhi_texture_desc *desc, fx_rhi_texture *out);
+
+/* A number that grows, which two programs see: one signals a value behind the
+ * work it has submitted, the other asks how far that is. It starts at zero.
+ * With handle NULL it is one device's alone and has no handle.
+ *
+ * Signalling hands everything submitted so far to the queue; the value is
+ * there once the card has done it. A value is larger than the last this
+ * device signalled (INVALID_ARGUMENT); DEVICE_LOST where this device has
+ * stopped. Asking never waits, so a program that hangs holds up nobody. It
+ * answers UINT64_MAX once either program's device has stopped, whose work is
+ * then not done, whatever it said, and zero for a fence that is none.
+ * Destroying one waits for the last value this device signalled. */
+FX_RHI_API fx_rhi_result fx_rhi_create_shared_fence(fx_rhi_device *device, fx_rhi_shared_fence *out, uintptr_t *handle);
+FX_RHI_API fx_rhi_result fx_rhi_open_shared_fence(fx_rhi_device *device, uintptr_t handle, fx_rhi_shared_fence *out);
+FX_RHI_API void fx_rhi_destroy_shared_fence(fx_rhi_device *device, fx_rhi_shared_fence fence);
+FX_RHI_API fx_rhi_result fx_rhi_signal_shared_fence(fx_rhi_device *device, fx_rhi_shared_fence fence, uint64_t value);
+FX_RHI_API uint64_t fx_rhi_shared_fence_value(fx_rhi_device *device, fx_rhi_shared_fence fence);
 
 FX_RHI_API fx_rhi_result fx_rhi_create_sampler(fx_rhi_device *device, const fx_rhi_sampler_desc *desc, fx_rhi_sampler *out);
 FX_RHI_API void fx_rhi_destroy_sampler(fx_rhi_device *device, fx_rhi_sampler sampler);

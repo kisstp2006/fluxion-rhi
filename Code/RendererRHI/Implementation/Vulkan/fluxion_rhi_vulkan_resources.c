@@ -260,7 +260,7 @@ void fx_rhi__vk_free_texture(vkr_device *d, vkr_texture *t) {
     free(t->storage_views);
     if (t->read_view != t->view) d->vk.destroyImageView(d->device, t->read_view, NULL);
     if (t->view) d->vk.destroyImageView(d->device, t->view, NULL);
-    if (t->image && !t->outside) d->vk.destroyImage(d->device, t->image, NULL);
+    if (t->image && (!t->outside || t->opened)) d->vk.destroyImage(d->device, t->image, NULL);
     if (t->memory) d->vk.freeMemory(d->device, t->memory, NULL);
     free(t->targets);
     free(t);
@@ -440,8 +440,13 @@ fx_rhi_result fx_rhi__vk_create_texture(void *impl, const fx_rhi_texture_desc *d
 fx_rhi_result fx_rhi__vk_wrap_texture(void *impl, const fx_rhi_outside_texture_desc *desc, void **native) {
     static const VkImageLayout rests[] = {VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
                                           VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-    vkr_device *d = impl;
-    const fx_rhi_texture_desc *shape = &desc->texture;
+    vkr_texture *t = NULL;
+    fx_rhi_result r = fx_rhi__vk_adopt(impl, (VkImage)desc->image, &desc->texture, rests[desc->state], &t);
+    *native = t;
+    return r;
+}
+
+fx_rhi_result fx_rhi__vk_adopt(vkr_device *d, VkImage image, const fx_rhi_texture_desc *shape, VkImageLayout rest, vkr_texture **out) {
     VkFormat format = fx_rhi__vk_format(shape->format);
     if (!format) return FX_RHI_UNSUPPORTED;
     if (d->outside_count == d->outside_capacity) {
@@ -455,9 +460,9 @@ fx_rhi_result fx_rhi__vk_wrap_texture(void *impl, const fx_rhi_outside_texture_d
     vkr_texture *t = calloc(1, sizeof *t);
     if (!t) return FX_RHI_OUT_OF_MEMORY;
     *t = (vkr_texture){
-        .image = (VkImage)desc->image, .dimension = shape->dimension, .width = shape->width, .height = shape->height, .depth = 1,
+        .image = image, .dimension = shape->dimension, .width = shape->width, .height = shape->height, .depth = 1,
         .layers = shape->depth_or_layers, .mip_levels = 1, .samples = shape->samples, .format = shape->format, .vk_format = format,
-        .aspect = aspect_of(shape->format), .is_depth = depth, .outside = true, .rest = rests[desc->state], .layout = rests[desc->state],
+        .aspect = aspect_of(shape->format), .is_depth = depth, .outside = true, .rest = rest, .layout = rest,
     };
     if ((shape->usage & FX_RHI_USAGE_STORAGE) && !(t->storage_views = calloc(1, sizeof *t->storage_views))) {
         free(t);
@@ -476,7 +481,7 @@ fx_rhi_result fx_rhi__vk_wrap_texture(void *impl, const fx_rhi_outside_texture_d
         return r;
     }
     d->outside[d->outside_count++] = t;
-    *native = t;
+    *out = t;
     return FX_RHI_OK;
 }
 

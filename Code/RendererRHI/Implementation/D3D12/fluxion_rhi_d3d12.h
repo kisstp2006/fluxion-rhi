@@ -527,6 +527,15 @@ fx_rhi_result fx_rhi__d3d12_allocate_texture(void *impl, const fx_rhi_texture_de
 fx_rhi_result fx_rhi__d3d12_settle_texture(void *impl, void *native, const fx_rhi_texture_desc *desc);
 void fx_rhi__d3d12_destroy_texture(void *impl, void *native);
 fx_rhi_result fx_rhi__d3d12_wrap_texture(void *impl, const fx_rhi_outside_texture_desc *desc, void **native);
+/* A texture over an image the device did not make alone, which waits in rest between submits. */
+fx_rhi_result fx_rhi__d3d12_adopt(d3d12_device *d, ID3D12Resource *resource, const fx_rhi_texture_desc *shape, D3D12_RESOURCE_STATES rest, void **native);
+fx_rhi_result fx_rhi__d3d12_create_shared_texture(void *impl, const fx_rhi_texture_desc *desc, void **native, uintptr_t *handle);
+fx_rhi_result fx_rhi__d3d12_open_shared_texture(void *impl, uintptr_t handle, const fx_rhi_texture_desc *desc, void **native);
+fx_rhi_result fx_rhi__d3d12_create_shared_fence(void *impl, void **native, uintptr_t *handle);
+fx_rhi_result fx_rhi__d3d12_open_shared_fence(void *impl, uintptr_t handle, void **native);
+void fx_rhi__d3d12_destroy_shared_fence(void *impl, void *native);
+fx_rhi_result fx_rhi__d3d12_signal_shared_fence(void *impl, void *native, uint64_t value);
+uint64_t fx_rhi__d3d12_shared_fence_value(void *impl, void *native);
 fx_rhi_result fx_rhi__d3d12_write_texture(void *impl, void *native, const fx_rhi_texture_entry *entry, const fx_rhi_texture_region *region,
                                           const void *bytes, size_t row_pitch, size_t slice_pitch);
 fx_rhi_result fx_rhi__d3d12_read_texture(void *impl, void *native, const fx_rhi_texture_entry *entry, fx_rhi_subresource sub, void *out);

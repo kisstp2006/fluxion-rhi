@@ -273,6 +273,43 @@ wrapper of an outside image is destroyed. So an integration calls
 `fx_rhi_flush` before it releases a swapchain image to the runtime. On
 Direct3D 11 it flushes the context.
 
+## Sharing pictures with another program
+
+Two programs on one card can share a picture on Windows: one draws into it and
+the other shows it, and nothing is copied. An editor shows a game in its own
+window so, and a game that hangs or is ended takes nothing of the editor with
+it. The picture is made on Direct3D 12 and opened on Direct3D 11, 12 or Vulkan.
+
+| Call | What it does |
+| --- | --- |
+| `fx_rhi_create_shared_texture` | A picture to share and a Windows handle to it: D2, one level, not multisampled, in a colour format, without data. |
+| `fx_rhi_open_shared_texture` | The same picture in the other program, by a handle good there; both say its width, height and format. |
+| `fx_rhi_create_shared_fence`, `fx_rhi_open_shared_fence` | A number both see that only grows. Without a handle it is one device's own. |
+| `fx_rhi_signal_shared_fence` | The number to reach once the card has done everything submitted so far. |
+| `fx_rhi_shared_fence_value` | How far it is, never waiting. |
+
+```c
+/* the program that shows */
+fx_rhi_create_shared_texture(device, &shape, &picture, &picture_handle);
+fx_rhi_create_shared_fence(device, &drawn, &drawn_handle);
+/* DuplicateHandle gives both to the other program, opened on the same card
+ * (fx_rhi_device_desc.adapter_luid); each program closes its own with CloseHandle */
+
+/* the program that draws, after the frame's submit */
+fx_rhi_signal_shared_fence(device, drawn, ++frame);
+
+/* the program that shows, each frame */
+uint64_t reached = fx_rhi_shared_fence_value(device, drawn);
+```
+
+Nothing but the fence keeps the two off the picture at once, so one shares a
+few pictures and goes round them: the drawing program takes one that is free,
+the showing one shows the newest whose value is reached, and gives the one
+before back once a fence of its own says that its last frame with it is done.
+Then nobody waits for anybody. Once the device of either has stopped, the
+number is `UINT64_MAX`: what was still to be drawn is then not drawn.
+
+## The shader contract
 ## The shader contract
 
 There is no cross-compiler here. A shader is source in each backend's own
@@ -404,6 +441,8 @@ least power where there are two.
 | `RAY_STRUCTURES`: ray meshes and scenes built, refitted and compacted | No | From ray tracing tier 1.0 | With `VK_KHR_acceleration_structure`, `VK_KHR_deferred_host_operations` and `bufferDeviceAddress` |
 | `RAY_QUERIES`: rays traced from compute and fragment shaders | No | From ray tracing tier 1.1, with shader model 6.5 | No: binding a scene takes `VK_KHR_ray_query`, and no card this was tested on has it |
 | `SHADING_RATE`: a picture sets a pass's rates | No | With variable shading rate tier 2 | No: Fluxion Vulkan has no `vkGetPhysicalDeviceFragmentShadingRatesKHR` to ask which rates there are |
+| `OPENS_SHARED`: pictures and fences another program shares | With Direct3D 11.4, on Windows since 2017 | Yes | With `VK_KHR_external_memory_win32` and `VK_KHR_external_semaphore_win32`, where the driver takes Direct3D 12's |
+| `MAKES_SHARED`: and made for it | No | Yes | No |
 
 On Direct3D 12 each ray mesh and scene is a resource of its own, which takes
 whole 64 KiB pages of the card's memory whatever its `bytes` say: a mesh of a

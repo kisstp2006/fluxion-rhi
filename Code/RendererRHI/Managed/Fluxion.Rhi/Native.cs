@@ -82,6 +82,13 @@ internal static unsafe class Native
     [DllImport(Lib, ExactSpelling = true)] internal static extern long fx_rhi_native_format(void* device, Format format);
     [DllImport(Lib, ExactSpelling = true)] internal static extern nint fx_rhi_texture_native(void* device, Texture texture);
     [DllImport(Lib, ExactSpelling = true)] internal static extern Result fx_rhi_wrap_texture(void* device, OutsideTextureDesc* desc, Texture* out_);
+    [DllImport(Lib, ExactSpelling = true)] internal static extern Result fx_rhi_create_shared_texture(void* device, TextureDesc* desc, Texture* out_, nint* handle);
+    [DllImport(Lib, ExactSpelling = true)] internal static extern Result fx_rhi_open_shared_texture(void* device, nint handle, TextureDesc* desc, Texture* out_);
+    [DllImport(Lib, ExactSpelling = true)] internal static extern Result fx_rhi_create_shared_fence(void* device, SharedFence* out_, nint* handle);
+    [DllImport(Lib, ExactSpelling = true)] internal static extern Result fx_rhi_open_shared_fence(void* device, nint handle, SharedFence* out_);
+    [DllImport(Lib, ExactSpelling = true)] internal static extern void fx_rhi_destroy_shared_fence(void* device, SharedFence fence);
+    [DllImport(Lib, ExactSpelling = true)] internal static extern Result fx_rhi_signal_shared_fence(void* device, SharedFence fence, ulong value);
+    [DllImport(Lib, ExactSpelling = true)] internal static extern ulong fx_rhi_shared_fence_value(void* device, SharedFence fence);
 
     [DllImport(Lib, ExactSpelling = true)] internal static extern Result fx_rhi_create_buffer(void* device, BufferDesc* desc, GpuBuffer* out_);
     [DllImport(Lib, ExactSpelling = true)] internal static extern void fx_rhi_destroy_buffer(void* device, GpuBuffer buffer);

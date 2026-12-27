@@ -55,6 +55,7 @@ const d3d11_sources: []const []const u8 = &.{
     "D3D11/fluxion_rhi_d3d11_device.c",
     "D3D11/fluxion_rhi_d3d11_resources.c",
     "D3D11/fluxion_rhi_d3d11_shaders.c",
+    "D3D11/fluxion_rhi_d3d11_shared.c",
     "D3D11/fluxion_rhi_d3d11_surface.c",
     "D3D11/fluxion_rhi_d3d11_submit.c",
 };
@@ -67,6 +68,7 @@ const d3d12_sources: []const []const u8 = &.{
     "D3D12/fluxion_rhi_d3d12_rays.c",
     "D3D12/fluxion_rhi_d3d12_resources.c",
     "D3D12/fluxion_rhi_d3d12_shaders.c",
+    "D3D12/fluxion_rhi_d3d12_shared.c",
     "D3D12/fluxion_rhi_d3d12_surface.c",
     "D3D12/fluxion_rhi_d3d12_submit.c",
 };
@@ -78,6 +80,7 @@ const vulkan_sources: []const []const u8 = &.{
     "Vulkan/fluxion_rhi_vulkan_rays.c",
     "Vulkan/fluxion_rhi_vulkan_resources.c",
     "Vulkan/fluxion_rhi_vulkan_shaders.c",
+    "Vulkan/fluxion_rhi_vulkan_shared.c",
     "Vulkan/fluxion_rhi_vulkan_surface.c",
     "Vulkan/fluxion_rhi_vulkan_submit.c",
 };
