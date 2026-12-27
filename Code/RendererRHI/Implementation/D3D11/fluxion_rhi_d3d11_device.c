@@ -159,6 +159,11 @@ static bool native(void *impl, fx_rhi_native_device *out) {
     return true;
 }
 
+static bool memory_of(void *impl, fx_rhi_memory *out) {
+    d3d11_device *d = impl;
+    return fx_rhi_dxgi_memory(&d->dxgi, adapter_luid(d->device), out);
+}
+
 static int64_t native_format(void *impl, fx_rhi_format format) {
     (void)impl;
     const fx_rhi_d3d_format *named = fx_rhi_d3d_format_of(format);
@@ -235,6 +240,7 @@ static const fx_rhi_backend_vtable vtable = {
     .surface_size = fx_rhi__d3d11_surface_size,
     .present = fx_rhi__d3d11_present,
     .submit = fx_rhi__d3d11_submit,
+    .memory = memory_of,
     .timings = timings,
     .read_buffer = fx_rhi__d3d11_read_buffer,
     .read_later = fx_rhi__d3d11_read_later,

@@ -302,13 +302,21 @@ static bool timings(void *impl, fx_rhi_timings *out) {
     return found;
 }
 
-static bool native(void *impl, fx_rhi_native_device *out) {
-    d3d12_device *d = impl;
+static uint64_t adapter_luid(d3d12_device *d) {
     LUID luid;
     d->device->lpVtbl->GetAdapterLuid(d->device, &luid);
-    *out = (fx_rhi_native_device){.device = (uintptr_t)d->device, .queue = (uintptr_t)d->queue,
-                                  .adapter_luid = (uint64_t)(uint32_t)luid.HighPart << 32 | luid.LowPart};
+    return (uint64_t)(uint32_t)luid.HighPart << 32 | luid.LowPart;
+}
+
+static bool native(void *impl, fx_rhi_native_device *out) {
+    d3d12_device *d = impl;
+    *out = (fx_rhi_native_device){.device = (uintptr_t)d->device, .queue = (uintptr_t)d->queue, .adapter_luid = adapter_luid(d)};
     return true;
+}
+
+bool fx_rhi__d3d12_memory(void *impl, fx_rhi_memory *out) {
+    d3d12_device *d = impl;
+    return fx_rhi_dxgi_memory(&d->dxgi, adapter_luid(d), out);
 }
 
 static int64_t native_format(void *impl, fx_rhi_format format) {
@@ -358,6 +366,7 @@ static const fx_rhi_backend_vtable vtable = {
     .surface_size = fx_rhi__d3d12_surface_size,
     .present = fx_rhi__d3d12_present,
     .submit = fx_rhi__d3d12_submit,
+    .memory = fx_rhi__d3d12_memory,
     .timings = timings,
     .read_buffer = fx_rhi__d3d12_read_buffer,
     .create_compute_pipeline = fx_rhi__d3d12_create_compute_pipeline,

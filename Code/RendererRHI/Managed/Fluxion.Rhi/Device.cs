@@ -52,9 +52,10 @@ public sealed unsafe class Device : IDisposable
 
     private void* Live => handle != null ? handle : throw new ObjectDisposedException(nameof(Device));
 
-    private void Check(Result r)
+    /// <param name="making">What was being made, for the message to name it.</param>
+    private void Check(Result r, string? making = null)
     {
-        if (r != Result.Ok) throw new RhiException(r, Diagnostics);
+        if (r != Result.Ok) throw new RhiException(r, making is null ? Diagnostics : $"{Diagnostics} (making {making})");
     }
 
     public DeviceInfo Info { get; }
@@ -355,7 +356,7 @@ public sealed unsafe class Device : IDisposable
                 DepthFormat = setup.DepthFormat, Samples = setup.Samples, Label = arena.Add(setup.Label),
             };
             setup.ColorFormats.CopyTo(desc.ColorFormats);
-            Check(work == null ? Interop.fx_rhi_create_pipeline(Live, &desc, made) : Interop.fx_rhi_begin_pipeline(Live, &desc, work));
+            Check(work == null ? Interop.fx_rhi_create_pipeline(Live, &desc, made) : Interop.fx_rhi_begin_pipeline(Live, &desc, work), setup.Label);
         }
     }
 
@@ -365,7 +366,7 @@ public sealed unsafe class Device : IDisposable
         using var arena = new Utf8Arena();
         var desc = new ComputePipelineDescNative { Shader = shader, Label = arena.Add(label) };
         Pipeline out_;
-        Check(Interop.fx_rhi_create_compute_pipeline(Live, &desc, &out_));
+        Check(Interop.fx_rhi_create_compute_pipeline(Live, &desc, &out_), label);
         return out_;
     }
 

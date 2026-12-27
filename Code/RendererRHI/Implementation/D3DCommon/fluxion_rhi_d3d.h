@@ -37,6 +37,7 @@ static const GUID fx_rhi_iid_output6 = {0x068346e8, 0xaaec, 0x4b84, {0xad, 0xd7,
 typedef struct fx_rhi_dxgi {
     fx_d3d_dxgi lib;
     IDXGIFactory1 *factory;
+    IDXGIAdapter3 *card; /* the one the device runs on, once its memory was asked for */
     bool tearing; /* the system lets a frame go up without waiting */
 } fx_rhi_dxgi;
 
@@ -47,6 +48,8 @@ void fx_rhi_dxgi_close(fx_rhi_dxgi *dxgi);
 IDXGIAdapter1 *fx_rhi_dxgi_preferred(fx_rhi_dxgi *dxgi, fx_rhi_adapter adapter);
 /* The card whose LUID is luid (LowPart in the low 32 bits); NULL where none has it. */
 IDXGIAdapter1 *fx_rhi_dxgi_by_luid(fx_rhi_dxgi *dxgi, uint64_t luid);
+/* How full the card whose LUID is luid is, and what the system lets this program still take of it. */
+bool fx_rhi_dxgi_memory(fx_rhi_dxgi *dxgi, uint64_t luid, fx_rhi_memory *out);
 /* The card's name for the log line: adapter's, the first one's where NULL. */
 void fx_rhi_dxgi_name(fx_rhi_dxgi *dxgi, IDXGIAdapter1 *adapter, bool software, char out[128]);
 /* A swap chain's buffers: one on the screen, one waiting to be and one to draw

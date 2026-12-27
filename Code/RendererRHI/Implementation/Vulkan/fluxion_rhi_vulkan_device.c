@@ -318,6 +318,24 @@ static void close_device(void *impl) {
     free(d);
 }
 
+static bool memory_of(void *impl, fx_rhi_memory *out) {
+    vkr_device *d = impl;
+    memset(out, 0, sizeof *out);
+    if (!d->tells_memory) return false;
+    /* The largest of the card's own heaps: beside it there may be a small one that the processor reaches. */
+    uint32_t heap = d->memory.memoryHeapCount;
+    for (uint32_t i = 0; i < d->memory.memoryHeapCount; i++)
+        if ((d->memory.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) &&
+            (heap == d->memory.memoryHeapCount || d->memory.memoryHeaps[i].size > d->memory.memoryHeaps[heap].size)) heap = i;
+    if (heap == d->memory.memoryHeapCount) return false;
+    VkPhysicalDeviceMemoryBudgetPropertiesEXT now = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
+    VkPhysicalDeviceMemoryProperties2 asked = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2, .pNext = &now};
+    d->in.getPhysicalDeviceMemoryProperties2(d->physical, &asked);
+    out->total_kib = d->memory.memoryHeaps[heap].size / 1024;
+    out->available_kib = now.heapBudget[heap] > now.heapUsage[heap] ? (now.heapBudget[heap] - now.heapUsage[heap]) / 1024 : 0;
+    return true;
+}
+
 static const fx_rhi_backend_vtable vtable = {
     .close = close_device,
     .renderer = renderer,
@@ -366,6 +384,7 @@ static const fx_rhi_backend_vtable vtable = {
     .submit_to = fx_rhi__vk_submit_to,
     .fence_reached = fx_rhi__vk_fence_reached,
     .wait_fence = fx_rhi__vk_wait_fence,
+    .memory = memory_of,
     .timings = timings,
     .vulkan_instance = vulkan_instance,
     .native = native,
@@ -455,7 +474,7 @@ typedef struct vkr_candidate {
     VkPhysicalDeviceProperties properties;
     uint32_t family, compute_family, compute_index;
     uint64_t luid; /* 0 where the driver has none valid */
-    bool needs_extension, swapchain, portability, mesh, rays, subgroup_extension, memory_requirements2, dedicated;
+    bool needs_extension, swapchain, portability, mesh, rays, subgroup_extension, memory_requirements2, dedicated, budget;
 } vkr_candidate;
 
 /* Dynamic rendering, a queue that draws and dispatches: Vulkan 1.3, or 1.2
@@ -480,6 +499,7 @@ static bool usable(vkr_device *d, VkPhysicalDevice pd, vkr_candidate *out) {
     out->subgroup_extension = out->needs_extension && fx_vk_has_extension(have, count, VK_EXT_SUBGROUP_SIZE_CONTROL_EXTENSION_NAME);
     out->memory_requirements2 = fx_vk_has_extension(have, count, VK_KHR_GET_MEMORY_REQUIREMENTS_2_EXTENSION_NAME);
     out->dedicated = fx_vk_has_extension(have, count, VK_KHR_DEDICATED_ALLOCATION_EXTENSION_NAME);
+    out->budget = d->in.getPhysicalDeviceMemoryProperties2 && fx_vk_has_extension(have, count, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
     free(have);
     if (d->in.getPhysicalDeviceProperties2) {
         VkPhysicalDeviceIDProperties id = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES};
@@ -694,6 +714,7 @@ static fx_rhi_result make_device(vkr_device *d, const vkr_candidate *c, vkr_enab
     }
     fx_rhi__vk_open_rays(d);
     d->in.getPhysicalDeviceMemoryProperties(d->physical, &d->memory);
+    d->tells_memory = c->budget;
     d->unified = d->properties.deviceType != VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
     d->uniform_range = d->properties.limits.maxUniformBufferRange;
     memcpy(d->renderer, d->properties.deviceName, sizeof d->renderer);

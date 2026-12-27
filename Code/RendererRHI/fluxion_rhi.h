@@ -826,7 +826,8 @@ FX_RHI_API fx_rhi_backend fx_rhi_device_backend(const fx_rhi_device *device);
 FX_RHI_API fx_rhi_info fx_rhi_device_info(const fx_rhi_device *device);
 FX_RHI_API fx_rhi_clip fx_rhi_device_clip(const fx_rhi_device *device);
 FX_RHI_API const fx_rhi_caps *fx_rhi_device_caps(const fx_rhi_device *device);
-/* How full the card is, where the driver says; false where it does not. */
+/* How full the card is, where the driver says; false where it does not. What is available is
+ * what this program may still take: Direct3D and Vulkan leave the other programs theirs. */
 FX_RHI_API bool fx_rhi_device_memory(fx_rhi_device *device, fx_rhi_memory *out);
 /* The marks of the newest finished frame, never waiting; false if none. */
 FX_RHI_API bool fx_rhi_device_timings(fx_rhi_device *device, fx_rhi_timings *out);

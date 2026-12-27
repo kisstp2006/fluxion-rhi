@@ -95,6 +95,9 @@ const char *fx_rhi__d3d12_fault(void *impl) {
     HRESULT reason = ID3D12Device_GetDeviceRemovedReason(d->device);
     if (d->fault[0] || SUCCEEDED(reason)) return d->fault;
     add(d, "the graphics card stopped: %s (0x%08lx)", reason_of(reason), (unsigned long)reason);
+    fx_rhi_memory left;
+    if (fx_rhi__d3d12_memory(d, &left))
+        add(d, "; %llu of its %llu MB were free for this program", (unsigned long long)left.available_kib / 1024, (unsigned long long)left.total_kib / 1024);
     ID3D12DeviceRemovedExtendedData1 *data = NULL;
     if (!d->debug || FAILED(ID3D12Device_QueryInterface(d->device, &iid_data1, (void **)&data))) return d->fault;
     D3D12_DRED_AUTO_BREADCRUMBS_OUTPUT1 commands;

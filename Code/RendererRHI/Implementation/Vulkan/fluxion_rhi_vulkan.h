@@ -346,6 +346,7 @@ typedef struct vkr_device {
     uint32_t family;
     uint32_t families[VKR_QUEUES], family_count; /* a buffer is shared by these where both queues use it */
     VkPhysicalDeviceMemoryProperties memory;
+    bool tells_memory; /* the driver says how much of each heap this program has and may have */
     VkPhysicalDeviceProperties properties;
     uint64_t luid;             /* the card's, where the driver says it is valid; else 0 */
     bool unified;              /* static geometry mapped where the card's memory is the CPU's */

@@ -553,6 +553,7 @@ void fx_rhi__d3d12_watch(d3d12_device *d);
 void fx_rhi__d3d12_name(d3d12_device *d, void *object, const char *label);
 void fx_rhi__d3d12_say(d3d12_device *d, const char *label);
 const char *fx_rhi__d3d12_fault(void *impl);
+bool fx_rhi__d3d12_memory(void *impl, fx_rhi_memory *out);
 fx_rhi_result fx_rhi__d3d12_create_surface(void *impl, const fx_rhi_surface_desc *desc, void **native);
 void fx_rhi__d3d12_destroy_surface(void *impl, void *native);
 fx_rhi_result fx_rhi__d3d12_resize_surface(void *impl, void *native, uint32_t width, uint32_t height);

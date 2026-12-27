@@ -22,6 +22,7 @@ fx_rhi_result fx_rhi_dxgi_open(fx_rhi_dxgi *dxgi, bool debug) {
 }
 
 void fx_rhi_dxgi_close(fx_rhi_dxgi *dxgi) {
+    fx_d3d_release(dxgi->card);
     fx_d3d_release(dxgi->factory);
     fx_d3d_dxgi_unload(&dxgi->lib);
 }
@@ -45,6 +46,26 @@ IDXGIAdapter1 *fx_rhi_dxgi_by_luid(fx_rhi_dxgi *dxgi, uint64_t luid) {
         fx_d3d_release(adapter);
     }
     return NULL;
+}
+
+bool fx_rhi_dxgi_memory(fx_rhi_dxgi *dxgi, uint64_t luid, fx_rhi_memory *out) {
+    static const GUID iid_adapter3 = {0x645967a4, 0x1392, 0x4310, {0xa7, 0x98, 0x80, 0x53, 0xce, 0x3e, 0x93, 0xfd}};
+    memset(out, 0, sizeof *out);
+    if (!dxgi->card) {
+        IDXGIAdapter1 *found = fx_rhi_dxgi_by_luid(dxgi, luid);
+        if (!found) return false;
+        if (FAILED(IDXGIAdapter1_QueryInterface(found, &iid_adapter3, (void **)&dxgi->card))) dxgi->card = NULL;
+        fx_d3d_release(found);
+        if (!dxgi->card) return false;
+    }
+    DXGI_ADAPTER_DESC card;
+    DXGI_QUERY_VIDEO_MEMORY_INFO now;
+    if (FAILED(IDXGIAdapter3_GetDesc(dxgi->card, &card)) ||
+        FAILED(IDXGIAdapter3_QueryVideoMemoryInfo(dxgi->card, 0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &now)) || !now.Budget) return false;
+    /* A card in the processor has next to none of its own and takes the machine's. */
+    out->total_kib = (card.DedicatedVideoMemory > now.Budget ? card.DedicatedVideoMemory : now.Budget) / 1024;
+    out->available_kib = now.Budget > now.CurrentUsage ? (now.Budget - now.CurrentUsage) / 1024 : 0;
+    return true;
 }
 
 void fx_rhi_dxgi_name(fx_rhi_dxgi *dxgi, IDXGIAdapter1 *adapter, bool software, char out[128]) {

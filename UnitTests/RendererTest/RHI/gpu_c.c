@@ -1373,6 +1373,22 @@ static void vulkan_through_hooks(void) {
     printf("gpu: vulkan through hooks on card %llx\n", (unsigned long long)log.physical_device);
 }
 
+/* How full the card is, and that a large texture of this program's leaves less of it. */
+static void the_card_says_how_full_it_is(fx_rhi_device *device) {
+    enum { LARGE_SIDE = 4096, LARGE_KIB = LARGE_SIDE * LARGE_SIDE / 1024 * 8 };
+    fx_rhi_memory before, with;
+    FX_REQUIRE(fx_rhi_device_memory(device, &before));
+    FX_CHECK(before.total_kib > 64 * 1024 && before.available_kib > 0 && before.available_kib <= before.total_kib);
+    fx_rhi_texture_desc shape = {.format = FX_RHI_RGBA16_FLOAT, .width = LARGE_SIDE, .height = LARGE_SIDE, .usage = FX_RHI_USAGE_RENDER_TARGET};
+    fx_rhi_texture large = made(device, &shape);
+    FX_CHECK(cleared(device, large, 1, 0, 0) && fx_rhi_flush(device) == FX_RHI_OK);
+    FX_REQUIRE(fx_rhi_device_memory(device, &with));
+    printf("gpu: %llu of %llu MB are free, %llu with a texture of %d MB\n", (unsigned long long)before.available_kib / 1024,
+           (unsigned long long)before.total_kib / 1024, (unsigned long long)with.available_kib / 1024, LARGE_KIB / 1024);
+    FX_CHECK(with.available_kib + LARGE_KIB / 2 < before.available_kib);
+    fx_rhi_destroy_texture(device, large);
+}
+
 static void on(fx_rhi_backend backend, const fx_rhi_gl_hooks *gl, bool software) {
     fx_rhi_device_desc desc = {.backend = backend, .gl = gl, .debug = true, .software = software};
     fx_rhi_device *device;
@@ -1401,6 +1417,7 @@ static void on(fx_rhi_backend backend, const fx_rhi_gl_hooks *gl, bool software)
         an_outside_target_is_never_sampled(device);
         if (backend != FX_RHI_VULKAN) a_wrong_shape_is_refused(device);
         flushing_hands_the_work_over(device);
+        if (!software) the_card_says_how_full_it_is(device);
     }
     if (backend == FX_RHI_VULKAN) {
         destroying_a_wrapper_hands_the_work_over(device);
