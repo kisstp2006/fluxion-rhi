@@ -24,9 +24,10 @@ uint32_t fx_rhi_timing_oldest_first(const fx_rhi_timing_ring *ring, uint32_t int
     return n;
 }
 
-void fx_rhi_timings_of_ticks(fx_rhi_timings *out, const uint64_t ticks[FX_RHI_MAX_TIMESTAMPS], uint32_t kept, double ns_per_tick) {
+void fx_rhi_timings_of_ticks(fx_rhi_timings *out, const uint64_t ticks[FX_RHI_MAX_TIMESTAMPS], uint32_t kept, double ns_per_tick, uint32_t frames_since) {
     memset(out, 0, sizeof *out);
     out->kept = kept;
+    out->frames_since = frames_since;
     uint64_t first = UINT64_MAX;
     for (uint32_t i = 0; i < FX_RHI_MAX_TIMESTAMPS; i++)
         if (kept >> i & 1 && ticks[i] < first) first = ticks[i];

@@ -220,13 +220,13 @@ static bool timings_of(void *impl, fx_rhi_timings *out) {
             gl->api.getQueryObjectuiv(stamps[i], TOKEN_QUERY_RESULT_AVAILABLE, &available);
             if (!available) return got;
         }
-        fx_rhi_timing_read(&gl->timing, set);
+        uint32_t since = fx_rhi_timing_read(&gl->timing, set);
         /* A clock that changed speed says nothing true about the frames on the way. */
         if (FX_RHI_GL_ES && gl_integer(gl, TOKEN_GPU_DISJOINT)) continue;
         uint64_t ticks[FX_RHI_MAX_TIMESTAMPS] = {0};
         for (uint32_t i = 0; i < FX_RHI_MAX_TIMESTAMPS; i++)
             if (kept >> i & 1) gl->extra.getQueryObjectui64v(stamps[i], TOKEN_QUERY_RESULT, &ticks[i]);
-        fx_rhi_timings_of_ticks(out, ticks, kept, 1);
+        fx_rhi_timings_of_ticks(out, ticks, kept, 1, since);
         got = true;
     }
     return got;

@@ -788,10 +788,13 @@ typedef struct fx_rhi_caps {
 typedef struct fx_rhi_memory { uint64_t total_kib, available_kib, evictions, evicted_kib; } fx_rhi_memory;
 
 /* When the GPU reached each mark of a finished frame, in nanoseconds from the
- * first; bit n of kept says mark n was reached. */
+ * first; bit n of kept says mark n was reached. The card answers a few frames
+ * late: frames_since is how many with marks came after this one until it was
+ * asked for, which says whose marks they are. */
 typedef struct fx_rhi_timings {
     uint64_t marks[FX_RHI_MAX_TIMESTAMPS];
     uint32_t kept;
+    uint32_t frames_since;
 } fx_rhi_timings;
 
 typedef struct fx_rhi_info {

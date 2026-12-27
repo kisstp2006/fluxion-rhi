@@ -208,9 +208,9 @@ static bool timings(void *impl, fx_rhi_timings *out) {
             done = ID3D11DeviceContext_GetData(ctx, q, &ticks[m], sizeof ticks[m], D3D11_ASYNC_GETDATA_DONOTFLUSH) == S_OK;
         }
         if (!done) break;
-        fx_rhi_timing_read(&d->timing, set);
+        uint32_t since = fx_rhi_timing_read(&d->timing, set);
         if (clock.Disjoint || !clock.Frequency) continue;
-        fx_rhi_timings_of_ticks(out, ticks, kept, 1e9 / (double)clock.Frequency);
+        fx_rhi_timings_of_ticks(out, ticks, kept, 1e9 / (double)clock.Frequency, since);
         found = true;
     }
     return found;

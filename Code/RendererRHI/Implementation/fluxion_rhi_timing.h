@@ -37,10 +37,15 @@ static inline uint32_t fx_rhi_timing_write(fx_rhi_timing_ring *ring, uint32_t ma
 uint32_t fx_rhi_timing_close(fx_rhi_timing_ring *ring);
 /* The sets closed and not read, oldest first: how many. */
 uint32_t fx_rhi_timing_oldest_first(const fx_rhi_timing_ring *ring, uint32_t into[FX_RHI_TIMING_SETS]);
-static inline void fx_rhi_timing_read(fx_rhi_timing_ring *ring, uint32_t set) { ring->waiting[set] = 0; }
+/* Set needs not be read again: how many were closed after it. */
+static inline uint32_t fx_rhi_timing_read(fx_rhi_timing_ring *ring, uint32_t set) {
+    uint32_t since = (uint32_t)(ring->closings - ring->waiting[set]);
+    ring->waiting[set] = 0;
+    return since;
+}
 static inline uint32_t fx_rhi_timing_base(uint32_t set) { return set * FX_RHI_MAX_TIMESTAMPS; }
 /* Ticks as nanoseconds from the earliest mark kept. */
-void fx_rhi_timings_of_ticks(fx_rhi_timings *out, const uint64_t ticks[FX_RHI_MAX_TIMESTAMPS], uint32_t kept, double ns_per_tick);
+void fx_rhi_timings_of_ticks(fx_rhi_timings *out, const uint64_t ticks[FX_RHI_MAX_TIMESTAMPS], uint32_t kept, double ns_per_tick, uint32_t frames_since);
 
 /* SHA-256, for the keys of cached shader binaries. */
 typedef struct fx_rhi_sha256 {

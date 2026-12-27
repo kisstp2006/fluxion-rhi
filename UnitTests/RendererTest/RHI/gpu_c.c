@@ -337,6 +337,31 @@ static void the_gpu_clock_marks(fx_rhi_device *device) {
     fx_rhi_destroy_texture(device, t);
 }
 
+/* Marks come a few frames late, and say which frame's they are: each frame here
+ * has a mark of its own beside the first. */
+static void the_gpu_clock_says_whose_marks(fx_rhi_device *device) {
+    if (!(fx_rhi_device_caps(device)->features & FX_RHI_FEATURE_TIMESTAMPS)) return;
+    enum { FRAMES = 24 };
+    fx_rhi_texture t = target(device, 1, 1);
+    fx_rhi_pass_desc pass = clear_to(t, 1, 0, 0);
+    uint32_t answers = 0;
+    for (uint32_t frame = 0; frame < FRAMES; frame++) {
+        fx_rhi_begin(device);
+        fx_rhi_cmd_timestamp(device, 0);
+        fx_rhi_cmd_begin_pass(device, &pass);
+        fx_rhi_cmd_end_pass(device);
+        fx_rhi_cmd_timestamp(device, 1 + frame);
+        FX_CHECK(fx_rhi_submit(device) == FX_RHI_OK);
+        if (frame == FRAMES - 1) read(device, t, 0); /* the last is waited for */
+        fx_rhi_timings timings;
+        if (!fx_rhi_device_timings(device, &timings)) continue;
+        answers++;
+        FX_CHECK(timings.frames_since <= frame && timings.kept == (1u | 1u << (1 + frame - timings.frames_since)));
+    }
+    FX_CHECK(answers > 0);
+    fx_rhi_destroy_texture(device, t);
+}
+
 #if defined(_WIN32)
 /* A shader cache in memory: what a second device finds is not compiled again. */
 typedef struct memory_cache {
@@ -1544,6 +1569,7 @@ static void on(fx_rhi_backend backend, const fx_rhi_gl_hooks *gl, bool software)
     a_multisampled_pass_resolves(device);
     a_chain_of_levels_is_made(device);
     the_gpu_clock_marks(device);
+    the_gpu_clock_says_whose_marks(device);
     if (has_native_handles(backend)) {
         the_device_names_its_handles(device, backend);
         formats_have_native_names(device, backend);

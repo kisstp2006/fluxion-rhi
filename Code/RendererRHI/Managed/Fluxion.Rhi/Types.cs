@@ -577,11 +577,13 @@ public struct MemoryInfo { public ulong TotalKib, AvailableKib, Evictions, Evict
 
 [InlineArray(Rhi.MaxTimestamps)] public struct TimestampMarks { private ulong first; }
 
-/// <summary>Nanoseconds from the first mark of a finished frame; bit n of Kept: mark n was reached.</summary>
+/// <summary>Nanoseconds from the first mark of a finished frame; bit n of Kept: mark n was reached. The card answers a few frames late:
+/// FramesSince is how many with marks came after this one until it was asked for.</summary>
 public struct Timings
 {
     public TimestampMarks Marks;
     public uint Kept;
+    public uint FramesSince;
 }
 
 #pragma warning disable CS0649 // filled by the core

@@ -621,11 +621,12 @@ struct Caps
 
 struct Memory { ulong total_kib, available_kib, evictions, evicted_kib; }
 
-<* Nanoseconds from the first mark of a finished frame; bit n of kept: mark n was reached. *>
+<* Nanoseconds from the first mark of a finished frame; bit n of kept: mark n was reached. frames_since: how many frames with marks came after it until it was asked for. *>
 struct Timings
 {
 	ulong[MAX_TIMESTAMPS] marks;
 	uint kept;
+	uint frames_since;
 }
 
 struct Info

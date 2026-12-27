@@ -296,8 +296,7 @@ static bool timings(void *impl, fx_rhi_timings *out) {
         uint64_t ticks[FX_RHI_MAX_TIMESTAMPS];
         memcpy(ticks, mapped + from, sizeof ticks);
         ID3D12Resource_Unmap(d->query_landing, 0, &none);
-        fx_rhi_timing_read(&d->timing, set);
-        fx_rhi_timings_of_ticks(out, ticks, d->timing.kept[set], d->ns_per_tick);
+        fx_rhi_timings_of_ticks(out, ticks, d->timing.kept[set], d->ns_per_tick, fx_rhi_timing_read(&d->timing, set));
         found = true;
     }
     return found;

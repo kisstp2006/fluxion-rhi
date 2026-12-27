@@ -217,8 +217,7 @@ static bool timings(void *impl, fx_rhi_timings *out) {
         for (uint32_t m = 0; m < FX_RHI_MAX_TIMESTAMPS; m++)
             if (kept >> m & 1) done &= pairs[m][1] != 0, ticks[m] = pairs[m][0];
         if (!done) break;
-        fx_rhi_timing_read(&d->timing, set);
-        fx_rhi_timings_of_ticks(out, ticks, kept, d->ns_per_tick);
+        fx_rhi_timings_of_ticks(out, ticks, kept, d->ns_per_tick, fx_rhi_timing_read(&d->timing, set));
         found = true;
     }
     return found;
