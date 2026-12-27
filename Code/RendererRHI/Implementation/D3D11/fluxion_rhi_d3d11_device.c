@@ -165,6 +165,14 @@ static bool memory_of(void *impl, fx_rhi_memory *out) {
     return fx_rhi_dxgi_memory(&d->dxgi, adapter_luid(d->device), out);
 }
 
+static const char *fault(void *impl) {
+    d3d11_device *d = impl;
+    HRESULT reason = ID3D11Device_GetDeviceRemovedReason(d->device);
+    fx_rhi_memory left;
+    if (!d->fault[0] && FAILED(reason)) fx_rhi_d3d_tell_stopped(reason, memory_of(d, &left) ? &left : NULL, d->fault, sizeof d->fault);
+    return d->fault;
+}
+
 static int64_t native_format(void *impl, fx_rhi_format format) {
     (void)impl;
     const fx_rhi_d3d_format *named = fx_rhi_d3d_format_of(format);
@@ -242,6 +250,7 @@ static const fx_rhi_backend_vtable vtable = {
     .present = fx_rhi__d3d11_present,
     .submit = fx_rhi__d3d11_submit,
     .memory = memory_of,
+    .fault = fault,
     .timings = timings,
     .read_buffer = fx_rhi__d3d11_read_buffer,
     .read_later = fx_rhi__d3d11_read_later,

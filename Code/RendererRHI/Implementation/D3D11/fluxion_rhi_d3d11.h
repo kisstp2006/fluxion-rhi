@@ -152,6 +152,7 @@ typedef struct d3d11_device {
     uint32_t uav_slots; /* 8 at 11.0; 11.1 has room for storage textures too */
     bool debug;
     char renderer[128];
+    char fault[256]; /* what was told of a card that stopped; "" while it goes */
     d3d11_probe probes[FX_RHI_FORMAT_COUNT];
     fx_rhi_caps caps;
 

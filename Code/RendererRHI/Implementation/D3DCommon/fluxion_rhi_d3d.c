@@ -114,6 +114,23 @@ fx_rhi_result fx_rhi_dxgi_present(IDXGISwapChain1 *chain, uint32_t flags, fx_rhi
     return hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET ? FX_RHI_DEVICE_LOST : FX_RHI_FAILED;
 }
 
+static const char *reason_of(HRESULT hr) {
+    switch (hr) {
+    case DXGI_ERROR_DEVICE_HUNG: return "it could not do what it was told, or took too long";
+    case DXGI_ERROR_DEVICE_REMOVED: return "it was taken out, or its driver was made anew";
+    case DXGI_ERROR_DEVICE_RESET: return "a command was wrong";
+    case DXGI_ERROR_DRIVER_INTERNAL_ERROR: return "its driver had an error of its own";
+    case DXGI_ERROR_INVALID_CALL: return "it was called in a wrong way";
+    default: return "for a reason not known here";
+    }
+}
+
+void fx_rhi_d3d_tell_stopped(HRESULT reason, const fx_rhi_memory *left, char *out, size_t size) {
+    int told = snprintf(out, size, "the graphics card stopped: %s (0x%08lx)", reason_of(reason), (unsigned long)reason);
+    if (left && told > 0 && (size_t)told < size)
+        snprintf(out + told, size - (size_t)told, "; %llu of its %llu MB were free for this program", (unsigned long long)left->available_kib / 1024, (unsigned long long)left->total_kib / 1024);
+}
+
 /* scRGB is linear and wide in half floats, HDR10 is PQ over BT.2020 in ten
  * bits: what DXGI calls them and what their buffers are. */
 static const DXGI_COLOR_SPACE_TYPE native_spaces[] = {

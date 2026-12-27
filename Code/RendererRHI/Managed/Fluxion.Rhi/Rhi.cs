@@ -61,7 +61,7 @@ public static unsafe class Rhi
 
 /// <summary>A call the device refused; Diagnostics says why, where it knows.</summary>
 public sealed class RhiException(Result result, string diagnostics)
-    : Exception(diagnostics.Length > 0 ? $"fluxion rhi: {result}: {diagnostics}" : $"fluxion rhi: {result}")
+    : Exception(diagnostics.Length > 0 ? $"fluxion rhi: {result}: {diagnostics}" : result == Result.DeviceLost ? $"fluxion rhi: {result}: the graphics card stopped" : $"fluxion rhi: {result}")
 {
     public Result Result { get; } = result;
     public string Diagnostics { get; } = diagnostics;
