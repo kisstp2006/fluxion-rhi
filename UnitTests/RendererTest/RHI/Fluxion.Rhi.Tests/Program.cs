@@ -5,6 +5,8 @@
 // traced on Direct3D 12's software device. Run with
 // `zig build test-managed`.
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using System.Text;
 using Fluxion.Rhi;
 
 static partial class Program
@@ -26,10 +28,10 @@ static partial class Program
 
     static void Layouts()
     {
-        Check(Rhi.AbiVersion == 8, "the ABI version");
+        Check(Rhi.AbiVersion == 9, "the ABI version");
         Check(Unsafe.SizeOf<NativeDevice>() == 48, "the native device");
         Check(Unsafe.SizeOf<Command>() == 48 && Unsafe.SizeOf<ColorAttachment>() == 64 && Unsafe.SizeOf<PassDesc>() == 560, "commands and passes");
-        Check(Unsafe.SizeOf<Caps>() == 220 && Unsafe.SizeOf<TextureDesc>() == 80 && Unsafe.SizeOf<DeviceDesc>() == 56, "caps and descriptions");
+        Check(Unsafe.SizeOf<Caps>() == 220 && Unsafe.SizeOf<TextureDesc>() == 80 && Unsafe.SizeOf<DeviceDesc>() == 64, "caps and descriptions");
         Check(Unsafe.SizeOf<SamplerDesc>() == 48 && Unsafe.SizeOf<SurfaceDesc>() == 48 && Unsafe.SizeOf<Timings>() == 264, "samplers, surfaces, timings");
         Check(Unsafe.SizeOf<DrawIndexedArguments>() == 20 && Unsafe.SizeOf<DispatchArguments>() == 12, "indirect arguments");
         Check(Unsafe.SizeOf<UpscaleDesc>() == 80, "an upscale's description");
@@ -139,9 +141,35 @@ static partial class Program
 
         // One at a time, too.
         device.Begin();
+        device.CmdName("one at a time");
         device.CmdBeginPass(PassDesc.To(target));
         device.CmdEndPass();
         device.Submit();
+        Check(device.HasPassed(default) && device.HasPassed(device.PointNow()), "what is done as it is submitted is behind");
+
+        // Names, whole or cut between two letters, and one that says it is longer.
+        static string Kept(string name)
+        {
+            Command c = Command.Named(name);
+            return Encoding.UTF8.GetString(MemoryMarshal.AsBytes(new ReadOnlySpan<Command>(ref c)).Slice(sizeof(ulong), (int)c.Slot));
+        }
+        string full = string.Concat(Enumerable.Repeat("0123456789", Rhi.MaxName / 10));
+        Check(Kept("") == "" && Kept("the sun's shadows") == "the sun's shadows" && Kept(full) == full && Kept(full + ".") == full, "names of one byte a letter");
+        Check(Kept(full[1..] + "é") == full[1..] && Kept(full[2..] + "é.") == full[2..] + "é" && Kept(full[3..] + "\U0001F319") == full[3..], "a name is cut between letters");
+        long allocated = GC.GetAllocatedBytesForCurrentThread();
+        for (int i = 0; i < 100; i++)
+        {
+            list.Clear();
+            list.Name("the sun's shadows");
+        }
+        Check(GC.GetAllocatedBytesForCurrentThread() == allocated, "a name allocates nothing");
+        list.BeginPass(PassDesc.To(target));
+        list.Name("inside a pass");
+        list.EndPass();
+        device.Submit(list);
+        device.Begin();
+        device.Record([new Command { Kind = CommandKind.Name, Slot = Rhi.MaxName + 1 }]);
+        Check(Fails(() => device.Submit()) == Result.InvalidArgument && device.Diagnostics.Contains("name"), "a name longer than there is room for");
 
         device.Destroy(quad);
         Check(Fails(() => device.UpdateBuffer<float>(quad, 0, [1])) == Result.InvalidHandle, "a destroyed handle");

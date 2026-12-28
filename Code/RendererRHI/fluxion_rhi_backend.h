@@ -107,8 +107,14 @@ FX_RHI_API fx_rhi_surface_entry *fx_rhi_surface_of(fx_rhi_device *device, uint64
 FX_RHI_API fx_rhi_bindless_entry *fx_rhi_bindless_of(fx_rhi_device *device, uint64_t handle);
 FX_RHI_API fx_rhi_ray_mesh_entry *fx_rhi_ray_mesh_of(fx_rhi_device *device, uint64_t handle);
 FX_RHI_API fx_rhi_ray_scene_entry *fx_rhi_ray_scene_of(fx_rhi_device *device, uint64_t handle);
+/* FX_RHI_CMD_NAME's bytes, as many as its slot says and no zero after them. */
+static inline const char *fx_rhi_name_of(const fx_rhi_command *c) { return (const char *)c + offsetof(fx_rhi_command, handle); }
 /* An upscale command's description: its slot indexes the copies the list keeps. */
 FX_RHI_API const fx_rhi_upscale_desc *fx_rhi_upscale_of(fx_rhi_device *device, uint32_t slot);
+
+/* A submit that fails at a command says so (count: after them all): those
+ * before it run all the same, so what they moved is agreed to be moved. */
+FX_RHI_API void fx_rhi_stopped_at(fx_rhi_device *device, size_t at);
 
 /* A volume's slices at a level, or an array's layers (a cube's six faces). */
 static inline uint32_t fx_rhi_texture_slices(const fx_rhi_texture_entry *t, uint32_t mip) {
@@ -219,6 +225,14 @@ typedef struct fx_rhi_backend_vtable {
     fx_rhi_result (*allocate_texture)(void *impl, const fx_rhi_texture_desc *desc, void **native);
     fx_rhi_result (*settle_texture)(void *impl, void *native, const fx_rhi_texture_desc *desc);
     const char *(*fault)(void *impl); /* why the card stopped, "" while it goes; NULL where it is not known */
+    /* Whether the device is lost, asked on its thread and never waiting; NULL
+     * where that is not known. What fails on a lost device, whatever result
+     * the backend has for it, is told as DEVICE_LOST. */
+    bool (*lost)(void *impl);
+    /* May be NULL where the driver itself keeps what is written over: every
+     * point is then passed at once. */
+    fx_rhi_point (*point_now)(void *impl);
+    bool (*point_passed)(void *impl, fx_rhi_point point);
     /* May be NULL where the caps have no FX_RHI_FEATURE_MAKES_SHARED, or no
      * FX_RHI_FEATURE_OPENS_SHARED. The description is resolved, and one of a
      * picture that can be shared; its texture is handed back after every

@@ -80,6 +80,13 @@ void fx_rhi_record(fx_rhi_device *device, const fx_rhi_command *commands, size_t
 /* The exported calls, for other languages: the inline ones, out of line. */
 void fx_rhi_cmd_begin_pass(fx_rhi_device *device, const fx_rhi_pass_desc *pass) { push_pass(device, pass); }
 void fx_rhi_cmd_upscale(fx_rhi_device *device, const fx_rhi_upscale_desc *desc) { push_upscale(device, desc); }
+void fx_rhi_cmd_name(fx_rhi_device *device, const char *name) {
+    size_t size = strlen(name);
+    if (size > FX_RHI_MAX_NAME)
+        for (size = FX_RHI_MAX_NAME; size && ((uint8_t)name[size] & 0xC0) == 0x80;) size--; /* not in the middle of a letter */
+    fx_rhi_command *c = fx_rhi__push(device, FX_RHI_CMD_NAME, (uint32_t)size);
+    memcpy((char *)c + offsetof(fx_rhi_command, handle), name, size);
+}
 void (fx_rhi_cmd_end_pass)(fx_rhi_device *device) { fx_rhi__cmd_end_pass(device); }
 void (fx_rhi_cmd_set_pipeline)(fx_rhi_device *device, fx_rhi_pipeline pipeline) { fx_rhi__cmd_set_pipeline(device, pipeline); }
 void (fx_rhi_cmd_set_viewport)(fx_rhi_device *device, fx_rhi_viewport viewport) { fx_rhi__cmd_set_viewport(device, viewport); }
@@ -160,6 +167,7 @@ fx_rhi_result fx_rhi_submit_to(fx_rhi_device *device, fx_rhi_queue queue, fx_rhi
         else
             r = device->vt->submit_to(device->impl, device, device->list.commands, device->list.count, device->passes, queue, wait_queue,
                                       wait.bits & FENCE_VALUE_MASK, &value);
+        r = fx_rhi__outcome(device, r);
         if (r == FX_RHI_OK) fx_rhi__settle(device);
         if (done && r == FX_RHI_OK) done->bits = (uint64_t)queue << FENCE_QUEUE_SHIFT | value;
     }
@@ -173,8 +181,15 @@ fx_rhi_result fx_rhi_submit(fx_rhi_device *device) {
     return fx_rhi_submit_to(device, FX_RHI_QUEUE_GRAPHICS, none, NULL);
 }
 
-/* The list being recorded is the caller's, not submitted yet: it stays. */
-fx_rhi_result fx_rhi_flush(fx_rhi_device *device) { return device->vt->flush ? device->vt->flush(device->impl) : FX_RHI_OK; }
+/* The list being recorded is the caller's, not submitted yet: it stays. A
+ * device that was lost with nothing to do is told of here too. */
+fx_rhi_result fx_rhi_flush(fx_rhi_device *device) {
+    fx_rhi_result r = device->vt->flush ? device->vt->flush(device->impl) : FX_RHI_OK;
+    return fx_rhi__lost(device) ? FX_RHI_DEVICE_LOST : r;
+}
+
+fx_rhi_point fx_rhi_point_now(fx_rhi_device *device) { return device->vt->point_now ? device->vt->point_now(device->impl) : (fx_rhi_point){{0}}; }
+bool fx_rhi_point_passed(fx_rhi_device *device, fx_rhi_point point) { return !device->vt->point_passed || device->vt->point_passed(device->impl, point); }
 
 bool fx_rhi_fence_reached(fx_rhi_device *device, fx_rhi_fence fence) {
     if (!fence.bits) return true;
@@ -186,5 +201,5 @@ fx_rhi_result fx_rhi_wait_fence(fx_rhi_device *device, fx_rhi_fence fence) {
     if (!fence.bits) return FX_RHI_OK;
     if (!async(device)) return FX_RHI_LACKS(device, "wait_fence: this device has no fences");
     if ((fence.bits >> FENCE_QUEUE_SHIFT) > FX_RHI_QUEUE_COMPUTE) return FX_RHI_REFUSE(device, "wait_fence: no such queue");
-    return device->vt->wait_fence(device->impl, (fx_rhi_queue)(fence.bits >> FENCE_QUEUE_SHIFT), fence.bits & FENCE_VALUE_MASK);
+    return fx_rhi__outcome(device, device->vt->wait_fence(device->impl, (fx_rhi_queue)(fence.bits >> FENCE_QUEUE_SHIFT), fence.bits & FENCE_VALUE_MASK));
 }

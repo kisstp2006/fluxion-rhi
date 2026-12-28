@@ -829,6 +829,62 @@ static unsafe partial class Program
         device.Destroy(target);
     }
 
+    /// <summary>Nothing is passed before it was handed over, and asking does not hand it over; a device that keeps no count
+    /// is past everything.</summary>
+    static void APointIsPassedOnceTheCardIs(Device device, Backend backend, CommandList list)
+    {
+        Texture target = Target(device);
+        list.Clear();
+        list.Name("cleared");
+        list.BeginPass(PassDesc.To(target));
+        list.EndPass();
+        device.Submit(list);
+        WorkPoint point = device.PointNow();
+        bool uncounted = backend == Backend.D3D11;
+        Check(device.HasPassed(default) && device.HasPassed(point) == uncounted && device.HasPassed(point) == uncounted, "a point is not passed while its list is open");
+        device.ReadTexture(target, pixels);
+        Check(device.HasPassed(point), "a point is passed once its picture is read back");
+        device.Destroy(target);
+    }
+
+    /// <summary>A card that gets nothing done is told of, by the name of what it was at, on the thread that waits, and what
+    /// the program throws there goes nowhere: Direct3D 12's software device, whose queue waits for a fence of the test's
+    /// own until it was told of.</summary>
+    static void ACardThatStandsStillIsToldOf(CommandList list)
+    {
+        const int CreateFence = 36, QueueWait = 15, FenceSignal = 10, Release = 2; // where the calls are in their tables
+        nint gate = 0;
+        string said = "";
+        int thread = 0;
+        void Tell(string sentence)
+        {
+            said = sentence;
+            thread = Environment.CurrentManagedThreadId;
+            ((delegate* unmanaged<nint, ulong, int>)(*(void***)gate)[FenceSignal])(gate, 1);
+            throw new InvalidOperationException("what a program throws as it is told");
+        }
+        Device device;
+        try { device = Device.Open(new DeviceDesc { Backend = Backend.D3D12, Software = true }, Tell); }
+        catch (RhiException) { return; }
+        NativeDevice native = device.Native!.Value;
+        var fence = new Guid("0a753dcf-c4d8-4b91-adf6-be5a60d95a76"); // ID3D12Fence
+        nint made;
+        Check(((delegate* unmanaged<nint, ulong, uint, Guid*, nint*, int>)(*(void***)native.Device)[CreateFence])(native.Device, 0, 0, &fence, &made) == 0, "a fence to wait behind");
+        gate = made;
+        Check(((delegate* unmanaged<nint, nint, ulong, int>)(*(void***)native.Queue)[QueueWait])(native.Queue, gate, 1) == 0, "a queue that waits");
+        Texture target = Target(device);
+        list.Clear();
+        list.Name("the sun's shadows");
+        list.BeginPass(PassDesc.To(target));
+        list.EndPass();
+        device.Submit(list);
+        device.ReadTexture(target, pixels);
+        Console.WriteLine($"c#: {said}");
+        Check(said.Contains("nothing done for") && said.Contains("\"the sun's shadows\"") && thread == Environment.CurrentManagedThreadId, "a card that stands still is told of");
+        device.Dispose();
+        ((delegate* unmanaged<nint, uint>)(*(void***)gate)[Release])(gate);
+    }
+
     /// <summary>count-pixel runs once for four pixels under a picture of 2x2, and for each in the pass after, which names none.</summary>
     static void APictureSetsTheShadingRate(Device device, CommandList list)
     {
@@ -877,6 +933,7 @@ static unsafe partial class Program
     {
         string[] names = ["compute", "graphics-storage", "indirect", "indirect-count", "mesh", "bindless", "async-compute", "pipeline-cache", "hdr", "upscale", "ray-structures", "ray-queries", "shading-rate", "opens-shared", "makes-shared"];
         var list = new CommandList(32);
+        ACardThatStandsStillIsToldOf(list);
         foreach (Backend backend in (ReadOnlySpan<Backend>)[Backend.D3D11, Backend.D3D12, Backend.Vulkan])
             foreach (Adapter adapter in (ReadOnlySpan<Adapter>)[Adapter.HighPerformance, Adapter.LowPower])
             {
@@ -892,6 +949,7 @@ static unsafe partial class Program
                 AWrappedImageIsDrawnInto(device, list);
                 APictureIsShared(device, list);
                 AFrameAfterAFlushGoesThrough(device, list);
+                APointIsPassedOnceTheCardIs(device, backend, list);
                 if (!Has(device, Features.Compute))
                 {
                     device.Dispose();

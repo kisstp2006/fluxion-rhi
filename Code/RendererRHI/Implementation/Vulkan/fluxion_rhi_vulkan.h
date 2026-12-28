@@ -40,9 +40,10 @@
  * image sampler a slot, 2 the storage buffers and then the storage textures,
  * 3 a bindless table. A draw and a dispatch keep sets of their own (they are
  * bound at two points); one whose pipeline reads a set that changed takes a
- * fresh one from the slot's pools, written whole: unbound slots read the
- * dummy buffer, texture and image. A pipeline binds only the sets its SPIR-V
- * names.
+ * fresh one from the slot's pools, written whole: unbound uniform and texture
+ * slots read the dummies, unbound storage slots hold nothing, by
+ * VK_EXT_robustness2, or a dummy where the device has none of it. A pipeline
+ * binds only the sets its SPIR-V names.
  *
  * A ray mesh or scene is an acceleration structure in a buffer of its own.
  * The open recording builds them, in scratch memory that is kept and used
@@ -56,6 +57,7 @@
 
 #include "fluxion_vulkan.h"
 #include "../fluxion_rhi_internal.h"
+#include "../fluxion_rhi_patience.h"
 #include "../fluxion_rhi_readback.h"
 #include "../fluxion_rhi_timing.h"
 #include "../Upscale/fluxion_rhi_ffx.h"
@@ -225,11 +227,19 @@ typedef struct vkr_compute {
 /* An acceleration structure and the buffer it is in. */
 typedef struct vkr_placed { VkAccelerationStructureKHR handle; vkr_version memory; } vkr_placed;
 
-enum { VKR_GRAVE_VERSION, VKR_GRAVE_TEXTURE, VKR_GRAVE_SAMPLER, VKR_GRAVE_PIPELINE, VKR_GRAVE_POOL, VKR_GRAVE_PLACED };
+enum { VKR_GRAVE_VERSION, VKR_GRAVE_TEXTURE, VKR_GRAVE_SAMPLER, VKR_GRAVE_PIPELINE, VKR_GRAVE_POOL, VKR_GRAVE_PLACED, VKR_GRAVE_SURFACE };
 typedef struct vkr_grave {
     uint64_t serial[VKR_QUEUES];
     uint32_t kind;
-    union { vkr_version version; vkr_texture *texture; VkSampler sampler; vkr_pipeline *pipeline; VkDescriptorPool pool; vkr_placed placed; } u;
+    union {
+        vkr_version version;
+        vkr_texture *texture;
+        VkSampler sampler;
+        vkr_pipeline *pipeline;
+        VkDescriptorPool pool;
+        vkr_placed placed;
+        vkr_surface *surface;
+    } u;
 } vkr_grave;
 
 /* A ray mesh's or scene's structure, and what a build of its shape takes. */
@@ -362,6 +372,12 @@ typedef struct vkr_device {
     vkr_slot slots[VKR_SLOTS];
     uint32_t at;
     uint64_t submitted, completed;
+    fx_rhi__patience patience;
+    fx_rhi_teller teller;
+    bool lost;                 /* the card stopped or was given up, or a list was refused: nothing more is recorded */
+    bool gone;                 /* and there is nothing left to wait for */
+    bool given_up;             /* yet the card may be at it still: nothing it uses is freed */
+    char fault[256];           /* what was told of it; "" while it goes */
     VkSemaphore timeline;      /* the graphics queue's submissions, for the compute queue to wait on */
     uint64_t wait_compute;     /* a compute value the graphics queue's next submissions wait for */
     uint64_t uploaded;         /* the serial of the last recording that copied into a buffer */
@@ -374,6 +390,7 @@ typedef struct vkr_device {
 
     VkDescriptorSetLayout layouts[VKR_SETS];
     VkPipelineLayout layout;
+    bool nulls;                /* a storage slot can hold nothing; else it holds a dummy, which keeps what is written there */
     vkr_buffer *dummy_buffer;
     vkr_texture *dummy_texture, *dummy_image;
     vkr_sampler dummy_sampler;
@@ -432,7 +449,12 @@ void fx_rhi__vk_poll(vkr_device *d);
 bool fx_rhi__vk_idle(vkr_device *d, const vkr_version *v);
 fx_rhi_result fx_rhi__vk_wait_for(vkr_device *d, uint64_t serial);
 fx_rhi_result fx_rhi__vk_wait_compute(vkr_device *d, uint64_t value);
-void fx_rhi__vk_wait_idle(vkr_device *d);
+bool fx_rhi__vk_wait_idle(vkr_device *d);
+fx_rhi_result fx_rhi__vk_told(vkr_device *d, VkResult r);
+fx_rhi_result fx_rhi__vk_refused(vkr_device *d, VkResult r);
+bool fx_rhi__vk_goes_on(vkr_device *d, fx_rhi__stall *stall, VkResult r);
+static inline uint64_t vkr_step(const vkr_device *d) { return d->patience.step_ms * 1000000ull; } /* in ns, as Vulkan counts */
+fx_rhi_result fx_rhi__vk_wait_semaphore(vkr_device *d, VkSemaphore semaphore, uint64_t value);
 void fx_rhi__vk_collect(vkr_device *d);
 /* Freed once the GPU is past everything recorded so far on both queues, the open recording too. */
 void fx_rhi__vk_bury(vkr_device *d, vkr_grave grave);
@@ -485,6 +507,7 @@ void fx_rhi__vk_generate_mips(vkr_device *d, vkr_texture *t);
 void fx_rhi__vk_end_pass(vkr_device *d);
 void fx_rhi__vk_hand_back(vkr_device *d);
 /* The swap chain's image for the frame, acquired the first time a pass asks. */
+void fx_rhi__vk_free_surface(vkr_device *d, vkr_surface *s);
 fx_rhi_result fx_rhi__vk_acquire(vkr_device *d, vkr_surface *s, VkSemaphore signal, bool *acquired);
 void fx_rhi__vk_save_pipeline_cache(vkr_device *d);
 void fx_rhi__vk_frame_shown(vkr_device *d);
@@ -546,6 +569,8 @@ fx_rhi_result fx_rhi__vk_submit(void *impl, fx_rhi_device *device, const fx_rhi_
 fx_rhi_result fx_rhi__vk_submit_to(void *impl, fx_rhi_device *device, const fx_rhi_command *commands, size_t count, const fx_rhi_pass_desc *passes,
                                    fx_rhi_queue queue, fx_rhi_queue wait_queue, uint64_t wait_value, uint64_t *done);
 bool fx_rhi__vk_fence_reached(void *impl, fx_rhi_queue queue, uint64_t value);
+fx_rhi_point fx_rhi__vk_point_now(void *impl);
+bool fx_rhi__vk_point_passed(void *impl, fx_rhi_point point);
 fx_rhi_result fx_rhi__vk_wait_fence(void *impl, fx_rhi_queue queue, uint64_t value);
 
 #endif

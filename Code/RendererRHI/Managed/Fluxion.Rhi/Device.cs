@@ -2,6 +2,8 @@
 // A device: what it is and can do, its resources, and its frames. A frame is
 // best a CommandList submitted in one call; the Cmd methods are for a few.
 // Used from the thread that opened it.
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using Interop = Fluxion.Rhi.Native;
 
 namespace Fluxion.Rhi;
@@ -12,22 +14,42 @@ public sealed unsafe class Device : IDisposable
 {
     private void* handle;
     private readonly HlslOptimization hlslOptimization;
+    private GCHandle teller; // the action told, kept while the core may call it
 
-    private Device(void* handle, nint shaderCache, HlslOptimization hlslOptimization)
+    private Device(void* handle, nint shaderCache, HlslOptimization hlslOptimization, GCHandle teller)
     {
         this.handle = handle;
+        this.teller = teller;
         ShaderCache = shaderCache;
         this.hlslOptimization = hlslOptimization;
         InfoNative info = Interop.fx_rhi_device_info(handle);
         Info = new DeviceInfo(info.Backend, Interop.Text(info.Renderer), Interop.Text(info.Name));
     }
 
-    public static Device Open(DeviceDesc desc)
+    /// <param name="tell">Told, in a sentence for a log, what a program cannot see while a call of the device's does not
+    /// come back: that the graphics card has got nothing done for ten seconds, with what it was at where that is known,
+    /// and after a minute that the device was given up, from when on submits, presents, flushes and waits say
+    /// <see cref="Result.DeviceLost"/>, and so does whatever else fails. Something done is a named part, a pass or a
+    /// submit begun or ended on Direct3D 12, and all that was handed over at once on Vulkan: work that takes the card
+    /// longer than that minute is split. Called on the thread that waits, which may not use the device from there; what
+    /// it throws goes nowhere. On Direct3D 12 and Vulkan, and the first of the two on Direct3D 11.</param>
+    public static Device Open(DeviceDesc desc, Action<string>? tell = null)
     {
+        GCHandle action = tell is null ? default : GCHandle.Alloc(tell);
+        TellerNative teller = new() { Context = (void*)GCHandle.ToIntPtr(action), Tell = &Tell };
+        if (tell is not null) desc.Teller = (nint)(&teller);
         void* handle;
         Result r = Interop.fx_rhi_device_open(&desc, &handle);
-        if (r != Result.Ok) throw new RhiException(r, "");
-        return new Device(handle, desc.ShaderCache, desc.HlslOptimization);
+        if (r == Result.Ok) return new Device(handle, desc.ShaderCache, desc.HlslOptimization, action);
+        if (action.IsAllocated) action.Free();
+        throw new RhiException(r, "");
+    }
+
+    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
+    private static void Tell(void* context, byte* sentence)
+    {
+        try { ((Action<string>)GCHandle.FromIntPtr((nint)context).Target!)(Interop.Text(sentence)); }
+        catch { } // the core's frames are between here and whoever could catch it
     }
 
     /// <summary>An HLSL stage compiled ahead into the shader cache this device was opened with, as the device would
@@ -48,6 +70,7 @@ public sealed unsafe class Device : IDisposable
     {
         if (handle != null) Interop.fx_rhi_device_close(handle);
         handle = null;
+        if (teller.IsAllocated) teller.Free(); // closing waits too, and may tell
     }
 
     private void* Live => handle != null ? handle : throw new ObjectDisposedException(nameof(Device));
@@ -570,6 +593,16 @@ public sealed unsafe class Device : IDisposable
     public bool Reached(Fence fence) => Interop.fx_rhi_fence_reached(Live, fence);
     public void Wait(Fence fence) => Check(Interop.fx_rhi_wait_fence(Live, fence));
 
+    /// <summary>How far the device was given work, on every queue: everything submitted before the call, handed to the
+    /// GPU already or not. A number is all it is, so one may be taken for each thing that has to outlive what reads it:
+    /// a place in a bindless table is another texture's once a point <see cref="HasPassed"/> that was taken after the
+    /// last list that names it was submitted.</summary>
+    public WorkPoint PointNow() => Interop.fx_rhi_point_now(Live);
+
+    /// <summary>Whether the GPU is past a point, never waiting and handing nothing over (a present or <see cref="Flush"/>
+    /// does). Always, on a backend whose driver itself keeps what is written over: Direct3D 11, OpenGL and WebGL.</summary>
+    public bool HasPassed(WorkPoint point) => Interop.fx_rhi_point_passed(Live, point);
+
     /// <summary>Hands everything submitted so far to the GPU's queue now, without waiting and without a surface: what an
     /// XR runtime needs before a swapchain image goes back to it. The next submit starts afresh.</summary>
     public void Flush() => Check(Interop.fx_rhi_flush(Live));
@@ -606,6 +639,14 @@ public sealed unsafe class Device : IDisposable
         Interop.fx_rhi_cmd_draw_indexed(Live, indexCount, instanceCount, firstIndex, baseVertex);
     public void CmdGenerateMips(Texture texture) => Interop.fx_rhi_cmd_generate_mips(Live, texture);
     public void CmdTimestamp(uint mark) => Interop.fx_rhi_cmd_timestamp(Live, mark);
+
+    /// <summary><see cref="CommandList.Name"/>.</summary>
+    public void CmdName(string name)
+    {
+        using var arena = new Utf8Arena();
+        Interop.fx_rhi_cmd_name(Live, arena.Add(name));
+    }
+
     public void CmdSetStorageBuffer(uint slot, GpuBuffer buffer, uint offset = 0, uint size = 0) => Interop.fx_rhi_cmd_set_storage_buffer(Live, slot, buffer, offset, size);
     public void CmdSetStorageTexture(uint slot, Texture texture, uint mip = 0) => Interop.fx_rhi_cmd_set_storage_texture(Live, slot, texture, mip);
     public void CmdSetBindless(Bindless table) => Interop.fx_rhi_cmd_set_bindless(Live, table);

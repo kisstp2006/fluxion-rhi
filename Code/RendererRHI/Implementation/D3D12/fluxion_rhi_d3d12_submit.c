@@ -25,6 +25,23 @@ static void root_table(d3d12_device *d, uint32_t side, UINT index, D3D12_GPU_DES
     else ID3D12GraphicsCommandList_SetComputeRootDescriptorTable(d->list, index, table);
 }
 
+/* A storage buffer's table or the storage textures': the open list keeps it
+ * past the pass and the submit, so it is remembered to be taken out. */
+static void storage_table(d3d12_device *d, uint32_t side, UINT index, D3D12_GPU_DESCRIPTOR_HANDLE table) {
+    root_table(d, side, index, table);
+    if (d->list_queue == D3D12_GRAPHICS) d->said_storage[side] |= 1u << (index - D3D12_ROOT_STORAGE);
+}
+
+static void null_table(d3d12_device *d, uint32_t side, UINT index) {
+    root_table(d, side, index, d3d12_gpu_at(d->ring_srv_gpu, index == D3D12_ROOT_IMAGES ? D3D12_NULL_IMAGES : D3D12_NULL_STORAGE, d->srv_step));
+}
+
+static void take_out_storage(d3d12_device *d, uint32_t side) {
+    if (d->list_queue != D3D12_GRAPHICS) return; /* a compute list is of one submit */
+    for (uint32_t bits = d->said_storage[side]; bits; bits &= bits - 1) null_table(d, side, D3D12_ROOT_STORAGE + (UINT)__builtin_ctz(bits));
+    d->said_storage[side] = 0;
+}
+
 static void root_scene(d3d12_device *d, uint32_t side, D3D12_GPU_VIRTUAL_ADDRESS address) {
     if (side == D3D12_DRAWING) ID3D12GraphicsCommandList_SetGraphicsRootShaderResourceView(d->list, D3D12_ROOT_RAY_SCENE, address);
     else ID3D12GraphicsCommandList_SetComputeRootShaderResourceView(d->list, D3D12_ROOT_RAY_SCENE, address);
@@ -60,10 +77,13 @@ static void bindless_tables(d3d12_device *d, uint32_t side, const d3d12_bindless
 }
 
 /* What every slot says at the start of a submit: nothing bound, which reads
- * as zero, and a plain sampler; the pipeline state and topology to be said
- * again. */
+ * as zero and writes nowhere, and a plain sampler; the pipeline state and
+ * topology to be said again. But a uniform buffer and a ray scene are an
+ * address in the root signature, which Direct3D does not take as 0: there a
+ * list keeps the last one, and a shader that reads one binds it. */
 static void reset_bindings(d3d12_device *d) {
-    d->used_count = 0;
+    d->submit++, d->used_count = 0;
+    take_out_storage(d, D3D12_DRAWING), take_out_storage(d, D3D12_DISPATCHING);
     d->said_pso = NULL;
     d->said_topology = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
     memset(d->vertex_views, 0, sizeof d->vertex_views);
@@ -77,6 +97,19 @@ static void reset_bindings(d3d12_device *d) {
         for (uint32_t i = 0; i < D3D12_TEXTURE_SLOTS; i++) side->textures[i] = d->srv_start, side->samplers[i] = plain;
         side->textures_dirty = side->samplers_dirty = true;
     }
+}
+
+/* The draws' textures and storage end with their pass: the next one begins
+ * with none. A uniform buffer and a ray scene stay, as in reset_bindings. */
+static void empty_draws(d3d12_device *d) {
+    d3d12_side *side = &d->sides[D3D12_DRAWING];
+    take_out_storage(d, D3D12_DRAWING);
+    memset(side->storage, 0, sizeof side->storage);
+    memset(side->storage_of, 0, sizeof side->storage_of);
+    memset(side->images, 0, sizeof side->images);
+    side->images_dirty = false;
+    for (uint32_t i = 0; i < D3D12_TEXTURE_SLOTS; i++)
+        if (side->textures[i].ptr != d->srv_start.ptr) side->textures[i] = d->srv_start, side->textures_dirty = true;
 }
 
 /* Everything bound so far said again, to a list that has not been told it or
@@ -93,10 +126,11 @@ static void say_again(d3d12_device *d) {
         for (UINT i = 0; i < D3D12_UNIFORM_SLOTS; i++)
             if (side->uniforms[i]) root_uniform(d, which, i, side->uniforms[i]);
         for (UINT i = 0; i < D3D12_STORAGE_BUFFERS; i++)
-            if (side->storage[i].ptr) root_table(d, which, D3D12_ROOT_STORAGE + i, side->storage[i]);
+            if (side->storage[i].ptr) storage_table(d, which, D3D12_ROOT_STORAGE + i, side->storage[i]);
         if (side->bindless) bindless_tables(d, which, side->bindless);
         if (side->scene) root_scene(d, which, side->scene);
-        side->textures_dirty = side->samplers_dirty = side->images_dirty = true;
+        side->textures_dirty = side->samplers_dirty = true;
+        side->images_dirty = d->tier >= D3D12_RESOURCE_BINDING_TIER_2; /* below, the root signature has no storage textures */
     }
 }
 
@@ -108,6 +142,7 @@ static fx_rhi_result restart_after(d3d12_device *d, bool idle) {
     if (!r && idle) r = fx_rhi__d3d12_wait_for(d, d->fence_value);
     if (!r) r = fx_rhi__d3d12_begin_recording(d);
     if (r) return r;
+    fx_rhi__d3d12_mark_again(d);
     for (uint32_t i = 0; i < d->used_count; i++) {
         d3d12_buffer *b = d->used[i];
         b->current.busy[D3D12_GRAPHICS] = d3d12_next(d, D3D12_GRAPHICS);
@@ -157,7 +192,7 @@ static void write_images(d3d12_device *d, uint32_t which) {
         if (side->images[i]) write_uav(d, side->images[i], side->image_mips[i], at);
         else ID3D12Device_CopyDescriptorsSimple(d->device, 1, at, null_uav, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
     }
-    root_table(d, which, D3D12_ROOT_IMAGES, d3d12_gpu_at(d->ring_srv_gpu, base, d->srv_step));
+    storage_table(d, which, D3D12_ROOT_IMAGES, d3d12_gpu_at(d->ring_srv_gpu, base, d->srv_step));
     d->ring_srv_used += D3D12_STORAGE_TEXTURES;
 }
 
@@ -238,6 +273,7 @@ static fx_rhi_result add_resolve(d3d12_device *d, fx_rhi_device *device, const f
 static fx_rhi_result begin_pass(d3d12_device *d, fx_rhi_device *device, const fx_rhi_pass_desc *pass) {
     d3d12_target *tg = &d->target;
     memset(tg, 0, sizeof *tg);
+    empty_draws(d);
     if (d->sides[D3D12_DRAWING].scene) fx_rhi__d3d12_before_tracing(d); /* set in a pass before, and maybe built since */
     d->in_pass = true;
     for (uint32_t i = 0; i < pass->color_count; i++) {
@@ -384,10 +420,11 @@ static FX_NOINLINE fx_rhi_result set_storage_buffer(d3d12_device *d, d3d12_buffe
     D3D12_GPU_DESCRIPTOR_HANDLE view;
     fx_rhi_result r = fx_rhi__d3d12_storage_view(d, b, c->u.range.offset, c->u.range.size, &view);
     if (r) return r;
+    d->sides[which].storage_of[c->slot] = b;
     D3D12_GPU_DESCRIPTOR_HANDLE *said = &d->sides[which].storage[c->slot];
     if (said->ptr == view.ptr) return FX_RHI_OK;
     *said = view;
-    root_table(d, which, D3D12_ROOT_STORAGE + c->slot, view);
+    storage_table(d, which, D3D12_ROOT_STORAGE + c->slot, view);
     return FX_RHI_OK;
 }
 
@@ -427,6 +464,22 @@ static void set_ray_scene(d3d12_device *d, fx_rhi_device *device, const fx_rhi_c
 
 /* ---- Barriers ----------------------------------------------------------- */
 
+/* The dispatches' slots that hold a barrier's resource for what it is no
+ * longer open to, let go of as the core did. */
+static void let_go(d3d12_device *d, const void *native, bool texture, uint32_t after) {
+    d3d12_side *side = &d->sides[D3D12_DISPATCHING];
+    if (after == FX_RHI_ACCESS_READ && !texture) {
+        for (UINT i = 0; i < D3D12_STORAGE_BUFFERS; i++)
+            if (side->storage_of[i] == native) side->storage_of[i] = NULL, side->storage[i].ptr = 0, null_table(d, D3D12_DISPATCHING, D3D12_ROOT_STORAGE + i);
+    } else if (after == FX_RHI_ACCESS_READ) {
+        for (uint32_t i = 0; i < D3D12_STORAGE_TEXTURES; i++)
+            if (side->images[i] == native) side->images[i] = NULL, side->images_dirty = true;
+    } else if (texture) {
+        for (uint32_t i = 0; i < D3D12_TEXTURE_SLOTS; i++)
+            if (side->textures[i].ptr == ((const d3d12_texture *)native)->srv.ptr) side->textures[i] = d->srv_start, side->textures_dirty = true;
+    }
+}
+
 /* A storage resource moved between read and storage access; from storage to
  * storage, its writes seen by what comes after. A texture waits where its
  * access leaves it: an outside one until its submit ends, its rest kept. */
@@ -439,11 +492,13 @@ static void barrier(d3d12_device *d, fx_rhi_device *device, const fx_rhi_command
     if (c->slot == FX_RHI_BARRIER_BUFFER) {
         d3d12_buffer *b = buffer_native(device, c->handle);
         b->access = (fx_rhi_access)after;
+        let_go(d, b, false, after);
         fx_rhi__d3d12_move_buffer(d, b, fx_rhi__d3d12_wanted(d, b));
         if (before == FX_RHI_ACCESS_STORAGE && after == FX_RHI_ACCESS_STORAGE) fx_rhi__d3d12_uav_barrier(d, b->local);
         return;
     }
     d3d12_texture *t = texture_native(device, (fx_rhi_texture){c->handle});
+    let_go(d, t, true, after);
     if (before == FX_RHI_ACCESS_STORAGE && after == FX_RHI_ACCESS_STORAGE) {
         fx_rhi__d3d12_uav_barrier(d, t->resource);
         return;
@@ -585,7 +640,7 @@ static fx_rhi_result draw(d3d12_device *d, const fx_rhi_command *c, bool indexed
 static fx_rhi_result run(d3d12_device *d, fx_rhi_device *device, const fx_rhi_command *c, const fx_rhi_pass_desc *passes) {
     fx_rhi_result r;
     switch ((fx_rhi_command_kind)c->kind) {
-    case FX_RHI_CMD_BEGIN_PASS: return begin_pass(d, device, &passes[c->slot]);
+    case FX_RHI_CMD_BEGIN_PASS: fx_rhi__d3d12_mark_pass(d); return begin_pass(d, device, &passes[c->slot]);
     case FX_RHI_CMD_END_PASS: fx_rhi__d3d12_end_target(d); return FX_RHI_OK;
     case FX_RHI_CMD_SET_PIPELINE: set_pipeline(d, fx_rhi_pipeline_of(device, c->handle)->native); return FX_RHI_OK;
     case FX_RHI_CMD_SET_VIEWPORT: {
@@ -642,6 +697,7 @@ static fx_rhi_result run(d3d12_device *d, fx_rhi_device *device, const fx_rhi_co
         return fx_rhi__d3d12_build_ray_scene(d, fx_rhi_ray_scene_of(device, c->handle)->native,
                                              c->u.ray_instances.count ? buffer_native(device, c->sampler) : NULL, c);
     case FX_RHI_CMD_SET_RAY_SCENE: set_ray_scene(d, device, c); return FX_RHI_OK;
+    case FX_RHI_CMD_NAME: fx_rhi__d3d12_mark_name(d, fx_rhi_name_of(c), c->slot); return FX_RHI_OK;
     case FX_RHI_CMD_TIMESTAMP: {
         /* The marks are the direct queue's: its clock is the one they read. */
         if (!d->query_heap || d->list_queue != D3D12_GRAPHICS) return FX_RHI_OK;
@@ -657,8 +713,10 @@ static fx_rhi_result run(d3d12_device *d, fx_rhi_device *device, const fx_rhi_co
 static fx_rhi_result record(d3d12_device *d, fx_rhi_device *device, const fx_rhi_command *commands, size_t count, const fx_rhi_pass_desc *passes) {
     reset_bindings(d);
     d->rays.built_count = 0;
+    if (count) fx_rhi__d3d12_mark_submit(d, commands[0].kind);
     fx_rhi_result r = FX_RHI_OK;
-    for (size_t i = 0; i < count && !r; i++) r = run(d, device, &commands[i], passes);
+    for (size_t i = 0; i < count && !r; i++)
+        if ((r = run(d, device, &commands[i], passes))) fx_rhi_stopped_at(device, i);
     return r;
 }
 
@@ -667,9 +725,11 @@ static fx_rhi_result record(d3d12_device *d, fx_rhi_device *device, const fx_rhi
  * back still gets its work done. */
 fx_rhi_result fx_rhi__d3d12_submit(void *impl, fx_rhi_device *device, const fx_rhi_command *commands, size_t count, const fx_rhi_pass_desc *passes) {
     d3d12_device *d = impl;
+    if (d->lost) return FX_RHI_DEVICE_LOST;
     fx_rhi_result r = d->recording ? FX_RHI_OK : fx_rhi__d3d12_begin_recording(d);
     if (r) return r;
-    if ((r = record(d, device, commands, count, passes)) || (r = fx_rhi__d3d12_ask_sizes(d))) {
+    if (!(r = record(d, device, commands, count, passes)) && (r = fx_rhi__d3d12_ask_sizes(d))) fx_rhi_stopped_at(device, count);
+    if (r) {
         fx_rhi__d3d12_abandon(d);
         return r;
     }
@@ -685,28 +745,28 @@ fx_rhi_result fx_rhi__d3d12_submit(void *impl, fx_rhi_device *device, const fx_r
 static fx_rhi_result submit_compute(d3d12_device *d, fx_rhi_device *device, const fx_rhi_command *commands, size_t count, uint64_t wait_value,
                                     uint64_t *done) {
     d3d12_compute *c = &d->compute;
+    if (d->lost) return FX_RHI_DEVICE_LOST;
     fx_rhi_result r = d->recording && d->uploaded > d->fence_value ? fx_rhi__d3d12_execute(d) : FX_RHI_OK;
     if (r) return r;
-    if (d->uploaded > wait_value && !fx_rhi__d3d12_fence_reached(d, FX_RHI_QUEUE_GRAPHICS, d->uploaded)) wait_value = d->uploaded;
+    if (d->uploaded > wait_value && !fx_rhi__d3d12_done(d, D3D12_GRAPHICS, d->uploaded)) wait_value = d->uploaded;
     c->at = (c->at + 1) % D3D12_SLOTS;
-    uint64_t last = c->values[c->at];
-    if (!fx_rhi__d3d12_compute_done(d, last)) {
-        if (FAILED(ID3D12Fence_SetEventOnCompletion(c->fence, last, NULL))) return FX_RHI_DEVICE_LOST;
-        c->completed = last;
-    }
+    if ((r = fx_rhi__d3d12_wait(d, D3D12_COMPUTE, c->values[c->at]))) return r;
     ID3D12CommandAllocator *allocator = c->allocators[c->at];
     if (FAILED(ID3D12CommandAllocator_Reset(allocator)) || FAILED(ID3D12GraphicsCommandList_Reset(c->list, allocator, NULL))) return FX_RHI_FAILED;
     fx_rhi__d3d12_open_list(d, c->list, false);
     d->list = c->list, d->list_queue = D3D12_COMPUTE;
     r = record(d, device, commands, count, NULL);
+    fx_rhi__d3d12_mark_end(d);
     d->list = d->graphics_list, d->list_queue = D3D12_GRAPHICS;
-    if (FAILED(ID3D12GraphicsCommandList_Close(c->list))) return FX_RHI_FAILED;
-    if (wait_value && FAILED(ID3D12CommandQueue_Wait(c->queue, d->fence, wait_value))) return FX_RHI_DEVICE_LOST;
+    HRESULT hr = ID3D12GraphicsCommandList_Close(c->list);
+    if (SUCCEEDED(hr) && wait_value) hr = ID3D12CommandQueue_Wait(c->queue, d->fence, wait_value);
+    if (FAILED(hr)) return fx_rhi__d3d12_refused(d, hr, false);
     ID3D12CommandList *lists[1] = {(ID3D12CommandList *)c->list};
     ID3D12CommandQueue_ExecuteCommandLists(c->queue, 1, lists);
-    if (FAILED(ID3D12CommandQueue_Signal(c->queue, c->fence, ++c->fence_value))) return FX_RHI_DEVICE_LOST;
+    if (FAILED(hr = ID3D12CommandQueue_Signal(c->queue, c->fence, ++c->fence_value))) return fx_rhi__d3d12_refused(d, hr, true);
     c->values[c->at] = *done = c->fence_value;
-    return r;
+    fx_rhi__d3d12_done(d, D3D12_COMPUTE, c->fence_value); /* asks, as execute does, whether there is a card still */
+    return d->lost ? FX_RHI_DEVICE_LOST : r;
 }
 
 /* On the direct queue: what is recorded so far goes ahead of a wait for the
@@ -718,31 +778,18 @@ fx_rhi_result fx_rhi__d3d12_submit_to(void *impl, fx_rhi_device *device, const f
     fx_rhi_result r;
     if (wait_value && wait_queue == FX_RHI_QUEUE_COMPUTE) {
         if ((r = fx_rhi__d3d12_flush(d))) return r;
-        if (FAILED(ID3D12CommandQueue_Wait(d->queue, d->compute.fence, wait_value))) return FX_RHI_DEVICE_LOST;
+        HRESULT hr = ID3D12CommandQueue_Wait(d->queue, d->compute.fence, wait_value);
+        if (FAILED(hr)) return fx_rhi__d3d12_refused(d, hr, false);
     }
     if ((r = fx_rhi__d3d12_submit(d, device, commands, count, passes)) || (r = fx_rhi__d3d12_flush(d))) return r;
     *done = d->fence_value;
     return FX_RHI_OK;
 }
 
-bool fx_rhi__d3d12_fence_reached(void *impl, fx_rhi_queue queue, uint64_t value) {
-    d3d12_device *d = impl;
-    if (queue == FX_RHI_QUEUE_COMPUTE) return fx_rhi__d3d12_compute_done(d, value);
-    if (value > d->completed) {
-        uint64_t now = ID3D12Fence_GetCompletedValue(d->fence);
-        if (now > d->completed) d->completed = now;
-    }
-    return value <= d->completed;
-}
+bool fx_rhi__d3d12_fence_reached(void *impl, fx_rhi_queue queue, uint64_t value) { return fx_rhi__d3d12_done(impl, queue, value); }
 
 /* A value no list signals is never reached: refused rather than waited for. */
 fx_rhi_result fx_rhi__d3d12_wait_fence(void *impl, fx_rhi_queue queue, uint64_t value) {
     d3d12_device *d = impl;
-    if (queue == FX_RHI_QUEUE_GRAPHICS) return value > d->fence_value ? FX_RHI_INVALID_ARGUMENT : fx_rhi__d3d12_wait_for(d, value);
-    d3d12_compute *c = &d->compute;
-    if (value > c->fence_value) return FX_RHI_INVALID_ARGUMENT;
-    if (fx_rhi__d3d12_compute_done(d, value)) return FX_RHI_OK;
-    if (FAILED(ID3D12Fence_SetEventOnCompletion(c->fence, value, NULL))) return FX_RHI_DEVICE_LOST;
-    c->completed = value;
-    return FX_RHI_OK;
+    return value >= d3d12_next(d, queue) ? FX_RHI_INVALID_ARGUMENT : fx_rhi__d3d12_wait(d, queue, value);
 }

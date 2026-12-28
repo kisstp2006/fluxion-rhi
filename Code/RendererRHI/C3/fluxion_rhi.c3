@@ -25,7 +25,7 @@
 *>
 module fluxion::rhi;
 
-const uint ABI_VERSION = 8;
+const uint ABI_VERSION = 9;
 const usz MAX_COLOR_ATTACHMENTS = 8;
 const usz MAX_VERTEX_BUFFERS = 32;
 const usz MAX_TEXTURE_SLOTS = 16;
@@ -34,6 +34,7 @@ const usz MAX_STORAGE_TEXTURES = 4;
 const usz MAX_TIMESTAMPS = 32;
 const uint MAX_UNIFORM_RANGE = 65536;
 const uint FULL_MIPS = 0xFFFF_FFFF;
+const usz MAX_NAME = 40;
 
 constset Result : inline CInt
 {
@@ -90,6 +91,8 @@ typedef RayMesh = ulong;
 typedef RayScene = ulong;
 <* A point in a queue's work: its queue in the top byte, the queue's value below; zero waits for nothing. *>
 typedef Fence = ulong;
+<* How far a device was given work: Device.point_now. Zeros are always passed. *>
+struct Point { ulong[2] values; }
 <* A buffer's bytes on their way back to the CPU. *>
 typedef Readback = ulong;
 <* A number that grows, which two programs see. *>
@@ -539,6 +542,19 @@ struct ShaderCache
 	CacheKeepSourceFn keep_source;
 }
 
+alias TellFn = fn void(void* context, ZString sentence);
+
+<* Told, while a call of the device's does not come back, that the card has got
+   nothing done for ten seconds and after a minute that the device was given
+   up: on the thread that waits, which may not use the device from there.
+   Something done is a named part, a pass or a submit begun or ended on
+   Direct3D 12, and all that was handed over at once on Vulkan. *>
+struct Teller
+{
+	void* context;
+	TellFn tell;
+}
+
 struct DeviceDesc
 {
 	Backend backend;
@@ -552,6 +568,8 @@ struct DeviceDesc
 	ulong adapter_luid;
 	<* Vulkan's instance and device made by the caller; with it, the device picks no card itself, though adapter_luid with software is still refused. May be null. *>
 	VulkanHooks* vulkan;
+	<* Copied; may be null. *>
+	Teller* teller;
 }
 
 // --- What a device can do -----------------------------------------------------
@@ -933,7 +951,7 @@ constset CommandKind : inline uint
 	SET_UNIFORM_BUFFER, SET_TEXTURE, DRAW, DRAW_INDEXED, GENERATE_MIPS, TIMESTAMP,
 	SET_STORAGE_BUFFER, SET_STORAGE_TEXTURE, SET_BINDLESS, DISPATCH, DISPATCH_INDIRECT, DRAW_INDIRECT, DRAW_INDEXED_INDIRECT,
 	DRAW_MESH, DRAW_MESH_INDIRECT, BARRIER, UPSCALE,
-	BUILD_RAY_MESH, COMPACT_RAY_MESH, BUILD_RAY_SCENE, SET_RAY_SCENE,
+	BUILD_RAY_MESH, COMPACT_RAY_MESH, BUILD_RAY_SCENE, SET_RAY_SCENE, NAME,
 }
 
 <* From nothing, or refitted: the triangles it was built with moved to where their vertices are now. *>
@@ -955,9 +973,13 @@ struct DispatchArguments { uint x, y, z; }
 
 <* One command, 48 bytes. slot: the vertex, uniform, texture or storage slot,
    an index buffer's format, a timestamp's mark, a scissor's 1 (rect) or 0
-   (none), a barrier's BarrierOf, a ray mesh's RayBuild. A recorded begin_pass keeps a copy of *pass,
+   (none), a barrier's BarrierOf, a ray mesh's RayBuild, a name's bytes, which
+   are from handle on. A recorded begin_pass keeps a copy of *pass,
    and an upscale of *upscale.
-   Outside a pass, pipelines and bindings are a dispatch's; inside, a draw's. *>
+   Outside a pass, pipelines and bindings are a dispatch's; inside, a draw's.
+   A storage slot nothing was bound to reads zeros and writes nowhere; a
+   uniform slot or a ray scene a shader reads has to be bound, or a card may
+   stop. *>
 struct Command
 {
 	CommandKind kind;
@@ -1005,6 +1027,15 @@ fn Command draw_indexed(uint count, uint instances = 1, uint first = 0, int base
 	=> { .kind = CommandKind.DRAW_INDEXED, .draw = { count, instances, first, base_vertex } };
 fn Command generate_mips(Texture texture) => { .kind = CommandKind.GENERATE_MIPS, .handle = (ulong)texture };
 fn Command timestamp(uint mark) => { .kind = CommandKind.TIMESTAMP, .slot = mark };
+<* What the commands after it are for, up to the next name or the end of the list: told should the card stop. Cut to MAX_NAME bytes. *>
+fn Command name(String text)
+{
+	usz size = text.len;
+	if (size > MAX_NAME) for (size = MAX_NAME; size > 0 && (text[size] & 0xC0) == 0x80;) size--; // not in the middle of a letter
+	Command c = { .kind = CommandKind.NAME, .slot = (uint)size };
+	((char*)&c.handle)[:size] = text[:size];
+	return c;
+}
 <* offset = size = 0: the whole buffer. *>
 fn Command set_storage_buffer(uint slot, Buffer buffer, uint offset = 0, uint size = 0)
 	=> { .kind = CommandKind.SET_STORAGE_BUFFER, .slot = slot, .handle = (ulong)buffer, .range = { offset, size } };
@@ -1066,6 +1097,9 @@ fn Fence? Device.submit_to(self, Queue queue, Fence wait = (Fence)0)
 extern fn bool Device.fence_reached(self, Fence fence) @cname("fx_rhi_fence_reached");
 extern fn Result fx_rhi_wait_fence(Device device, Fence fence);
 fn void? Device.wait_fence(self, Fence fence) => check(fx_rhi_wait_fence(self, fence));
+<* Everything submitted so far, on every queue: for what a list named, taken after that list's submit. Asking whether the GPU is past it never waits and hands nothing over. *>
+extern fn Point Device.point_now(self) @cname("fx_rhi_point_now");
+extern fn bool Device.point_passed(self, Point point) @cname("fx_rhi_point_passed");
 extern fn Result fx_rhi_flush(Device device);
 <* Hands everything submitted so far to the GPU's queue now, without waiting and without a surface: what an XR runtime needs before a swapchain image goes back to it. *>
 fn void? Device.flush(self) => check(fx_rhi_flush(self));
@@ -1084,6 +1118,7 @@ extern fn void Device.cmd_draw(self, uint vertex_count, uint instance_count, uin
 extern fn void Device.cmd_draw_indexed(self, uint index_count, uint instance_count, uint first_index, int base_vertex) @cname("fx_rhi_cmd_draw_indexed");
 extern fn void Device.cmd_generate_mips(self, Texture texture) @cname("fx_rhi_cmd_generate_mips");
 extern fn void Device.cmd_timestamp(self, uint mark) @cname("fx_rhi_cmd_timestamp");
+extern fn void Device.cmd_name(self, ZString name) @cname("fx_rhi_cmd_name");
 extern fn void Device.cmd_set_storage_buffer(self, uint slot, Buffer buffer, uint offset, uint size) @cname("fx_rhi_cmd_set_storage_buffer");
 extern fn void Device.cmd_set_storage_texture(self, uint slot, Texture texture, uint mip) @cname("fx_rhi_cmd_set_storage_texture");
 extern fn void Device.cmd_set_bindless(self, Bindless table) @cname("fx_rhi_cmd_set_bindless");

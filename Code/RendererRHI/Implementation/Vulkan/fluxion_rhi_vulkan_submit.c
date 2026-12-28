@@ -25,27 +25,41 @@ static bool same_image(const VkDescriptorImageInfo *a, const VkDescriptorImageIn
     return a->sampler == b->sampler && a->imageView == b->imageView;
 }
 
-/* What every slot of a side says at the start of a submit: the dummy
- * buffer, texture and image, which read as zero and white. Sets are taken
- * again only where that is not what they say already. */
+/* Nothing in a slot: a white texture, and for storage a descriptor of
+ * nothing, or where the device has none the dummy buffer and image. Sets are
+ * taken again only where that is not what they say. */
+static void no_storage(vkr_device *d, vkr_side *side, uint32_t i) {
+    VkDescriptorBufferInfo none = {VK_NULL_HANDLE, 0, VK_WHOLE_SIZE};
+    if (!d->nulls) none = (VkDescriptorBufferInfo){d->dummy_buffer->current.buffer, 0, 16};
+    side->storage_buffers[i] = NULL;
+    if (!same_buffer(&side->storage[i], &none)) side->storage[i] = none, side->dirty |= 1u << VKR_SET_STORAGE;
+}
+static void no_image(vkr_device *d, vkr_side *side, uint32_t i) {
+    VkDescriptorImageInfo blank = {VK_NULL_HANDLE, d->nulls ? VK_NULL_HANDLE : d->dummy_image->view, VK_IMAGE_LAYOUT_GENERAL};
+    if (!same_image(&side->images[i], &blank)) side->images[i] = blank, side->dirty |= 1u << VKR_SET_STORAGE;
+}
+static void no_texture(vkr_device *d, vkr_side *side, uint32_t i) {
+    VkDescriptorImageInfo white = {d->dummy_sampler.sampler, d->dummy_texture->view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    if (!same_image(&side->textures[i], &white)) side->textures[i] = white, side->dirty |= 1u << VKR_SET_TEXTURES;
+}
+
+/* The start of a pass: a draw's textures and storage end with theirs. */
+static void empty_side(vkr_device *d, vkr_side *side) {
+    for (uint32_t i = 0; i < VKR_TEXTURE_SLOTS; i++) no_texture(d, side, i);
+    for (uint32_t i = 0; i < VKR_STORAGE_BUFFERS; i++) no_storage(d, side, i);
+    for (uint32_t i = 0; i < VKR_STORAGE_TEXTURES; i++) no_image(d, side, i);
+}
+
+/* And of a submit: the uniform buffers and the bindless table too. */
 static void reset_side(vkr_device *d, vkr_side *side) {
     side->pipeline = NULL, side->pipeline_dirty = false;
     side->sets[VKR_SET_BINDLESS] = VK_NULL_HANDLE;
     VkDescriptorBufferInfo none = {d->dummy_buffer->current.buffer, 0, 16};
-    VkDescriptorImageInfo white = {d->dummy_sampler.sampler, d->dummy_texture->view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-    VkDescriptorImageInfo blank = {VK_NULL_HANDLE, d->dummy_image->view, VK_IMAGE_LAYOUT_GENERAL};
     for (uint32_t i = 0; i < VKR_UNIFORM_SLOTS; i++) {
         side->uniform_buffers[i] = NULL;
         if (!same_buffer(&side->uniforms[i], &none)) side->uniforms[i] = none, side->dirty |= 1u << VKR_SET_UNIFORMS;
     }
-    for (uint32_t i = 0; i < VKR_TEXTURE_SLOTS; i++)
-        if (!same_image(&side->textures[i], &white)) side->textures[i] = white, side->dirty |= 1u << VKR_SET_TEXTURES;
-    for (uint32_t i = 0; i < VKR_STORAGE_BUFFERS; i++) {
-        side->storage_buffers[i] = NULL;
-        if (!same_buffer(&side->storage[i], &none)) side->storage[i] = none, side->dirty |= 1u << VKR_SET_STORAGE;
-    }
-    for (uint32_t i = 0; i < VKR_STORAGE_TEXTURES; i++)
-        if (!same_image(&side->images[i], &blank)) side->images[i] = blank, side->dirty |= 1u << VKR_SET_STORAGE;
+    empty_side(d, side);
 }
 
 static void reset_bindings(vkr_device *d) {
@@ -187,6 +201,7 @@ static fx_rhi_result begin_pass(vkr_device *d, fx_rhi_device *device, const fx_r
     set_viewport(d, &whole);
     set_scissor(d, NULL);
     d->sides[VKR_DRAWING].pipeline = NULL, d->sides[VKR_DRAWING].pipeline_dirty = false;
+    empty_side(d, &d->sides[VKR_DRAWING]);
     return FX_RHI_OK;
 }
 
@@ -431,6 +446,27 @@ static fx_rhi_result run_indirect(vkr_device *d, fx_rhi_device *device, const fx
 
 /* ---- Barriers ----------------------------------------------------------- */
 
+/* The dispatches' slots that hold a barrier's resource for what it is no
+ * longer open to, let go of as the core did. */
+static void let_go(vkr_device *d, fx_rhi_device *device, const fx_rhi_command *c) {
+    vkr_side *side = &d->sides[VKR_DISPATCHING];
+    if (c->slot == FX_RHI_BARRIER_BUFFER) {
+        const vkr_buffer *b = buffer_native(device, c->handle);
+        for (uint32_t i = 0; i < VKR_STORAGE_BUFFERS && c->u.barrier.after == FX_RHI_ACCESS_READ; i++)
+            if (side->storage_buffers[i] == b) no_storage(d, side, i);
+        return;
+    }
+    const vkr_texture *t = texture_native(device, c->handle);
+    if (c->u.barrier.after == FX_RHI_ACCESS_STORAGE) {
+        for (uint32_t i = 0; i < VKR_TEXTURE_SLOTS; i++)
+            if (side->textures[i].imageView == t->read_view) no_texture(d, side, i);
+        return;
+    }
+    for (uint32_t i = 0; i < VKR_STORAGE_TEXTURES; i++)
+        for (uint32_t mip = 0; mip < t->mip_levels; mip++)
+            if (side->images[i].imageView == t->storage_views[mip]) no_image(d, side, i);
+}
+
 /* Between reading and storage, on the queue being recorded: a storage write
  * seen by what reads or writes after, or a read done before shaders write.
  * A texture's layout moves with it, between where shaders read it and the
@@ -444,6 +480,7 @@ static void barrier(vkr_device *d, fx_rhi_device *device, const fx_rhi_command *
     VkAccessFlags src_access = from_storage ? VK_ACCESS_SHADER_WRITE_BIT : 0;
     VkAccessFlags dst_access = to_storage ? VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT : m->read_access;
     if (c->slot == FX_RHI_BARRIER_ALL) dst = m->reads | m->shaders, dst_access = m->read_access | VK_ACCESS_SHADER_WRITE_BIT;
+    else let_go(d, device, c);
     if (c->slot != FX_RHI_BARRIER_TEXTURE || from_storage == to_storage) {
         fx_rhi__vk_memory_barrier(d, src, src_access, dst, dst_access);
         return;
@@ -495,7 +532,7 @@ static fx_rhi_result upscale(vkr_device *d, fx_rhi_device *device, const fx_rhi_
     fx_rhi_result r = keep_near(d, output->history);
     if (r) return r;
     if (!fx_rhi__ffx_fits(output->history, u, images)) {
-        fx_rhi__vk_wait_idle(d);
+        if (!fx_rhi__vk_wait_idle(d)) return FX_RHI_DEVICE_LOST;
         fx_rhi__ffx_forget(d->upscaler, output->history);
         output->history = NULL;
     }
@@ -571,6 +608,7 @@ static fx_rhi_result run(vkr_device *d, fx_rhi_device *device, const fx_rhi_comm
         return fx_rhi__vk_build_ray_scene(d, fx_rhi_ray_scene_of(device, c->handle)->native,
                                           c->u.ray_instances.count ? buffer_native(device, c->sampler) : NULL, c);
     case FX_RHI_CMD_SET_RAY_SCENE: return FX_RHI_UNSUPPORTED; /* the caps say no shader traces: the core refused it */
+    case FX_RHI_CMD_NAME: return FX_RHI_OK;
     case FX_RHI_CMD_TIMESTAMP: {
         /* The marks are the graphics queue's: its clock is the one they read. */
         if (!d->queries || d->list_queue != VKR_GRAPHICS) return FX_RHI_OK;
@@ -595,7 +633,7 @@ fx_rhi_result fx_rhi__vk_submit(void *impl, fx_rhi_device *device, const fx_rhi_
     if (r) return r;
     reset_bindings(d);
     for (size_t i = 0; i < count && !r; i++) {
-        r = run(d, device, &commands[i], passes);
+        if ((r = run(d, device, &commands[i], passes))) fx_rhi_stopped_at(device, i);
         d->has_work = true;
     }
     if (r) {
@@ -634,18 +672,19 @@ static fx_rhi_result submit_compute(vkr_device *d, fx_rhi_device *device, const 
     d->cmd = s->cmd, d->slot = s, d->list_queue = VKR_COMPUTE;
     reset_bindings(d);
     fx_rhi__vk_unbind(d);
-    for (size_t i = 0; i < count && !r; i++) r = run(d, device, &commands[i], NULL);
+    for (size_t i = 0; i < count && !r; i++)
+        if ((r = run(d, device, &commands[i], NULL))) fx_rhi_stopped_at(device, i);
     memcpy(d->sides, kept, sizeof kept);
     d->bound[0] = kept_bound[0], d->bound[1] = kept_bound[1];
     d->cmd = kept_cmd, d->slot = kept_slot, d->list_queue = VKR_GRAPHICS;
     VkResult vr = d->vk.endCommandBuffer(s->cmd);
-    if (vr) return fx_rhi__vk_result(vr);
+    if (vr) return fx_rhi__vk_refused(d, vr);
     uint64_t value = q->submitted + 1;
     VkPipelineStageFlags stage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
     uint32_t waits = wait_value > d->completed;
     VkTimelineSemaphoreSubmitInfo values = {VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO, NULL, waits, &wait_value, 1, &value};
     VkSubmitInfo submit = {VK_STRUCTURE_TYPE_SUBMIT_INFO, &values, waits, &d->timeline, &stage, 1, &s->cmd, 1, &q->timeline};
-    if ((vr = d->vk.queueSubmit(q->queue, 1, &submit, VK_NULL_HANDLE))) return fx_rhi__vk_result(vr);
+    if ((vr = d->vk.queueSubmit(q->queue, 1, &submit, VK_NULL_HANDLE))) return fx_rhi__vk_refused(d, vr);
     s->serial = *done = q->submitted = value;
     return r;
 }

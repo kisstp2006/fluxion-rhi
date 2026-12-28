@@ -17,6 +17,7 @@ const core_sources: []const []const u8 = &.{
     "fluxion_rhi_record.c",
     "fluxion_rhi_validate.c",
     "fluxion_rhi_timing.c",
+    "fluxion_rhi_patience.c",
     "fluxion_rhi_readback.c",
     "Null/fluxion_rhi_none.c",
 };
@@ -64,6 +65,7 @@ const d3d11_sources: []const []const u8 = &.{
 const d3d12_sources: []const []const u8 = &.{
     "D3D12/fluxion_rhi_d3d12_device.c",
     "D3D12/fluxion_rhi_d3d12_fault.c",
+    "D3D12/fluxion_rhi_d3d12_marks.c",
     "D3D12/fluxion_rhi_d3d12_queue.c",
     "D3D12/fluxion_rhi_d3d12_rays.c",
     "D3D12/fluxion_rhi_d3d12_resources.c",
@@ -194,6 +196,24 @@ pub fn build(b: *std.Build) void {
     const run_compute_test = b.addRunArtifact(compute_test);
     run_compute_test.expectExitCode(0);
     gpu_step.dependOn(&run_compute_test.step);
+
+    // zig build test-inside: the Direct3D and Vulkan backends from the
+    // inside, where what is drawn does not tell.
+    const inside_step = b.step("test-inside", "Look at the Direct3D and Vulkan backends from the inside");
+    for ([_][]const u8{ "d3d11", "d3d12", "vulkan" }, [_]bool{ own.d3d, own.d3d, own.vulkan }) |name, has| {
+        if (!has) continue;
+        const inside_mod = b.createModule(.{ .target = target, .optimize = optimize, .link_libc = true });
+        includes(b, inside_mod, own);
+        inside_mod.addIncludePath(b.path(impl_dir));
+        inside_mod.addCSourceFile(.{ .file = b.path(b.fmt(test_dir ++ "{s}_c.c", .{name})), .flags = embed_flags });
+        inside_mod.linkLibrary(static);
+        if (own.d3d) inside_mod.linkSystemLibrary("user32", .{});
+        const inside_test = b.addExecutable(.{ .name = b.fmt("fluxion-rhi-{s}-tests", .{name}), .root_module = inside_mod });
+        const run_inside_test = b.addRunArtifact(inside_test);
+        run_inside_test.expectExitCode(0);
+        inside_step.dependOn(&run_inside_test.step);
+    }
+    gpu_step.dependOn(inside_step);
 
     // zig build test-rays: ray meshes and scenes, on the software device
     // alone; test-gpu runs them on each card too.

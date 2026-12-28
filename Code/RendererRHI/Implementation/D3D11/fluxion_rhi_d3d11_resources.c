@@ -2,6 +2,8 @@
 /* Buffers, textures (their views, uploads and readback) and samplers. */
 #include "fluxion_rhi_d3d11.h"
 
+#include <stdio.h>
+
 /* ---- Buffers ------------------------------------------------------------ */
 
 static const UINT bind_of_kind[] = {D3D11_BIND_VERTEX_BUFFER, D3D11_BIND_INDEX_BUFFER, D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_UNORDERED_ACCESS};
@@ -98,6 +100,39 @@ fx_rhi_result fx_rhi__d3d11_range_view(d3d11_device *d, d3d11_buffer *b, uint32_
     return FX_RHI_OK;
 }
 
+/* A staging copy mapped where the card makes it within SOON_US, awake: a
+ * small one is made sooner than a thread that slept is awake again. */
+static bool map_soon(d3d11_device *d, ID3D11Resource *staging, D3D11_MAPPED_SUBRESOURCE *mapped) {
+    enum { SOON_US = 300, US_A_SECOND = 1000000 };
+    LARGE_INTEGER a_second, start, now;
+    QueryPerformanceFrequency(&a_second), QueryPerformanceCounter(&start);
+    ID3D11DeviceContext_Flush(d->context);
+    do {
+        HRESULT hr = ID3D11DeviceContext_Map(d->context, staging, 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, mapped);
+        if (hr != DXGI_ERROR_WAS_STILL_DRAWING) return SUCCEEDED(hr);
+        QueryPerformanceCounter(&now);
+    } while ((now.QuadPart - start.QuadPart) * US_A_SECOND < a_second.QuadPart * SOON_US);
+    return false;
+}
+
+/* And however long it takes. Asleep, but looking up now and then: Map waits
+ * inside the driver, where nobody is told anything. A card that does not
+ * answer is told of and waited for all the same: Direct3D 11 does not say how
+ * far it is, so a slow one looks alike. */
+static fx_rhi_result map_made(d3d11_device *d, ID3D11Resource *staging, D3D11_MAPPED_SUBRESOURCE *mapped) {
+    if (map_soon(d, staging, mapped)) return FX_RHI_OK;
+    fx_rhi__stall stall = {0};
+    if (d->dxgi_device && SUCCEEDED(IDXGIDevice2_EnqueueSetEvent(d->dxgi_device, d->waiting)))
+        while (WaitForSingleObject(d->waiting, d->patience.step_ms) == WAIT_TIMEOUT && SUCCEEDED(ID3D11Device_GetDeviceRemovedReason(d->device)))
+            if (fx_rhi__stalled(&d->patience, &stall, 0) == FX_RHI__TELL) {
+                char still[sizeof d->fault];
+                snprintf(still, sizeof still, FX_RHI__STILL, stall.still_ms / 1000);
+                fx_rhi__tell(&d->teller, still);
+            }
+    if (SUCCEEDED(ID3D11DeviceContext_Map(d->context, staging, 0, D3D11_MAP_READ, 0, mapped))) return FX_RHI_OK;
+    return FAILED(ID3D11Device_GetDeviceRemovedReason(d->device)) ? FX_RHI_DEVICE_LOST : FX_RHI_FAILED;
+}
+
 /* A dynamic buffer's own copy is what it holds; any other is copied into one
  * the CPU can map, which waits for the GPU to be done with it. */
 fx_rhi_result fx_rhi__d3d11_read_buffer(void *impl, void *native, size_t offset, void *out, size_t size) {
@@ -114,11 +149,10 @@ fx_rhi_result fx_rhi__d3d11_read_buffer(void *impl, void *native, size_t offset,
     D3D11_BOX box = {(UINT)offset, 0, 0, (UINT)(offset + size), 1, 1};
     ID3D11DeviceContext_CopySubresourceRegion(ctx, (ID3D11Resource *)staging, 0, 0, 0, 0, (ID3D11Resource *)b->buffer, 0, &box);
     D3D11_MAPPED_SUBRESOURCE mapped;
-    fx_rhi_result result = FX_RHI_FAILED;
-    if (SUCCEEDED(ID3D11DeviceContext_Map(ctx, (ID3D11Resource *)staging, 0, D3D11_MAP_READ, 0, &mapped))) {
+    fx_rhi_result result = map_made(d, (ID3D11Resource *)staging, &mapped);
+    if (!result) {
         memcpy(out, mapped.pData, size);
         ID3D11DeviceContext_Unmap(ctx, (ID3D11Resource *)staging, 0);
-        result = FX_RHI_OK;
     }
     D3D11_RELEASE(staging);
     return result;
@@ -423,11 +457,10 @@ fx_rhi_result fx_rhi__d3d11_read_texture(void *impl, void *native, const fx_rhi_
         ID3D11DeviceContext_CopySubresourceRegion(ctx, staging, 0, 0, 0, 0, t->resource, subresource(t, sub.mip, sub.layer), NULL);
     }
     D3D11_MAPPED_SUBRESOURCE mapped;
-    fx_rhi_result result = FX_RHI_FAILED;
-    if (SUCCEEDED(ID3D11DeviceContext_Map(ctx, staging, 0, D3D11_MAP_READ, 0, &mapped))) {
+    fx_rhi_result result = map_made(d, staging, &mapped);
+    if (!result) {
         fx_rhi_readback_convert(t->format, mapped.pData, mapped.RowPitch, w, h, out);
         ID3D11DeviceContext_Unmap(ctx, staging, 0);
-        result = FX_RHI_OK;
     }
     D3D11_RELEASE(staging);
     return result;

@@ -23,6 +23,7 @@
 #include "../D3DCommon/fluxion_rhi_d3d.h"
 #include <d3d11_1.h>
 
+#include "../fluxion_rhi_patience.h"
 #include "../fluxion_rhi_readback.h"
 #include "../fluxion_rhi_timing.h"
 
@@ -153,6 +154,10 @@ typedef struct d3d11_device {
     bool debug;
     char renderer[128];
     char fault[256]; /* what was told of a card that stopped; "" while it goes */
+    IDXGIDevice2 *dxgi_device; /* says when the card has done what it was given; NULL before Windows 8 */
+    HANDLE waiting;            /* what a wait for that sleeps on */
+    fx_rhi__patience patience;
+    fx_rhi_teller teller;
     d3d11_probe probes[FX_RHI_FORMAT_COUNT];
     fx_rhi_caps caps;
 

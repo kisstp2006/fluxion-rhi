@@ -415,6 +415,7 @@ static fx_rhi_result run(gl_device *gl, fx_rhi_device *device, const fx_rhi_comm
         fx_rhi_gl_inherit_drawn(&t->images);
         return FX_RHI_OK;
     }
+    case FX_RHI_CMD_NAME: return FX_RHI_OK;
     case FX_RHI_CMD_TIMESTAMP:
         /* The queries are the device's own context's: another window's marks nothing. */
         if (gl->timed && !gl->current) {
@@ -434,12 +435,12 @@ fx_rhi_result GLFN(submit)(void *impl, fx_rhi_device *device, const fx_rhi_comma
     gl->vao_of = NULL; /* the program may have bound its own between frames */
     for (size_t i = 0; i < count; i++) {
         fx_rhi_result result = run(gl, device, &commands[i], passes);
-        if (result != FX_RHI_OK) return result;
+        if (result != FX_RHI_OK) return fx_rhi_stopped_at(device, i), result;
     }
     if (gl->debug) {
         bool had = gl->had_error;
         gl->had_error = false;
-        if (had || gl_check(gl)) return FX_RHI_FAILED;
+        if (had || gl_check(gl)) return fx_rhi_stopped_at(device, count), FX_RHI_FAILED;
     }
     return FX_RHI_OK;
 }

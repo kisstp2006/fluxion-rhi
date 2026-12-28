@@ -99,6 +99,10 @@ static inline void fx_rhi__clear_log(fx_rhi_device *device) {
     device->log_text[0] = 0;
 }
 
+static inline bool fx_rhi__lost(const fx_rhi_device *device) { return device->vt->lost && device->vt->lost(device->impl); }
+/* What a backend's call came to: one that fails on a lost device fails for that, whatever it ran into. */
+static inline fx_rhi_result fx_rhi__outcome(const fx_rhi_device *device, fx_rhi_result r) { return r && fx_rhi__lost(device) ? FX_RHI_DEVICE_LOST : r; }
+
 /* An outside texture handed back as a render target or for depth writes:
  * drawn into and copied, never sampled. */
 static inline bool fx_rhi__never_sampled(const fx_rhi_texture_entry *texture) {

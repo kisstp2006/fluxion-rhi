@@ -93,7 +93,7 @@ static fx_rhi_result set_storage_texture(d3d11_device *d, fx_rhi_device *device,
  * the input assembler, which may hold it from this submit or the last. */
 static void barrier(d3d11_device *d, fx_rhi_device *device, const fx_rhi_command *c) {
     uint32_t after = c->u.barrier.after;
-    if (c->slot == FX_RHI_BARRIER_ALL || c->u.barrier.before == after) return;
+    if (c->slot == FX_RHI_BARRIER_ALL) return;
     bool texture = c->slot == FX_RHI_BARRIER_TEXTURE;
     const void *native = texture ? fx_rhi_texture_of(device, c->handle)->native : (void *)buffer_of(device, c->handle);
     d3d11_dispatching *g = &d->dispatching;
@@ -110,6 +110,7 @@ static void barrier(d3d11_device *d, fx_rhi_device *device, const fx_rhi_command
         take_out_views(d);
         return;
     }
+    if (c->u.barrier.before == after) return; /* the input assembler has let go of it */
     static ID3D11Buffer *const none[D3D11_VERTEX_SLOTS];
     static const UINT zeros[D3D11_VERTEX_SLOTS];
     ID3D11DeviceContext_IASetVertexBuffers(d->context, 0, D3D11_VERTEX_SLOTS, (ID3D11Buffer **)none, zeros, zeros);
@@ -434,6 +435,7 @@ static fx_rhi_result run(d3d11_device *d, fx_rhi_device *device, const fx_rhi_co
         ID3D11DeviceContext_GenerateMips(ctx, srv);
         return FX_RHI_OK;
     }
+    case FX_RHI_CMD_NAME: return FX_RHI_OK;
     case FX_RHI_CMD_TIMESTAMP: {
         if (!d->timed) return FX_RHI_OK;
         bool first;
@@ -458,7 +460,8 @@ fx_rhi_result fx_rhi__d3d11_submit(void *impl, fx_rhi_device *device, const fx_r
     d->views_bound = FX_RHI_MAX_TEXTURE_SLOTS; /* not known: all of them */
     d->pipeline = NULL;
     fx_rhi_result result = FX_RHI_OK;
-    for (size_t i = 0; i < count && result == FX_RHI_OK; i++) result = run(d, device, &commands[i], passes);
+    for (size_t i = 0; i < count && result == FX_RHI_OK; i++)
+        if ((result = run(d, device, &commands[i], passes))) fx_rhi_stopped_at(device, i);
     if (result == FX_RHI_OK && d->debug && FX_D3D_FAILED(fx_d3d_d3d11_removed_reason(d->device))) result = FX_RHI_DEVICE_LOST;
     return result;
 }

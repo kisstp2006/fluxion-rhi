@@ -7,6 +7,7 @@
 #include "fluxion_rhi_vulkan.h"
 
 #include <math.h>
+#include <stdio.h>
 #if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -69,6 +70,7 @@ typedef struct vkr_enabled {
     VkPhysicalDeviceSubgroupSizeControlFeatures subgroups;
     VkPhysicalDeviceMeshShaderFeaturesEXT mesh;
     VkPhysicalDeviceAccelerationStructureFeaturesKHR rays;
+    VkPhysicalDeviceRobustness2FeaturesEXT robust;
     VkPhysicalDeviceDynamicRenderingFeatures dynamic;
     VkPhysicalDeviceVulkan12Properties v12_limits;
     VkPhysicalDeviceMeshShaderPropertiesEXT mesh_limits;
@@ -167,6 +169,14 @@ static void compute_caps(vkr_device *d, const vkr_enabled *enabled, uint32_t bin
 static const char *renderer(void *impl) { return ((vkr_device *)impl)->renderer; }
 static void caps(void *impl, fx_rhi_caps *out) { *out = ((vkr_device *)impl)->caps; }
 
+static bool lost(void *impl) { return ((vkr_device *)impl)->lost; }
+
+static const char *fault(void *impl) {
+    vkr_device *d = impl;
+    if (d->lost && !d->fault[0]) snprintf(d->fault, sizeof d->fault, "the graphics card stopped: its driver says that the device is lost");
+    return d->fault;
+}
+
 static bool vulkan_instance(void *impl, uintptr_t *instance, const void **gipa) {
     vkr_device *d = impl;
     *instance = (uintptr_t)d->instance;
@@ -212,7 +222,7 @@ static bool timings(void *impl, fx_rhi_timings *out) {
         uint64_t pairs[FX_RHI_MAX_TIMESTAMPS][2], ticks[FX_RHI_MAX_TIMESTAMPS] = {0};
         VkResult r = d->vk.getQueryPoolResults(d->device, d->queries, fx_rhi_timing_base(set), FX_RHI_MAX_TIMESTAMPS, sizeof pairs, pairs, sizeof pairs[0],
                                                VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT);
-        if (r != VK_SUCCESS && r != VK_NOT_READY) break;
+        if (fx_rhi__vk_told(d, r) && r != VK_NOT_READY) break;
         bool done = true;
         for (uint32_t m = 0; m < FX_RHI_MAX_TIMESTAMPS; m++)
             if (kept >> m & 1) done &= pairs[m][1] != 0, ticks[m] = pairs[m][0];
@@ -257,16 +267,20 @@ static void open_pipeline_cache(vkr_device *d, const fx_rhi_shader_cache *cache)
     if (kept && cache->release) cache->release(cache->context, kept);
 }
 
+/* The driver keeps threads apart in its cache. What could not be read, as
+ * where a pipeline came in between, stays unsaved, for the next time. */
 void fx_rhi__vk_save_pipeline_cache(vkr_device *d) {
-    if (!d->pipelines_unsaved || !d->pipeline_cache || !d->has_cache || !d->cache.store) return;
-    d->pipelines_unsaved = 0;
+    uint32_t saved = d->pipelines_unsaved;
+    if (!saved || !d->pipeline_cache || !d->has_cache || !d->cache.store) return;
     size_t size = 0;
     if (d->vk.getPipelineCacheData(d->device, d->pipeline_cache, &size, NULL) || !size) return;
     uint8_t *bytes = malloc(sizeof cache_magic + size);
     if (!bytes) return;
     memcpy(bytes, cache_magic, sizeof cache_magic);
-    if (!d->vk.getPipelineCacheData(d->device, d->pipeline_cache, &size, bytes + sizeof cache_magic))
+    if (!d->vk.getPipelineCacheData(d->device, d->pipeline_cache, &size, bytes + sizeof cache_magic)) {
         d->cache.store(d->cache.context, d->cache_key, bytes, sizeof cache_magic + size);
+        d->pipelines_unsaved -= saved;
+    }
     free(bytes);
 }
 
@@ -280,12 +294,21 @@ void fx_rhi__vk_frame_shown(vkr_device *d) {
 
 /* ---- Closing ------------------------------------------------------------ */
 
+/* A card that was given up may be at it still: then only the program's side
+ * goes, and what the driver made is left, its library loaded. */
 static void close_device(void *impl) {
     vkr_device *d = impl;
     if (d->device) {
         fx_rhi__vk_flush(d);
-        fx_rhi__vk_wait_idle(d);
+        bool idle = fx_rhi__vk_wait_idle(d);
         fx_rhi__vk_save_pipeline_cache(d);
+        if (!idle) {
+            free(d->graves);
+            free(d->outside);
+            free(d);
+            return;
+        }
+        d->completed = d->compute.completed = UINT64_MAX; /* what only a list never handed over named goes too */
         fx_rhi__vk_free_dummies(d);
         fx_rhi__vk_collect(d);
         fx_rhi__vk_close_rays(d);
@@ -340,6 +363,8 @@ static const fx_rhi_backend_vtable vtable = {
     .close = close_device,
     .renderer = renderer,
     .caps = caps,
+    .fault = fault,
+    .lost = lost,
     .create_buffer = fx_rhi__vk_create_buffer,
     .destroy_buffer = fx_rhi__vk_destroy_buffer,
     .update_buffer = fx_rhi__vk_update_buffer,
@@ -382,6 +407,8 @@ static const fx_rhi_backend_vtable vtable = {
     .drop_later = fx_rhi__vk_drop_later,
     .submit = fx_rhi__vk_submit,
     .submit_to = fx_rhi__vk_submit_to,
+    .point_now = fx_rhi__vk_point_now,
+    .point_passed = fx_rhi__vk_point_passed,
     .fence_reached = fx_rhi__vk_fence_reached,
     .wait_fence = fx_rhi__vk_wait_fence,
     .memory = memory_of,
@@ -481,7 +508,7 @@ typedef struct vkr_candidate {
     VkPhysicalDeviceProperties properties;
     uint32_t family, compute_family, compute_index;
     uint64_t luid; /* 0 where the driver has none valid */
-    bool needs_extension, swapchain, portability, mesh, rays, subgroup_extension, memory_requirements2, dedicated, budget;
+    bool needs_extension, swapchain, portability, mesh, rays, robust, subgroup_extension, memory_requirements2, dedicated, budget;
     bool shared; /* Windows' handles to memory and semaphores */
 } vkr_candidate;
 
@@ -504,6 +531,7 @@ static bool usable(vkr_device *d, VkPhysicalDevice pd, vkr_candidate *out) {
     out->mesh = fx_vk_has_extension(have, count, VK_EXT_MESH_SHADER_EXTENSION_NAME);
     out->rays = fx_vk_has_extension(have, count, VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME) &&
                 fx_vk_has_extension(have, count, VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME);
+    out->robust = fx_vk_has_extension(have, count, VK_EXT_ROBUSTNESS_2_EXTENSION_NAME);
     out->subgroup_extension = out->needs_extension && fx_vk_has_extension(have, count, VK_EXT_SUBGROUP_SIZE_CONTROL_EXTENSION_NAME);
     out->memory_requirements2 = fx_vk_has_extension(have, count, VK_KHR_GET_MEMORY_REQUIREMENTS_2_EXTENSION_NAME);
     out->dedicated = fx_vk_has_extension(have, count, VK_KHR_DEDICATED_ALLOCATION_EXTENSION_NAME);
@@ -573,9 +601,9 @@ static fx_rhi_result pick_device(vkr_device *d, const fx_rhi_device_desc *desc, 
 /* What the device offers of what fluxion-rhi uses, turned on: storage in
  * every stage, indirect draws (counted too), meshlets, bindless tables,
  * timeline semaphores for the compute queue, ray structures and the buffer
- * addresses they are built from, dynamic rendering; and what the
- * upscaler's shaders take wherever the device lists it, half floats, 16-bit
- * integers and storage, and a chosen subgroup size. */
+ * addresses they are built from, descriptors of nothing, dynamic rendering;
+ * and what the upscaler's shaders take wherever the device lists it, half
+ * floats, 16-bit integers and storage, and a chosen subgroup size. */
 static void choose_features(vkr_device *d, const vkr_candidate *c, vkr_enabled *on) {
     bool sized = c->properties.apiVersion >= VK_API_VERSION_1_3 || c->subgroup_extension;
     vkr_enabled offered = {
@@ -584,12 +612,14 @@ static void choose_features(vkr_device *d, const vkr_candidate *c, vkr_enabled *
         .subgroups = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES},
         .mesh = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT},
         .rays = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR},
+        .robust = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT},
     };
     offered.v11.pNext = &offered.v12;
     void **end = &offered.v12.pNext; /* of the chain, where its next structure goes */
     if (sized) *end = &offered.subgroups, end = &offered.subgroups.pNext;
     if (c->mesh) *end = &offered.mesh, end = &offered.mesh.pNext;
-    if (c->rays) *end = &offered.rays;
+    if (c->rays) *end = &offered.rays, end = &offered.rays.pNext;
+    if (c->robust) *end = &offered.robust;
     VkPhysicalDeviceFeatures2 f2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &offered.v11};
     d->in.getPhysicalDeviceFeatures2(d->physical, &f2);
     const VkPhysicalDeviceFeatures *has = &f2.features;
@@ -635,6 +665,7 @@ static void choose_features(vkr_device *d, const vkr_candidate *c, vkr_enabled *
         },
         .mesh = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT, .taskShader = meshlets, .meshShader = meshlets},
         .rays = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR, .accelerationStructure = rays},
+        .robust = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT, .nullDescriptor = offered.robust.nullDescriptor},
         .dynamic = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES, NULL, VK_TRUE},
         .v12_limits = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES},
         .mesh_limits = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_PROPERTIES_EXT},
@@ -647,6 +678,7 @@ static void choose_features(vkr_device *d, const vkr_candidate *c, vkr_enabled *
     if (sized) *end = &on->subgroups, end = &on->subgroups.pNext;
     if (meshlets) *end = &on->mesh, end = &on->mesh.pNext;
     if (rays) *end = &on->rays, end = &on->rays.pNext;
+    if (on->robust.nullDescriptor) *end = &on->robust, end = &on->robust.pNext;
     *end = &on->dynamic;
     if (d->in.getPhysicalDeviceProperties2) {
         end = &on->v12_limits.pNext;
@@ -663,7 +695,7 @@ static void choose_features(vkr_device *d, const vkr_candidate *c, vkr_enabled *
 static fx_rhi_result make_device(vkr_device *d, const vkr_candidate *c, vkr_enabled *on, const fx_rhi_vulkan_hooks *hooks) {
     d->physical = c->physical, d->properties = c->properties, d->family = c->family, d->luid = c->luid;
     choose_features(d, c, on);
-    const char *extensions[11];
+    const char *extensions[12];
     uint32_t n = 0;
     if (c->swapchain) extensions[n++] = VK_KHR_SWAPCHAIN_EXTENSION_NAME;
     if (c->needs_extension) extensions[n++] = VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME;
@@ -671,6 +703,7 @@ static fx_rhi_result make_device(vkr_device *d, const vkr_candidate *c, vkr_enab
     if (on->mesh.meshShader) extensions[n++] = VK_EXT_MESH_SHADER_EXTENSION_NAME;
     if (on->rays.accelerationStructure)
         extensions[n++] = VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME, extensions[n++] = VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME;
+    if (on->robust.nullDescriptor) extensions[n++] = VK_EXT_ROBUSTNESS_2_EXTENSION_NAME;
     if (c->subgroup_extension && on->subgroups.subgroupSizeControl) extensions[n++] = VK_EXT_SUBGROUP_SIZE_CONTROL_EXTENSION_NAME;
     /* Core since Vulkan 1.1, and turned on by their old names too, which the upscaler looks their commands up by. */
     if (c->memory_requirements2) extensions[n++] = VK_KHR_GET_MEMORY_REQUIREMENTS_2_EXTENSION_NAME;
@@ -730,6 +763,7 @@ static fx_rhi_result make_device(vkr_device *d, const vkr_candidate *c, vkr_enab
     fx_rhi__vk_open_rays(d);
     d->in.getPhysicalDeviceMemoryProperties(d->physical, &d->memory);
     d->tells_memory = c->budget;
+    d->nulls = on->robust.nullDescriptor;
     d->unified = d->properties.deviceType != VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
     d->uniform_range = d->properties.limits.maxUniformBufferRange;
     memcpy(d->renderer, d->properties.deviceName, sizeof d->renderer);
@@ -835,6 +869,8 @@ bool fx_rhi__vulkan_loader_available(void) {
 fx_rhi_result fx_rhi__vulkan_open(const fx_rhi_device_desc *desc, void **impl, const fx_rhi_backend_vtable **out) {
     vkr_device *d = calloc(1, sizeof *d);
     if (!d) return FX_RHI_OUT_OF_MEMORY;
+    d->patience = fx_rhi__patience_of(desc->software);
+    if (desc->teller) d->teller = *desc->teller;
     fx_rhi_result r = FX_RHI_NO_DEVICE;
     vkr_candidate chosen;
     vkr_enabled on;

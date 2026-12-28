@@ -199,7 +199,7 @@ fx_rhi_result fx_rhi__vk_read_later(void *impl, void *native, size_t offset, siz
 bool fx_rhi__vk_take_later(void *impl, void *pending, void *out, size_t size) {
     vkr_device *d = impl;
     vkr_version *landing = pending;
-    if (!fx_rhi__vk_idle(d, landing)) return false;
+    if (!fx_rhi__vk_idle(d, landing) || d->lost) return false; /* a lost device's fences pass, whatever was copied */
     memcpy(out, landing->mapped, size);
     fx_rhi__vk_free_version(d, landing);
     free(landing);

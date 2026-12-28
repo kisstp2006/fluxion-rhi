@@ -115,15 +115,21 @@ void fx_rhi__d3d12_open_library(d3d12_device *d, const fx_rhi_shader_cache *cach
     ID3D12Device1_Release(device1);
 }
 
+/* Nothing is stored between the asking of its size and its writing out. What
+ * could not be written out stays unsaved, for the next time. */
 void fx_rhi__d3d12_save_library(d3d12_device *d) {
     if (!d->pipelines_unsaved || !d->library) return;
-    d->pipelines_unsaved = 0;
+    AcquireSRWLockExclusive(&d->storing);
+    uint32_t saved = d->pipelines_unsaved;
     SIZE_T size = ID3D12PipelineLibrary_GetSerializedSize(d->library);
     uint8_t *bytes = size ? calloc(1, LIBRARY_HEADER + size) : NULL;
-    if (!bytes) return;
-    memcpy(bytes, library_magic, sizeof library_magic);
-    if (SUCCEEDED(ID3D12PipelineLibrary_Serialize(d->library, bytes + LIBRARY_HEADER, size)))
+    bool written = bytes && SUCCEEDED(ID3D12PipelineLibrary_Serialize(d->library, bytes + LIBRARY_HEADER, size));
+    ReleaseSRWLockExclusive(&d->storing);
+    if (written) {
+        memcpy(bytes, library_magic, sizeof library_magic);
         d->cache.store(d->cache.context, d->library_key, bytes, LIBRARY_HEADER + size);
+        d->pipelines_unsaved -= saved;
+    }
     free(bytes);
 }
 
@@ -137,8 +143,10 @@ static void hash_code(fx_rhi_sha256 *h, D3D12_SHADER_BYTECODE code) {
     if (code.BytecodeLength) fx_rhi_sha256_update(h, code.pShaderBytecode, code.BytecodeLength);
 }
 
+static const char digits[] = "0123456789abcdef";
+static uint32_t digit_of(WCHAR c) { return c <= '9' ? c - '0' : c - 'a' + 10u; }
+
 static d3d12_name name_of(fx_rhi_sha256 *h) {
-    static const char digits[] = "0123456789abcdef";
     uint8_t key[32];
     fx_rhi_sha256_final(h, key);
     d3d12_name name;
@@ -193,19 +201,34 @@ typedef struct d3d12_mesh_stream {
 
 enum { MADE_GRAPHICS, MADE_COMPUTE, MADE_STREAM };
 
-/* From the library where it is there; else made, and put there. */
+static HRESULT load_state(d3d12_device *d, const d3d12_name *name, int kind, const void *desc, ID3D12PipelineState **out) {
+    const GUID *iid = &fx_rhi_iid_d3d12_pipeline;
+    SRWLOCK *lock = &d->loading[digit_of(name->text[0])];
+    HRESULT hr = E_FAIL;
+    AcquireSRWLockExclusive(lock);
+    if (kind == MADE_GRAPHICS) hr = ID3D12PipelineLibrary_LoadGraphicsPipeline(d->library, name->text, desc, iid, (void **)out);
+    if (kind == MADE_COMPUTE) hr = ID3D12PipelineLibrary_LoadComputePipeline(d->library, name->text, desc, iid, (void **)out);
+    if (kind == MADE_STREAM && d->library1) hr = ID3D12PipelineLibrary1_LoadPipeline(d->library1, name->text, desc, iid, (void **)out);
+    ReleaseSRWLockExclusive(lock);
+    return hr;
+}
+
+static void store_state(d3d12_device *d, const d3d12_name *name, ID3D12PipelineState *state) {
+    AcquireSRWLockShared(&d->storing);
+    if (SUCCEEDED(ID3D12PipelineLibrary_StorePipeline(d->library, name->text, state))) d->pipelines_unsaved++, d->quiet_frames = 0;
+    ReleaseSRWLockShared(&d->storing);
+}
+
+/* From the library where it is there; else made, beside whatever other
+ * threads make, and put there. */
 static HRESULT make_state(d3d12_device *d, const d3d12_name *name, int kind, const void *desc, ID3D12PipelineState **out) {
     const GUID *iid = &fx_rhi_iid_d3d12_pipeline;
-    HRESULT hr = E_FAIL;
-    if (name && kind == MADE_GRAPHICS) hr = ID3D12PipelineLibrary_LoadGraphicsPipeline(d->library, name->text, desc, iid, (void **)out);
-    if (name && kind == MADE_COMPUTE) hr = ID3D12PipelineLibrary_LoadComputePipeline(d->library, name->text, desc, iid, (void **)out);
-    if (name && kind == MADE_STREAM && d->library1) hr = ID3D12PipelineLibrary1_LoadPipeline(d->library1, name->text, desc, iid, (void **)out);
+    HRESULT hr = name ? load_state(d, name, kind, desc, out) : E_FAIL;
     if (SUCCEEDED(hr)) return hr;
     if (kind == MADE_GRAPHICS) hr = ID3D12Device_CreateGraphicsPipelineState(d->device, desc, iid, (void **)out);
     if (kind == MADE_COMPUTE) hr = ID3D12Device_CreateComputePipelineState(d->device, desc, iid, (void **)out);
     if (kind == MADE_STREAM) hr = ID3D12Device2_CreatePipelineState(d->device2, desc, iid, (void **)out);
-    if (SUCCEEDED(hr) && name && (kind != MADE_STREAM || d->library1) && SUCCEEDED(ID3D12PipelineLibrary_StorePipeline(d->library, name->text, *out)))
-        d->pipelines_unsaved++, d->quiet_frames = 0;
+    if (SUCCEEDED(hr) && name && (kind != MADE_STREAM || d->library1)) store_state(d, name, *out);
     return hr;
 }
 

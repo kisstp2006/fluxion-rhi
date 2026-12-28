@@ -63,6 +63,24 @@ void fx_rhi__settle(fx_rhi_device *device) {
     device->moved_count = 0;
 }
 
+void fx_rhi_stopped_at(fx_rhi_device *device, size_t at) {
+    for (size_t i = 0; i < at; i++) {
+        const fx_rhi_command *c = &device->list.commands[i];
+        switch (c->kind) {
+        case FX_RHI_CMD_BARRIER: {
+            fx_rhi_buffer_entry *b = c->slot == FX_RHI_BARRIER_BUFFER ? fx_rhi__pool_get(&device->buffers, c->handle) : NULL;
+            fx_rhi_texture_entry *t = c->slot == FX_RHI_BARRIER_TEXTURE ? fx_rhi__pool_get(&device->textures, c->handle) : NULL;
+            if (b) b->access = (uint8_t)c->u.barrier.after;
+            if (t && !t->outside) t->access = (uint8_t)c->u.barrier.after;
+            break;
+        }
+        case FX_RHI_CMD_BUILD_RAY_MESH: fx_rhi_ray_mesh_of(device, c->handle)->built = true; break;
+        case FX_RHI_CMD_BUILD_RAY_SCENE: fx_rhi_ray_scene_of(device, c->handle)->built = true; break;
+        default: break;
+        }
+    }
+}
+
 static uint8_t buffer_access(const fx_rhi_device *device, const fx_rhi_buffer_entry *b) { return access_now(device, b->access, b->pending, b->listed); }
 static uint8_t texture_access(const fx_rhi_device *device, const fx_rhi_texture_entry *t) { return access_now(device, t->access, t->pending, t->listed); }
 
@@ -652,6 +670,9 @@ fx_rhi_result fx_rhi__validate(fx_rhi_device *device, fx_rhi_queue queue) {
             if (state.queue == FX_RHI_QUEUE_COMPUTE) REFUSE_AT("timestamp on the compute queue - mark the graphics queue's list");
             if (in_pass) REFUSE_AT("timestamp inside a pass");
             if (c->slot >= FX_RHI_MAX_TIMESTAMPS) REFUSE_AT("timestamp: past the last mark, 31");
+            break;
+        case FX_RHI_CMD_NAME:
+            if (c->slot > FX_RHI_MAX_NAME) REFUSE_AT("name: longer than 40 bytes");
             break;
         case FX_RHI_CMD_UPSCALE:
             if ((r = check_upscale(device, at, fx_rhi_upscale_of(device, c->slot), state.queue, in_pass))) return r;

@@ -749,6 +749,24 @@ static void a_table_picks_by_index(fx_rhi_device *device) {
         FX_CHECK(fx_rhi_update_buffer(device, look, 0, pick, sizeof pick) == FX_RHI_OK);
     }
 
+    /* What is submitted reads the table it was given: one made in its place
+     * once it is gone, and filled before the card has got to it, is another. */
+    fx_rhi_begin(device);
+    fx_rhi_cmd_begin_pass(device, &pass);
+    fx_rhi_cmd_set_pipeline(device, picked);
+    fx_rhi_cmd_set_bindless(device, table);
+    fx_rhi_cmd_set_uniform_buffer(device, 0, look, 0, 0);
+    fx_rhi_cmd_draw(device, 3, 1, 0);
+    fx_rhi_cmd_end_pass(device);
+    FX_CHECK(submit(device) == FX_RHI_OK);
+    fx_rhi_destroy_bindless(device, table);
+    FX_REQUIRE(said(device, fx_rhi_create_bindless(device, &bd, &table), "create_bindless") == FX_RHI_OK);
+    for (uint32_t i = 0; i < TEXTURES; i++) FX_CHECK(fx_rhi_bindless_texture(device, table, i, textures[1]) == FX_RHI_OK);
+    FX_REQUIRE(read_back(device, t));
+    const uint8_t *p = pixel(SIDE / 2, SIDE / 2, SIDE);
+    printf("  drawn from a table destroyed since: %u %u %u\n", p[0], p[1], p[2]);
+    FX_CHECK(!memcmp(p, colors[0], 4));
+
     fx_rhi_destroy_texture(device, t);
     fx_rhi_destroy_buffer(device, look);
     fx_rhi_destroy_pipeline(device, picked);
@@ -1184,6 +1202,198 @@ static void a_surface_never_drawn_into_closes(const fx_rhi_device_desc *desc) {
 }
 #endif
 
+/* ---- Points ------------------------------------------------------------- */
+
+/* Nothing is passed before it was handed over, on either queue, and asking
+ * does not hand it over; a device that keeps no count is past everything. */
+static void a_point_is_passed_once_the_card_is(fx_rhi_device *device) {
+    fx_rhi_backend backend = fx_rhi_device_info(device).backend;
+    bool counts = backend == FX_RHI_D3D12 || backend == FX_RHI_VULKAN;
+    FX_CHECK(fx_rhi_point_passed(device, (fx_rhi_point){{0}}));
+    fx_rhi_begin(device);
+    FX_CHECK(submit(device) == FX_RHI_OK); /* an empty list is a list */
+    fx_rhi_point point = fx_rhi_point_now(device);
+    bool before = fx_rhi_point_passed(device, point), again = fx_rhi_point_passed(device, point);
+    FX_CHECK(fx_rhi_flush(device) == FX_RHI_OK);
+    fx_rhi_point after = fx_rhi_point_now(device);
+    if (has(device, FX_RHI_FEATURE_ASYNC_COMPUTE)) {
+        fx_rhi_fence done;
+        fx_rhi_begin(device);
+        FX_CHECK(fx_rhi_submit_to(device, FX_RHI_QUEUE_COMPUTE, (fx_rhi_fence){0}, &done) == FX_RHI_OK);
+        fx_rhi_point beside = fx_rhi_point_now(device);
+        FX_CHECK(beside.values[FX_RHI_QUEUE_COMPUTE] == after.values[FX_RHI_QUEUE_COMPUTE] + 1);
+        FX_CHECK(fx_rhi_wait_fence(device, done) == FX_RHI_OK);
+    }
+    fx_rhi_buffer word = storage(device, 0, 4, NULL);
+    read_word(device, word, 0); /* waits for everything before it */
+    bool passed = fx_rhi_point_passed(device, point);
+    printf("  a point: %s while its list is open, %s once its bytes are back\n", before || again ? "passed" : "not passed", passed ? "passed" : "not passed");
+    FX_CHECK(before == !counts && again == !counts && passed);
+    FX_CHECK(!memcmp(&point, &after, sizeof point)); /* handing it over is no more work */
+    fx_rhi_destroy_buffer(device, word);
+}
+
+/* ---- What is not bound -------------------------------------------------- */
+
+/* What a submit binds is bound for it alone: the same shader in the next one
+ * writes nowhere until that binds something too. */
+static void what_is_not_bound_is_nothing(fx_rhi_device *device) {
+    const fx_rhi_caps *caps = fx_rhi_device_caps(device);
+    if (!caps->limits.max_storage_textures || !(caps->formats[FX_RHI_RGBA8_UNORM].flags & FX_RHI_FORMAT_STORAGE)) return;
+    static const uint32_t zero[GROUP], look_of[4] = {BIAS};
+    fx_rhi_buffer look = buffer_of(device, FX_RHI_UNIFORM_BUFFER, 0, sizeof look_of, look_of);
+    fx_rhi_buffer values = storage(device, 0, sizeof zero, zero), counter = storage(device, 0, 4, zero), drawn = storage(device, 0, 4, zero);
+    fx_rhi_texture_desc desc = {.width = RAMP, .height = RAMP, .format = FX_RHI_RGBA8_UNORM,
+                                .usage = FX_RHI_USAGE_STORAGE | FX_RHI_USAGE_RENDER_TARGET | FX_RHI_USAGE_SAMPLED};
+    fx_rhi_texture picture, t = target(device);
+    FX_REQUIRE(said(device, fx_rhi_create_texture(device, &desc, &picture), "create_texture") == FX_RHI_OK);
+    fx_rhi_pipeline fill = compute_pipeline(device, fill_hlsl, WORDS(fill_spv)), ramp = compute_pipeline(device, ramp_hlsl, WORDS(ramp_spv)), count = {0};
+    fx_rhi_shader_desc sd = {.hlsl = {.vertex = fullscreen_vertex_hlsl, .fragment = count_pixel_hlsl},
+                             .spirv = {.vertex = WORDS(fullscreen_vertex_spv), .fragment = WORDS(count_pixel_spv)}};
+    bool drawing = has(device, FX_RHI_FEATURE_GRAPHICS_STORAGE);
+    if (drawing) count = draw_pipeline(device, &sd, false);
+    fx_rhi_pass_desc pass = clear_to_black(t), wipe = clear_to_black(picture);
+    for (int bound = 1; bound >= 0; bound--) {
+        fx_rhi_begin(device);
+        fx_rhi_cmd_begin_pass(device, &wipe);
+        fx_rhi_cmd_end_pass(device);
+        fx_rhi_cmd_barrier_buffer(device, values, FX_RHI_ACCESS_STORAGE);
+        fx_rhi_cmd_barrier_buffer(device, counter, FX_RHI_ACCESS_STORAGE);
+        fx_rhi_cmd_barrier_buffer(device, drawn, FX_RHI_ACCESS_STORAGE);
+        fx_rhi_cmd_barrier_texture(device, picture, FX_RHI_ACCESS_STORAGE);
+        fx_rhi_cmd_set_pipeline(device, fill);
+        fx_rhi_cmd_set_uniform_buffer(device, 0, look, 0, 0);
+        if (bound) fx_rhi_cmd_set_storage_buffer(device, 0, values, 0, 0), fx_rhi_cmd_set_storage_buffer(device, 1, counter, 0, 0);
+        fx_rhi_cmd_dispatch(device, 1, 1, 1);
+        fx_rhi_cmd_set_pipeline(device, ramp);
+        if (bound) fx_rhi_cmd_set_storage_texture(device, 0, picture, 0);
+        fx_rhi_cmd_dispatch(device, RAMP_GROUPS, RAMP_GROUPS, 1);
+        if (drawing) {
+            fx_rhi_cmd_begin_pass(device, &pass);
+            fx_rhi_cmd_set_pipeline(device, count);
+            if (bound) fx_rhi_cmd_set_storage_buffer(device, 0, drawn, 0, 0);
+            fx_rhi_cmd_draw(device, 3, 1, 0);
+            fx_rhi_cmd_end_pass(device);
+        }
+        fx_rhi_cmd_barrier_texture(device, picture, FX_RHI_ACCESS_READ);
+        FX_CHECK(submit(device) == FX_RHI_OK);
+    }
+    uint32_t threads = read_word(device, counter, 0), fragments = read_word(device, drawn, 0);
+    fx_rhi_subresource sub = {0, 0};
+    FX_CHECK(said(device, fx_rhi_read_texture(device, picture, &sub, pixels, RAMP * RAMP * 4), "read_texture") == FX_RHI_OK);
+    const uint8_t *last = pixel(RAMP - 1, RAMP - 1, RAMP);
+    printf("  with nothing bound after: %u of %u threads counted, %u of %u pixels, %u drawn into the picture\n", threads, (unsigned)GROUP, fragments,
+           (unsigned)(drawing ? SIDE * SIDE : 0), last[0]);
+    FX_CHECK(threads == GROUP && fragments == (drawing ? SIDE * SIDE : 0) && last[0] == 0);
+    fx_rhi_destroy_pipeline(device, fill), fx_rhi_destroy_pipeline(device, ramp);
+    if (drawing) fx_rhi_destroy_pipeline(device, count);
+    fx_rhi_destroy_texture(device, picture), fx_rhi_destroy_texture(device, t);
+    fx_rhi_destroy_buffer(device, look), fx_rhi_destroy_buffer(device, values), fx_rhi_destroy_buffer(device, counter), fx_rhi_destroy_buffer(device, drawn);
+}
+
+/* And within a submit: a binding ends with its pass, and a barrier lets go of
+ * the slots that hold its resource for what it is no longer open to. The same
+ * shaders then write nowhere, which reads as zero after it too, and read
+ * another texture than that one. */
+static void what_is_let_go_of_is_nothing(fx_rhi_device *device) {
+    const fx_rhi_caps *caps = fx_rhi_device_caps(device);
+    static const uint32_t zero[GROUP], look_of[4] = {BIAS};
+    fx_rhi_buffer look = buffer_of(device, FX_RHI_UNIFORM_BUFFER, 0, sizeof look_of, look_of);
+    fx_rhi_buffer values = storage(device, 0, sizeof zero, zero), counter = storage(device, 0, 4, zero), drawn = storage(device, 0, 4, zero);
+    fx_rhi_buffer doubled = storage(device, 0, sizeof zero, NULL);
+    fx_rhi_pipeline fill = compute_pipeline(device, fill_hlsl, WORDS(fill_spv)), scale = compute_pipeline(device, scale_hlsl, WORDS(scale_spv));
+    fx_rhi_begin(device);
+    fx_rhi_cmd_barrier_buffer(device, values, FX_RHI_ACCESS_STORAGE);
+    fx_rhi_cmd_barrier_buffer(device, counter, FX_RHI_ACCESS_STORAGE);
+    fx_rhi_cmd_set_pipeline(device, fill);
+    fx_rhi_cmd_set_uniform_buffer(device, 0, look, 0, 0);
+    fx_rhi_cmd_set_storage_buffer(device, 0, values, 0, 0);
+    fx_rhi_cmd_set_storage_buffer(device, 1, counter, 0, 0);
+    fx_rhi_cmd_dispatch(device, 1, 1, 1);
+    fx_rhi_cmd_barrier_buffer(device, values, FX_RHI_ACCESS_READ);
+    fx_rhi_cmd_barrier_buffer(device, counter, FX_RHI_ACCESS_READ);
+    fx_rhi_cmd_dispatch(device, 1, 1, 1);
+    fx_rhi_cmd_barrier_buffer(device, doubled, FX_RHI_ACCESS_STORAGE);
+    fx_rhi_cmd_set_pipeline(device, scale); /* slot 0, which fill wrote into with nothing there, into slot 1 */
+    fx_rhi_cmd_set_storage_buffer(device, 1, doubled, 0, 0);
+    fx_rhi_cmd_dispatch(device, 1, 1, 1);
+    FX_CHECK(submit(device) == FX_RHI_OK);
+    uint32_t threads = read_word(device, counter, 0), nothing[GROUP];
+    FX_CHECK(said(device, fx_rhi_read_buffer(device, doubled, 0, nothing, sizeof nothing), "read_buffer") == FX_RHI_OK);
+    uint32_t kept = 0;
+    for (uint32_t i = 0; i < GROUP; i++) kept += nothing[i] != 0;
+    printf("  a buffer after its barrier to READ: %u of %u threads counted, %u words written to nothing read back\n", threads, (unsigned)GROUP, kept);
+    FX_CHECK(threads == GROUP && read_word(device, values, 4) == 3 + BIAS && !kept);
+    fx_rhi_destroy_pipeline(device, fill), fx_rhi_destroy_pipeline(device, scale), fx_rhi_destroy_buffer(device, doubled);
+
+    if (has(device, FX_RHI_FEATURE_GRAPHICS_STORAGE)) {
+        fx_rhi_shader_desc sd = {.hlsl = {.vertex = fullscreen_vertex_hlsl, .fragment = count_pixel_hlsl},
+                                 .spirv = {.vertex = WORDS(fullscreen_vertex_spv), .fragment = WORDS(count_pixel_spv)}};
+        fx_rhi_pipeline count = draw_pipeline(device, &sd, false);
+        fx_rhi_texture t = target(device);
+        fx_rhi_pass_desc pass = clear_to_black(t);
+        fx_rhi_begin(device);
+        fx_rhi_cmd_barrier_buffer(device, drawn, FX_RHI_ACCESS_STORAGE);
+        for (int bound = 1; bound >= 0; bound--) {
+            fx_rhi_cmd_begin_pass(device, &pass);
+            fx_rhi_cmd_set_pipeline(device, count);
+            if (bound) fx_rhi_cmd_set_storage_buffer(device, 0, drawn, 0, 0);
+            fx_rhi_cmd_draw(device, 3, 1, 0);
+            fx_rhi_cmd_end_pass(device);
+        }
+        FX_CHECK(submit(device) == FX_RHI_OK);
+        uint32_t fragments = read_word(device, drawn, 0);
+        printf("  a buffer after its pass: %u of %u pixels\n", fragments, (unsigned)(SIDE * SIDE));
+        FX_CHECK(fragments == SIDE * SIDE);
+        fx_rhi_destroy_pipeline(device, count), fx_rhi_destroy_texture(device, t);
+    }
+
+    if (caps->limits.max_storage_textures && caps->formats[FX_RHI_RGBA8_UNORM].flags & FX_RHI_FORMAT_STORAGE) {
+        enum { BLUE = 2 }; /* ramp's is a half in every texel, which neither black nor white is */
+        fx_rhi_pipeline ramp = compute_pipeline(device, ramp_hlsl, WORDS(ramp_spv)), texel = compute_pipeline(device, texel_hlsl, WORDS(texel_spv));
+        fx_rhi_texture_desc desc = {.width = RAMP, .height = RAMP, .format = FX_RHI_RGBA8_UNORM,
+                                    .usage = FX_RHI_USAGE_STORAGE | FX_RHI_USAGE_RENDER_TARGET | FX_RHI_USAGE_SAMPLED};
+        fx_rhi_texture picture;
+        fx_rhi_sampler sampler;
+        fx_rhi_buffer texels[2] = {storage(device, 0, RAMP * RAMP * 4, NULL), storage(device, 0, RAMP * RAMP * 4, NULL)};
+        FX_REQUIRE(said(device, fx_rhi_create_texture(device, &desc, &picture), "create_texture") == FX_RHI_OK);
+        FX_REQUIRE(fx_rhi_create_sampler(device, &(fx_rhi_sampler_desc){0}, &sampler) == FX_RHI_OK);
+        fx_rhi_pass_desc wipe = clear_to_black(picture);
+        fx_rhi_begin(device);
+        fx_rhi_cmd_barrier_texture(device, picture, FX_RHI_ACCESS_STORAGE);
+        fx_rhi_cmd_set_pipeline(device, ramp);
+        fx_rhi_cmd_set_storage_texture(device, 0, picture, 0);
+        fx_rhi_cmd_dispatch(device, RAMP_GROUPS, RAMP_GROUPS, 1);
+        fx_rhi_cmd_barrier_texture(device, picture, FX_RHI_ACCESS_READ);
+        fx_rhi_cmd_set_pipeline(device, texel);
+        for (int i = 0; i < 2; i++) {
+            fx_rhi_cmd_barrier_buffer(device, texels[i], FX_RHI_ACCESS_STORAGE);
+            if (!i) fx_rhi_cmd_set_texture(device, 0, picture, sampler);
+            else fx_rhi_cmd_barrier_texture(device, picture, FX_RHI_ACCESS_STORAGE);
+            fx_rhi_cmd_set_storage_buffer(device, 0, texels[i], 0, 0);
+            fx_rhi_cmd_dispatch(device, RAMP_GROUPS, RAMP_GROUPS, 1);
+            fx_rhi_cmd_barrier_buffer(device, texels[i], FX_RHI_ACCESS_READ);
+        }
+        fx_rhi_cmd_barrier_texture(device, picture, FX_RHI_ACCESS_READ);
+        fx_rhi_cmd_begin_pass(device, &wipe);
+        fx_rhi_cmd_end_pass(device);
+        fx_rhi_cmd_set_pipeline(device, ramp);
+        fx_rhi_cmd_dispatch(device, RAMP_GROUPS, RAMP_GROUPS, 1);
+        FX_CHECK(submit(device) == FX_RHI_OK);
+        uint32_t last = (RAMP * RAMP - 1) * 4, read[2] = {read_word(device, texels[0], last), read_word(device, texels[1], last)};
+        fx_rhi_subresource sub = {0, 0};
+        FX_CHECK(said(device, fx_rhi_read_texture(device, picture, &sub, pixels, RAMP * RAMP * 4), "read_texture") == FX_RHI_OK);
+        const uint8_t *drawn_last = pixel(RAMP - 1, RAMP - 1, RAMP);
+        printf("  a texture after its barrier to STORAGE is read as %08x, not %08x; after one to READ %u is drawn into it\n", read[1], read[0], drawn_last[0]);
+        uint8_t half = (uint8_t)(read[0] >> 8 * BLUE), other = (uint8_t)(read[1] >> 8 * BLUE);
+        FX_CHECK((half == 127 || half == 128) && (other == 0 || other == WHITE) && drawn_last[0] == 0);
+        fx_rhi_destroy_pipeline(device, ramp), fx_rhi_destroy_pipeline(device, texel);
+        fx_rhi_destroy_texture(device, picture), fx_rhi_destroy_sampler(device, sampler);
+        fx_rhi_destroy_buffer(device, texels[0]), fx_rhi_destroy_buffer(device, texels[1]);
+    }
+    fx_rhi_destroy_buffer(device, look), fx_rhi_destroy_buffer(device, values), fx_rhi_destroy_buffer(device, counter), fx_rhi_destroy_buffer(device, drawn);
+}
+
 /* ---- Each device -------------------------------------------------------- */
 
 static void features_line(fx_rhi_device *device) {
@@ -1229,6 +1439,9 @@ static void on(fx_rhi_backend backend, const fx_rhi_gl_hooks *gl, bool software,
     the_core_refuses_compute_misused(device);
     a_dispatch_writes_and_reads_a_texture(device);
     a_draw_writes_storage(device);
+    what_is_not_bound_is_nothing(device);
+    what_is_let_go_of_is_nothing(device);
+    a_point_is_passed_once_the_card_is(device);
     indirect_draws_read_their_arguments(device);
     meshlets_draw(device);
     a_table_picks_by_index(device);

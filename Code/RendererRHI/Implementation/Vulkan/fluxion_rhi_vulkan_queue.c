@@ -4,6 +4,8 @@
  * staging; layout moves and barriers. */
 #include "fluxion_rhi_vulkan.h"
 
+#include <stdio.h>
+
 fx_rhi_result fx_rhi__vk_result(VkResult r) {
     switch (r) {
     case VK_SUCCESS: return FX_RHI_OK;
@@ -14,52 +16,115 @@ fx_rhi_result fx_rhi__vk_result(VkResult r) {
     }
 }
 
+/* The same, and a device the driver calls lost stays so. */
+fx_rhi_result fx_rhi__vk_told(vkr_device *d, VkResult r) {
+    if (r == VK_ERROR_DEVICE_LOST) d->lost = d->gone = true;
+    return fx_rhi__vk_result(r);
+}
+
+/* A list that was not taken leaves the layouts kept for its pictures untrue:
+ * nothing more is recorded, as on a device that is lost. What the card was
+ * given before it does all the same, and is waited for. */
+fx_rhi_result fx_rhi__vk_refused(vkr_device *d, VkResult r) {
+    if (fx_rhi__vk_told(d, r) != FX_RHI_DEVICE_LOST && !d->fault[0])
+        snprintf(d->fault, sizeof d->fault, "the graphics card's driver refused a list of commands (%d): the device is lost with it", (int)r);
+    d->lost = true;
+    return FX_RHI_DEVICE_LOST;
+}
+
 /* ---- The ring ----------------------------------------------------------- */
 
 void fx_rhi__vk_poll(vkr_device *d) {
     for (uint32_t i = 0; i < VKR_SLOTS; i++) {
         const vkr_slot *s = &d->slots[i];
-        if (s->serial > d->completed && d->vk.getFenceStatus(d->device, s->fence) == VK_SUCCESS) d->completed = s->serial;
+        if (s->serial > d->completed && fx_rhi__vk_told(d, d->vk.getFenceStatus(d->device, s->fence)) == FX_RHI_OK) d->completed = s->serial;
     }
     vkr_compute *c = &d->compute;
     uint64_t value;
-    if (c->submitted > c->completed && !d->more.getSemaphoreCounterValue(d->device, c->timeline, &value) && value > c->completed) c->completed = value;
+    if (c->submitted > c->completed && !fx_rhi__vk_told(d, d->more.getSemaphoreCounterValue(d->device, c->timeline, &value)) && value > c->completed)
+        c->completed = value;
 }
+
+static bool all_done(const vkr_device *d) { return d->completed >= d->submitted && d->compute.completed >= d->compute.submitted; }
 
 bool fx_rhi__vk_idle(vkr_device *d, const vkr_version *v) {
     if (v->busy[VKR_GRAPHICS] > d->completed || v->busy[VKR_COMPUTE] > d->compute.completed) fx_rhi__vk_poll(d);
     return v->busy[VKR_GRAPHICS] <= d->completed && v->busy[VKR_COMPUTE] <= d->compute.completed;
 }
 
+/* Every wait for the card there is goes in steps, so that one that stopped
+ * or does not answer holds nobody for ever: whether to wait another, after
+ * one that ended with r. With all that was handed over done it is not the
+ * card that is waited for, but the screen: a window nobody sees may be shown
+ * nothing for as long as it is hidden. */
+bool fx_rhi__vk_goes_on(vkr_device *d, fx_rhi__stall *stall, VkResult r) {
+    if (fx_rhi__vk_told(d, r) == FX_RHI_OK || r != VK_TIMEOUT) return false;
+    fx_rhi__vk_poll(d);
+    if (d->gone) return false;
+    if (all_done(d)) return *stall = (fx_rhi__stall){0}, true;
+    char still[sizeof d->fault];
+    switch (fx_rhi__stalled(&d->patience, stall, d->completed + d->compute.completed)) {
+    case FX_RHI__WAIT_ON: break;
+    case FX_RHI__TELL:
+        snprintf(still, sizeof still, FX_RHI__STILL, stall->still_ms / 1000);
+        fx_rhi__tell(&d->teller, still);
+        break;
+    case FX_RHI__GIVE_UP:
+        d->lost = d->gone = d->given_up = true;
+        snprintf(d->fault, sizeof d->fault, FX_RHI__GIVEN_UP, stall->still_ms / 1000);
+        fx_rhi__tell(&d->teller, d->fault);
+        return false;
+    }
+    return true;
+}
+
 /* A serial no slot holds any more was waited for when its slot came round:
- * the queue does them in order. */
+ * the queue does them in order. OK only where the device is not lost. */
 fx_rhi_result fx_rhi__vk_wait_for(vkr_device *d, uint64_t serial) {
-    if (serial <= d->completed) return FX_RHI_OK;
+    if (serial <= d->completed || d->gone) return d->lost ? FX_RHI_DEVICE_LOST : FX_RHI_OK;
+    VkResult r = VK_SUCCESS;
     for (uint32_t i = 0; i < VKR_SLOTS; i++) {
         if (d->slots[i].serial != serial) continue;
-        VkResult r = d->vk.waitForFences(d->device, 1, &d->slots[i].fence, VK_TRUE, UINT64_MAX);
-        if (r) return fx_rhi__vk_result(r);
+        fx_rhi__stall stall = {0};
+        do r = d->vk.waitForFences(d->device, 1, &d->slots[i].fence, VK_TRUE, vkr_step(d));
+        while (fx_rhi__vk_goes_on(d, &stall, r));
         break;
     }
-    d->completed = serial;
-    return FX_RHI_OK;
+    if (!r && serial > d->completed) d->completed = serial;
+    return d->lost ? FX_RHI_DEVICE_LOST : fx_rhi__vk_result(r);
+}
+
+fx_rhi_result fx_rhi__vk_wait_semaphore(vkr_device *d, VkSemaphore semaphore, uint64_t value) {
+    if (d->gone) return FX_RHI_DEVICE_LOST;
+    VkSemaphoreWaitInfo wi = {VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, NULL, 0, 1, &semaphore, &value};
+    fx_rhi__stall stall = {0};
+    VkResult r;
+    do r = d->more.waitSemaphores(d->device, &wi, vkr_step(d));
+    while (fx_rhi__vk_goes_on(d, &stall, r));
+    return d->lost ? FX_RHI_DEVICE_LOST : fx_rhi__vk_result(r);
 }
 
 fx_rhi_result fx_rhi__vk_wait_compute(vkr_device *d, uint64_t value) {
     vkr_compute *c = &d->compute;
-    if (value <= c->completed) return FX_RHI_OK;
-    VkSemaphoreWaitInfo wi = {VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, NULL, 0, 1, &c->timeline, &value};
-    VkResult r = d->more.waitSemaphores(d->device, &wi, UINT64_MAX);
-    if (r) return fx_rhi__vk_result(r);
-    c->completed = value;
-    return FX_RHI_OK;
+    if (value <= c->completed) return d->lost ? FX_RHI_DEVICE_LOST : FX_RHI_OK;
+    fx_rhi_result r = fx_rhi__vk_wait_semaphore(d, c->timeline, value);
+    if (!r && value > c->completed) c->completed = value;
+    return r;
 }
 
-void fx_rhi__vk_wait_idle(vkr_device *d) {
+/* What was handed over first, and then what no serial counts, a present and
+ * the signal it waits for. Whether anything may be freed now: not while a
+ * card that was given up may be at it still. */
+bool fx_rhi__vk_wait_idle(vkr_device *d) {
+    fx_rhi__vk_wait_for(d, d->submitted);
+    fx_rhi__vk_wait_compute(d, d->compute.submitted);
+    fx_rhi__vk_poll(d);
+    if (d->given_up && !all_done(d)) return false;
     d->vk.deviceWaitIdle(d->device);
     d->completed = d->submitted;
     d->compute.completed = d->compute.submitted;
     fx_rhi__vk_collect(d);
+    return true;
 }
 
 static void free_grave(vkr_device *d, const vkr_grave *g) {
@@ -70,6 +135,7 @@ static void free_grave(vkr_device *d, const vkr_grave *g) {
     case VKR_GRAVE_PIPELINE: fx_rhi__vk_free_pipeline(d, g->u.pipeline); break;
     case VKR_GRAVE_POOL: d->vk.destroyDescriptorPool(d->device, g->u.pool, NULL); break;
     case VKR_GRAVE_PLACED: fx_rhi__vk_free_placed(d, &g->u.placed); break;
+    case VKR_GRAVE_SURFACE: fx_rhi__vk_free_surface(d, g->u.surface); break;
     }
 }
 
@@ -96,15 +162,26 @@ void fx_rhi__vk_bury(vkr_device *d, vkr_grave grave) {
         if (!grown) {
             /* No room to wait: wait now instead. */
             fx_rhi__vk_flush(d);
-            fx_rhi__vk_wait_idle(d);
-            free_grave(d, &grave);
+            if (fx_rhi__vk_wait_idle(d)) free_grave(d, &grave);
             return;
         }
         d->graves = grown, d->grave_capacity = capacity;
     }
-    grave.serial[VKR_GRAPHICS] = d->recording ? vkr_serial(d) : d->submitted;
-    grave.serial[VKR_COMPUTE] = d->compute.submitted;
+    const fx_rhi_point now = fx_rhi__vk_point_now(d);
+    memcpy(grave.serial, now.values, sizeof grave.serial);
     d->graves[d->grave_count++] = grave;
+}
+
+/* Everything handed over so far, and the open recording. */
+fx_rhi_point fx_rhi__vk_point_now(void *impl) {
+    const vkr_device *d = impl;
+    return (fx_rhi_point){{[VKR_GRAPHICS] = d->recording ? vkr_serial(d) : d->submitted, [VKR_COMPUTE] = d->compute.submitted}};
+}
+
+bool fx_rhi__vk_point_passed(void *impl, fx_rhi_point point) {
+    vkr_device *d = impl;
+    if (point.values[VKR_GRAPHICS] > d->completed || point.values[VKR_COMPUTE] > d->compute.completed) fx_rhi__vk_poll(d);
+    return point.values[VKR_GRAPHICS] <= d->completed && point.values[VKR_COMPUTE] <= d->compute.completed;
 }
 
 /* A new command buffer has nothing bound: both points' pipelines and every
@@ -146,7 +223,7 @@ fx_rhi_result fx_rhi__vk_record(vkr_device *d) {
     return FX_RHI_OK;
 }
 
-fx_rhi_result fx_rhi__vk_ensure(vkr_device *d) { return d->recording ? FX_RHI_OK : fx_rhi__vk_record(d); }
+fx_rhi_result fx_rhi__vk_ensure(vkr_device *d) { return d->lost ? FX_RHI_DEVICE_LOST : d->recording ? FX_RHI_OK : fx_rhi__vk_record(d); }
 
 /* Handed to the queue, waiting there for every image this recording
  * acquired and for the compute queue's value it was told to, and counted on
@@ -155,8 +232,9 @@ fx_rhi_result fx_rhi__vk_ensure(vkr_device *d) { return d->recording ? FX_RHI_OK
 fx_rhi_result fx_rhi__vk_finish(vkr_device *d) {
     vkr_slot *s = &d->slots[d->at];
     d->recording = false;
+    if (d->lost) return FX_RHI_DEVICE_LOST;
     VkResult vr = d->vk.endCommandBuffer(d->cmd);
-    if (vr) return fx_rhi__vk_result(vr);
+    if (vr) return fx_rhi__vk_refused(d, vr);
     VkSemaphore waits[VKR_SURFACES + 1];
     uint64_t values[VKR_SURFACES + 1] = {0}, serial = vkr_serial(d);
     VkPipelineStageFlags stages[VKR_SURFACES + 1];
@@ -168,12 +246,12 @@ fx_rhi_result fx_rhi__vk_finish(vkr_device *d) {
     VkTimelineSemaphoreSubmitInfo values_info = {VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO, NULL, count, values, 1, &serial};
     VkSubmitInfo submit = {VK_STRUCTURE_TYPE_SUBMIT_INFO, counted ? &values_info : NULL, count, waits, stages, 1, &d->cmd, counted, &d->timeline};
     d->acquired_count = 0;
-    if ((vr = d->vk.resetFences(d->device, 1, &s->fence)) || (vr = d->vk.queueSubmit(d->queue, 1, &submit, s->fence))) return fx_rhi__vk_result(vr);
+    if ((vr = d->vk.resetFences(d->device, 1, &s->fence)) || (vr = d->vk.queueSubmit(d->queue, 1, &submit, s->fence))) return fx_rhi__vk_refused(d, vr);
     s->serial = ++d->submitted;
     return FX_RHI_OK;
 }
 
-fx_rhi_result fx_rhi__vk_flush(vkr_device *d) { return d->recording ? fx_rhi__vk_finish(d) : FX_RHI_OK; }
+fx_rhi_result fx_rhi__vk_flush(vkr_device *d) { return d->recording ? fx_rhi__vk_finish(d) : d->lost ? FX_RHI_DEVICE_LOST : FX_RHI_OK; }
 
 /* A submit that failed part-way: its pass ended (every texture back where it
  * waits), what the ray meshes it built need asked, its outside textures

@@ -7,33 +7,36 @@
 enum { ARENA_MOST = 16 << 20 }; /* larger uploads have a staging buffer of their own */
 
 /* The root signature on each side a list has, the visible heaps, and the
- * table of null storage textures a binding tier of 2 wants set whether a
- * shader reads it or not - and below tier 3, which reads no table it is not
- * told to, the null storage buffers too. */
+ * null storage buffers and textures: a table never set is no promise of
+ * nothing on any binding tier, and below 3 has to be set whether a shader
+ * reads it or not. */
 void fx_rhi__d3d12_open_list(d3d12_device *d, ID3D12GraphicsCommandList *list, bool graphics) {
     ID3D12DescriptorHeap *heaps[2] = {d->ring_srv_heap, d->ring_sampler_heap};
     ID3D12GraphicsCommandList_SetDescriptorHeaps(list, 2, heaps);
     D3D12_GPU_DESCRIPTOR_HANDLE nulls = d3d12_gpu_at(d->ring_srv_gpu, D3D12_NULL_IMAGES, d->srv_step);
     D3D12_GPU_DESCRIPTOR_HANDLE no_storage = d3d12_gpu_at(d->ring_srv_gpu, D3D12_NULL_STORAGE, d->srv_step);
-    bool images = d->tier >= D3D12_RESOURCE_BINDING_TIER_2, storage = d->tier < D3D12_RESOURCE_BINDING_TIER_3;
+    bool images = d->tier >= D3D12_RESOURCE_BINDING_TIER_2;
     ID3D12GraphicsCommandList_SetComputeRootSignature(list, d->root);
-    for (UINT i = 0; storage && i < D3D12_STORAGE_BUFFERS; i++)
+    for (UINT i = 0; i < D3D12_STORAGE_BUFFERS; i++)
         ID3D12GraphicsCommandList_SetComputeRootDescriptorTable(list, D3D12_ROOT_STORAGE + i, no_storage);
     if (images) ID3D12GraphicsCommandList_SetComputeRootDescriptorTable(list, D3D12_ROOT_IMAGES, nulls);
     if (!graphics) return;
+    memset(d->said_storage, 0, sizeof d->said_storage);
     ID3D12GraphicsCommandList_SetGraphicsRootSignature(list, d->root);
-    for (UINT i = 0; storage && i < D3D12_STORAGE_BUFFERS; i++)
+    for (UINT i = 0; i < D3D12_STORAGE_BUFFERS; i++)
         ID3D12GraphicsCommandList_SetGraphicsRootDescriptorTable(list, D3D12_ROOT_STORAGE + i, no_storage);
     if (images) ID3D12GraphicsCommandList_SetGraphicsRootDescriptorTable(list, D3D12_ROOT_IMAGES, nulls);
 }
 
 /* The next slot, once the GPU is done with what was recorded there last. */
 fx_rhi_result fx_rhi__d3d12_begin_recording(d3d12_device *d) {
+    if (d->lost) return FX_RHI_DEVICE_LOST;
     d->at = (d->at + 1) % D3D12_SLOTS;
     d3d12_slot *slot = &d->slots[d->at];
     fx_rhi_result r = fx_rhi__d3d12_wait_for(d, slot->value);
     if (r) return r;
     fx_rhi__d3d12_collect(d);
+    if (d->lost) return FX_RHI_DEVICE_LOST;
     if (FAILED(ID3D12CommandAllocator_Reset(slot->allocator)) || FAILED(ID3D12GraphicsCommandList_Reset(d->graphics_list, slot->allocator, NULL)))
         return FX_RHI_FAILED;
     d->recording = true;
@@ -51,76 +54,124 @@ fx_rhi_result fx_rhi__d3d12_begin_recording(d3d12_device *d) {
     return FX_RHI_OK;
 }
 
-/* Close, execute and signal the next value, without waiting for it. */
+/* Close, execute and signal the next value, without waiting for it. A device
+ * that is gone takes both without a word, but its fence is past every value:
+ * so each list handed over asks, once, whether there is a card still. */
 fx_rhi_result fx_rhi__d3d12_execute(d3d12_device *d) {
     d->recording = false;
-    if (FAILED(ID3D12GraphicsCommandList_Close(d->graphics_list))) return FX_RHI_FAILED;
+    if (d->lost) return FX_RHI_DEVICE_LOST;
+    fx_rhi__d3d12_mark_end(d);
+    HRESULT hr = ID3D12GraphicsCommandList_Close(d->graphics_list);
+    if (FAILED(hr)) return fx_rhi__d3d12_refused(d, hr, false);
     ID3D12CommandList *lists[1] = {(ID3D12CommandList *)d->graphics_list};
     ID3D12CommandQueue_ExecuteCommandLists(d->queue, 1, lists);
-    if (FAILED(ID3D12CommandQueue_Signal(d->queue, d->fence, ++d->fence_value))) return FX_RHI_FAILED;
+    if (FAILED(hr = ID3D12CommandQueue_Signal(d->queue, d->fence, ++d->fence_value))) return fx_rhi__d3d12_refused(d, hr, true);
     d->slots[d->at].value = d->fence_value;
-    if (d->debug && FAILED(ID3D12Device_GetDeviceRemovedReason(d->device))) return FX_RHI_DEVICE_LOST;
-    return FX_RHI_OK;
+    fx_rhi__d3d12_done(d, D3D12_GRAPHICS, d->fence_value);
+    return d->lost ? FX_RHI_DEVICE_LOST : FX_RHI_OK;
 }
 
-fx_rhi_result fx_rhi__d3d12_flush(d3d12_device *d) { return d->recording ? fx_rhi__d3d12_execute(d) : FX_RHI_OK; }
+fx_rhi_result fx_rhi__d3d12_flush(d3d12_device *d) { return d->recording ? fx_rhi__d3d12_execute(d) : d->lost ? FX_RHI_DEVICE_LOST : FX_RHI_OK; }
 
-/* Until the GPU reaches value, sleeping rather than spinning. */
-fx_rhi_result fx_rhi__d3d12_wait_for(d3d12_device *d, uint64_t value) {
-    if (value <= d->completed) return FX_RHI_OK;
-    d->completed = ID3D12Fence_GetCompletedValue(d->fence);
-    if (value <= d->completed) return FX_RHI_OK;
-    if (FAILED(ID3D12Fence_SetEventOnCompletion(d->fence, value, NULL))) return FX_RHI_DEVICE_LOST;
-    if (value > d->completed) d->completed = value;
-    return FX_RHI_OK;
+/* How far a queue is, asked of its fence. The fence of a device that is
+ * gone says its highest value: past everything, though none of it was done. */
+static void look(d3d12_device *d, uint32_t queue) {
+    ID3D12Fence *fence = queue == D3D12_COMPUTE ? d->compute.fence : d->fence;
+    uint64_t *completed = queue == D3D12_COMPUTE ? &d->compute.completed : &d->completed;
+    uint64_t now = fence ? ID3D12Fence_GetCompletedValue(fence) : 0;
+    if (now > *completed) *completed = now;
+    if (now == UINT64_MAX) d->lost = d->gone = true;
 }
 
-/* Whether the compute queue is past value, without waiting. */
-bool fx_rhi__d3d12_compute_done(d3d12_device *d, uint64_t value) {
-    if (value <= d->compute.completed) return true;
-    if (!d->compute.fence) return false;
-    uint64_t now = ID3D12Fence_GetCompletedValue(d->compute.fence);
-    if (now > d->compute.completed) d->compute.completed = now;
-    return value <= d->compute.completed;
+/* Whether a queue is past value, without waiting. */
+bool fx_rhi__d3d12_done(d3d12_device *d, uint32_t queue, uint64_t value) {
+    const uint64_t *completed = queue == D3D12_COMPUTE ? &d->compute.completed : &d->completed;
+    if (value > *completed) look(d, queue);
+    return value <= *completed;
+}
+
+/* Whether the device is lost, also where nothing was handed over since that would say so. */
+bool fx_rhi__d3d12_lost(void *impl) {
+    d3d12_device *d = impl;
+    if (FAILED(ID3D12Device_GetDeviceRemovedReason(d->device))) d->lost = d->gone = true;
+    return d->lost;
+}
+
+/* Every wait for the card there is: until a queue reaches value, asleep, but
+ * looking up now and then, so that a card that stopped or does not answer
+ * holds nobody for ever. OK only where the work is done. */
+fx_rhi_result fx_rhi__d3d12_wait(d3d12_device *d, uint32_t queue, uint64_t value) {
+    if (fx_rhi__d3d12_done(d, queue, value) || d->gone) return d->lost ? FX_RHI_DEVICE_LOST : FX_RHI_OK;
+    ID3D12Fence_SetEventOnCompletion(queue == D3D12_COMPUTE ? d->compute.fence : d->fence, value, d->waiting);
+    for (fx_rhi__stall stall = {.done = fx_rhi__d3d12_progress(d)}; !d->gone;) {
+        WaitForSingleObject(d->waiting, d->patience.step_ms); /* or an earlier wait's value, reached late: it is looked at */
+        look(d, D3D12_GRAPHICS), look(d, D3D12_COMPUTE);
+        if (fx_rhi__d3d12_done(d, queue, value)) break;
+        if (fx_rhi__d3d12_lost(d) && d->gone) break;
+        switch (fx_rhi__stalled(&d->patience, &stall, fx_rhi__d3d12_progress(d))) {
+        case FX_RHI__WAIT_ON: break;
+        case FX_RHI__TELL: fx_rhi__d3d12_tell_still(d, stall.still_ms); break;
+        case FX_RHI__GIVE_UP: fx_rhi__d3d12_give_up(d, stall.still_ms); break;
+        }
+    }
+    return d->lost ? FX_RHI_DEVICE_LOST : FX_RHI_OK;
 }
 
 /* Everything so far done on both queues, a present's own work too: what a
  * swap chain's buffers need before they are let go. */
 void fx_rhi__d3d12_wait_idle(d3d12_device *d) {
     fx_rhi__d3d12_flush(d);
-    if (FAILED(ID3D12CommandQueue_Signal(d->queue, d->fence, ++d->fence_value))) return;
-    fx_rhi__d3d12_wait_for(d, d->fence_value);
-    if (!fx_rhi__d3d12_compute_done(d, d->compute.fence_value) &&
-        SUCCEEDED(ID3D12Fence_SetEventOnCompletion(d->compute.fence, d->compute.fence_value, NULL)))
-        d->compute.completed = d->compute.fence_value;
+    HRESULT hr = d->gone ? S_OK : ID3D12CommandQueue_Signal(d->queue, d->fence, ++d->fence_value);
+    if (FAILED(hr)) fx_rhi__d3d12_refused(d, hr, true);
+    fx_rhi__d3d12_wait(d, D3D12_GRAPHICS, d->fence_value);
+    fx_rhi__d3d12_wait(d, D3D12_COMPUTE, d->compute.fence_value);
     fx_rhi__d3d12_collect(d);
 }
 
+static void give_span(d3d12_spans *spans, uint32_t first) {
+    for (uint32_t i = 0; i < spans->count; i++) {
+        if (spans->used[i].first != first) continue;
+        memmove(&spans->used[i], &spans->used[i + 1], (spans->count - i - 1) * sizeof spans->used[0]);
+        spans->count--;
+        return;
+    }
+}
+
+static void lay_to_rest(d3d12_device *d, const d3d12_grave *grave) {
+    if (grave->what) IUnknown_Release(grave->what);
+    else if (grave->spans) give_span(grave->spans, grave->place);
+    else fx_rhi__give(&d->storage_views, grave->place);
+}
+
 void fx_rhi__d3d12_collect(d3d12_device *d) {
-    uint64_t now = ID3D12Fence_GetCompletedValue(d->fence);
-    if (now > d->completed) d->completed = now;
-    fx_rhi__d3d12_compute_done(d, UINT64_MAX);
+    look(d, D3D12_GRAPHICS), look(d, D3D12_COMPUTE);
     for (uint32_t i = 0; i < d->grave_count;) {
-        if (d->graves[i].value[D3D12_GRAPHICS] > d->completed || d->graves[i].value[D3D12_COMPUTE] > d->compute.completed) {
+        const uint64_t *until = d->graves[i].until.values;
+        if (until[D3D12_GRAPHICS] > d->completed || until[D3D12_COMPUTE] > d->compute.completed) {
             i++;
             continue;
         }
-        if (d->graves[i].what) IUnknown_Release(d->graves[i].what);
-        else fx_rhi__give(&d->storage_views, d->graves[i].view);
+        lay_to_rest(d, &d->graves[i]);
         d->graves[i] = d->graves[--d->grave_count];
     }
 }
 
-/* Released once both queues are past everything executed so far and the
- * open list, which may use it too; at once where they already are. */
-static void lay_to_rest(d3d12_device *d, IUnknown *what, uint32_t view) {
-    if (what) IUnknown_Release(what);
-    else fx_rhi__give(&d->storage_views, view);
+/* Everything executed so far, and the open list. */
+fx_rhi_point fx_rhi__d3d12_point_now(void *impl) {
+    const d3d12_device *d = impl;
+    return (fx_rhi_point){{[D3D12_GRAPHICS] = d->recording ? d->fence_value + 1 : d->fence_value, [D3D12_COMPUTE] = d->compute.fence_value}};
 }
 
-static void bury(d3d12_device *d, IUnknown *what, uint32_t view) {
-    if (!d->recording && d->completed >= d->fence_value && fx_rhi__d3d12_compute_done(d, d->compute.fence_value)) {
-        lay_to_rest(d, what, view);
+bool fx_rhi__d3d12_point_passed(void *impl, fx_rhi_point point) {
+    return fx_rhi__d3d12_done(impl, D3D12_GRAPHICS, point.values[D3D12_GRAPHICS]) && fx_rhi__d3d12_done(impl, D3D12_COMPUTE, point.values[D3D12_COMPUTE]);
+}
+
+/* Let go once both queues are past everything there is now, which may use
+ * it too; at once where they already are. */
+static void bury(d3d12_device *d, d3d12_grave grave) {
+    grave.until = fx_rhi__d3d12_point_now(d);
+    if (!d->recording && d->completed >= d->fence_value && fx_rhi__d3d12_done(d, D3D12_COMPUTE, d->compute.fence_value)) {
+        lay_to_rest(d, &grave);
         return;
     }
     if (d->grave_count == d->grave_capacity) {
@@ -129,20 +180,22 @@ static void bury(d3d12_device *d, IUnknown *what, uint32_t view) {
         if (!grown) {
             /* No room to wait: wait now instead. */
             fx_rhi__d3d12_wait_idle(d);
-            lay_to_rest(d, what, view);
+            lay_to_rest(d, &grave);
             return;
         }
         d->graves = grown, d->grave_capacity = capacity;
     }
-    d->graves[d->grave_count++] = (d3d12_grave){{d->recording ? d->fence_value + 1 : d->fence_value, d->compute.fence_value}, what, view};
+    d->graves[d->grave_count++] = grave;
 }
 
 void fx_rhi__d3d12_bury(d3d12_device *d, void *what) {
-    if (what) bury(d, what, 0);
+    if (what) bury(d, (d3d12_grave){.what = what});
 }
 
-/* A storage view is read by the lists that bound it: given back after them. */
-void fx_rhi__d3d12_bury_view(d3d12_device *d, uint32_t view) { bury(d, NULL, view); }
+/* A storage view is read by the lists that bound it: given back after them.
+ * So is a table's part of the visible heaps. */
+void fx_rhi__d3d12_bury_view(d3d12_device *d, uint32_t view) { bury(d, (d3d12_grave){.place = view}); }
+void fx_rhi__d3d12_bury_span(d3d12_device *d, d3d12_spans *spans, uint32_t first) { bury(d, (d3d12_grave){.spans = spans, .place = first}); }
 
 void fx_rhi__d3d12_barrier(d3d12_device *d, ID3D12Resource *resource, UINT subresource, D3D12_RESOURCE_STATES from, D3D12_RESOURCE_STATES to) {
     D3D12_RESOURCE_BARRIER b = {.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION, .Transition = {resource, subresource, from, to}};

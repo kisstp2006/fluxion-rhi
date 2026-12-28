@@ -127,6 +127,8 @@ static void close_device(void *impl) {
     release_stamps(d);
     for (uint32_t stage = 0; stage < 2; stage++)
         for (uint32_t i = 0; i < D3D11_UNIFORM_SLOTS; i++) D3D11_RELEASE(d->range_buffers[stage][i]);
+    D3D11_RELEASE(d->dxgi_device);
+    if (d->waiting) CloseHandle(d->waiting);
     D3D11_RELEASE(d->context1);
     D3D11_RELEASE(d->context);
     /* An outside image's owner may outlive this device and then keeps Direct3D's
@@ -139,6 +141,7 @@ static void close_device(void *impl) {
 }
 
 static const GUID iid_dxgi_device = {0x54ec77fa, 0x1377, 0x44e6, {0x8c, 0x32, 0x88, 0xfd, 0x5f, 0x44, 0xc8, 0x4c}};
+static const GUID iid_dxgi_device2 = {0x05008617, 0xfbfd, 0x4051, {0xa7, 0x90, 0x14, 0x48, 0x84, 0xb4, 0xf6, 0xa9}};
 
 /* The LUID of the card the device runs on, asked of its DXGI device; 0 if it says none. */
 static uint64_t adapter_luid(ID3D11Device *device) {
@@ -164,6 +167,8 @@ static bool memory_of(void *impl, fx_rhi_memory *out) {
     d3d11_device *d = impl;
     return fx_rhi_dxgi_memory(&d->dxgi, adapter_luid(d->device), out);
 }
+
+static bool lost(void *impl) { return FAILED(ID3D11Device_GetDeviceRemovedReason(((d3d11_device *)impl)->device)); }
 
 static const char *fault(void *impl) {
     d3d11_device *d = impl;
@@ -251,6 +256,7 @@ static const fx_rhi_backend_vtable vtable = {
     .submit = fx_rhi__d3d11_submit,
     .memory = memory_of,
     .fault = fault,
+    .lost = lost,
     .timings = timings,
     .read_buffer = fx_rhi__d3d11_read_buffer,
     .read_later = fx_rhi__d3d11_read_later,
@@ -298,6 +304,10 @@ fx_rhi_result fx_rhi__d3d11_open(const fx_rhi_device_desc *desc, void **impl, co
         return FX_RHI_NO_DEVICE;
     }
     d->debug = desc->debug;
+    d->patience = fx_rhi__patience_of(desc->software);
+    if (desc->teller) d->teller = *desc->teller;
+    d->waiting = CreateEventA(NULL, FALSE, FALSE, NULL);
+    if (!d->waiting || FAILED(ID3D11Device_QueryInterface(d->device, &iid_dxgi_device2, (void **)&d->dxgi_device))) d->dxgi_device = NULL;
     if (FAILED(ID3D11DeviceContext_QueryInterface(d->context, &fx_rhi_iid_context1, (void **)&d->context1))) d->context1 = NULL;
     fx_rhi_hlsl_init(&d->hlsl, desc);
     make_stamps(d);

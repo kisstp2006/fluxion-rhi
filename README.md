@@ -135,12 +135,35 @@ waiting, so a renderer can read what a frame measured a frame or two later;
 Direct3D 11, 12 and Vulkan copy storage buffers that way, and anything else is
 read at once.
 
+A binding ends with its pass, or its submit, and a storage or texture slot
+lets go of what a barrier takes away from it. What a shader reads from a
+storage slot nothing was bound to is zero and what it writes there goes
+nowhere, on every backend (on Vulkan by `VK_EXT_robustness2`; a device without
+it, as some phones are, may read in one empty slot what was written to
+another). A uniform buffer or a ray scene a shader reads has to be bound:
+Direct3D 12 keeps an address there with no way to say none, and a card may
+stop at it.
+
 `fx_rhi_submit_to(device, FX_RHI_QUEUE_COMPUTE, wait, &done)` sends a list of
 dispatches to a second queue, which runs beside the one that draws; the fence
 it gives back is what another submit waits for, or what
 `fx_rhi_fence_reached` and `fx_rhi_wait_fence` ask after on the CPU. A
 bindless table (`fx_rhi_create_bindless`) holds textures and samplers a shader
-picks by index. `fx_rhi_cmd_draw_mesh` draws with a task and a mesh stage in
+picks by index. A place in it is written while nothing in flight reads it, so
+one that is let go waits for its point: `fx_rhi_point_now` says how far the
+device was given work, on every queue and handed over or not, and
+`fx_rhi_point_passed` whether the GPU is past that, never waiting. A point is
+of what was submitted, so it is taken after the last list that names the
+place, not while one is still recorded:
+
+```c
+fx_rhi_submit(device);                                                    /* the last list that read place */
+leaving[count++] = (struct leaving){place, fx_rhi_point_now(device)};
+/* each frame, the oldest first */
+while (first < count && fx_rhi_point_passed(device, leaving[first].point)) free_place(leaving[first++].place);
+```
+
+`fx_rhi_cmd_draw_mesh` draws with a task and a mesh stage in
 place of vertices. `fx_rhi_set_color_space` remakes a surface in scRGB or
 HDR10 where `fx_rhi_surface_color_spaces` says the display takes it, and
 `fx_rhi_surface_format` names the format its pipelines draw in.
@@ -236,6 +259,62 @@ to be given; a scene is built again after any mesh in it was built, refitted
 or compacted. The memory builds work in and the barriers between builds and
 tracing are the library's own. Building goes on the graphics queue; the
 compute queue may trace what a fence it waits for says is built.
+
+## When the card stops
+
+A card may stop at what it was given, or get stuck in it, and the program
+sees no more than a call that says `FX_RHI_DEVICE_LOST`, or one that does not
+come back. `fx_rhi_device_diagnostics` then says why the device went, as far
+as the system knows, and on Direct3D 12 what it was at: the parts of the
+frame that had begun and not ended, by the names `fx_rhi_cmd_name` gave them.
+
+```c
+static void tell(void *context, const char *sentence) { log_line(context, sentence); }
+
+fx_rhi_teller teller = {log, tell};
+fx_rhi_device_open(&(fx_rhi_device_desc){.backend = FX_RHI_D3D12, .teller = &teller}, &device);
+
+fx_rhi_cmd_name(device, "the sun's shadows");           /* before the pass and its barriers */
+```
+
+```
+the graphics card has got nothing done for 10 s; it was past "the sky" and had not begun "the sun's shadows"
+```
+
+Every wait of the library's own for the card, in a read, a submit, a present
+or a close, has an end on Direct3D 12 and Vulkan. After ten seconds in which
+the card got nothing done the teller hears of it, on the thread that waits.
+After a minute the device is given up and lost; on a software device, and
+with a debugger on the process, the wait goes on. Giving up on Direct3D 12
+removes the device, which Direct3D shares among all that one process opened on
+a card, so they are all lost with it. Direct3D 11 is told of and never given
+up, as it does not say how far the card is.
+
+What a card gets done is seen where a named part, a pass or a submit begins or
+ends on Direct3D 12, and where what was handed over at once (by a present, a
+flush, a submit with a fence) is done on Vulkan. A card that comes to the next
+of these within the minute is waited for as long as it takes; a program whose
+one dispatch, or on Vulkan whose one frame, takes longer splits it, and one
+that lets others use the device's queue (`fx_rhi_device_native`) minds what
+they make it wait for: a queue that stands on another's fence for a minute is
+a card that got nothing done.
+
+The first call that hands a lost device its work, waits for it or shows what
+it drew says `FX_RHI_DEVICE_LOST`, and from then on so does every submit,
+present, resize, flush and wait, and whatever else fails on it; Direct3D 11
+alone takes submits without a word, and tells at a present or a flush. What
+needs nothing of the card may still succeed (a uniform buffer written, a
+sampler made), a readback never comes, and closing works as ever. The device
+is lost for good: a program opens another.
+
+What the card is at is kept on every Direct3D 12 device and not only on one
+opened with `debug`: as each named part begins and as it ends, the card
+writes the part's number into memory of the process's own, which outlives the
+device. A submit without a name is told of by its number, and so is each of
+its passes. A name costs about 0.4 µs of recording, so it is for a frame's few
+dozen parts and not for its draws; it is cut to `FX_RHI_MAX_NAME` bytes. The
+other backends let names by. A device opened with `debug` also says which
+command in the part it was, and whose memory it reached for in vain.
 
 ## Sharing the device with an XR runtime
 
@@ -523,7 +602,7 @@ function added reads 46.5 µs, so most of that is where the code lands.
 | --- | --- |
 | `Code/RendererRHI/` | The C headers (`fluxion_rhi.h`, and `fluxion_rhi_backend.h` for a backend of one's own), the C3 module (`C3/`) and the C# layer (`Managed/Fluxion.Rhi/`). |
 | `Code/RendererRHI/Implementation/` | The core (the device, handles, recording, validation, readback and timing), the backend that draws nothing (`Null/`), and each API's part: `GLCommon/` (what OpenGL and WebGL share), `GL/`, `WebGL/`, `D3DCommon/` (what Direct3D 11 and 12 share), `D3D11/`, `D3D12/` and `Vulkan/`. |
-| `UnitTests/RendererTest/RHI/` | The C tests (on `none`, against scripted drivers, and on this machine's GPU), the C3 and the C# tests. |
+| `UnitTests/RendererTest/RHI/` | The C tests (on `none`, against scripted drivers, on this machine's GPU, and Direct3D's and Vulkan's part from the inside), the C3 and the C# tests. |
 | `Tools/Bench/`, `Tools/Common/` | The benchmark, the hidden OpenGL (or ES) window it and the GPU tests draw on, and the Direct3D 12 debug layer's messages the GPU tests check. |
 | `Data/Base/Shaders/` | The shaders the code embeds: Direct3D 12's mipmaps, the benchmark's and the tests'. |
 | `Tools/Shaders/` | `compile-test-shaders.ps1`, which builds the tests' SPIR-V (glslang) and DXIL (the Windows SDK's dxc). |
@@ -533,6 +612,7 @@ function added reads 46.5 µs, so most of that is where the code lands.
 ```bash
 zig build test                    # the C API on none, the GL and WebGL rules, Direct3D on WARP
 zig build test-gpu                # every backend this machine has, on its GPU, and beyond drawing on each card
+zig build test-inside             # what a frame does not show: waiting for a card that stands still, names, lost devices (in test-gpu too)
 zig build test-rays               # ray meshes and scenes on Direct3D 12's software device (test-gpu: on each card, and on Vulkan, too)
 zig build native                  # fluxion_rhi (shared) and fluxion_rhi_static
 zig build native -Dffx=<folder>   # and AMD's two FSR DLLs from <folder> beside the shared one

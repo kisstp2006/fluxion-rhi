@@ -26,13 +26,14 @@ void fx_rhi__d3d12_move_buffer(d3d12_device *d, d3d12_buffer *b, D3D12_RESOURCE_
     *held = (d3d12_held){list, to};
 }
 
-/* Bound by the list being recorded: busy until its execute is done, and a
- * tracked buffer in the state its access wants. */
+/* Bound by the submit being recorded: busy until its list's execute is done, a
+ * tracked buffer in the state its access wants, and entered among what the
+ * submit uses, whether or not a submit before it in the list used it too. */
 void fx_rhi__d3d12_use(d3d12_device *d, d3d12_buffer *b) {
     if (b->tracked) fx_rhi__d3d12_move_buffer(d, b, fx_rhi__d3d12_wanted(d, b));
-    uint64_t next = d3d12_next(d, d->list_queue);
-    if (b->current.busy[d->list_queue] == next) return;
-    b->current.busy[d->list_queue] = next;
+    b->current.busy[d->list_queue] = d3d12_next(d, d->list_queue);
+    if (b->entered == d->submit) return;
+    b->entered = d->submit;
     if (d->used_count == d->used_capacity) {
         uint32_t capacity = d->used_capacity ? d->used_capacity * 2 : 64;
         d3d12_buffer **grown = realloc(d->used, capacity * sizeof *grown);
@@ -90,16 +91,13 @@ static fx_rhi_result unsettle(d3d12_device *d, d3d12_buffer *b) {
 
 /* Whether both queues are done with a version, by what was last asked. */
 static bool idle(d3d12_device *d, const d3d12_version *v) {
-    return v->busy[D3D12_GRAPHICS] <= d->completed && fx_rhi__d3d12_compute_done(d, v->busy[D3D12_COMPUTE]);
+    return v->busy[D3D12_GRAPHICS] <= d->completed && fx_rhi__d3d12_done(d, D3D12_COMPUTE, v->busy[D3D12_COMPUTE]);
 }
 
 /* In place where the GPU is done with it; else into a version it is done
  * with, or a new one, which starts as the CPU copy. */
 static fx_rhi_result write_version(d3d12_device *d, d3d12_buffer *b, size_t offset, size_t size) {
-    if (b->current.busy[D3D12_GRAPHICS] > d->completed) {
-        uint64_t now = ID3D12Fence_GetCompletedValue(d->fence);
-        if (now > d->completed) d->completed = now;
-    }
+    fx_rhi__d3d12_done(d, D3D12_GRAPHICS, b->current.busy[D3D12_GRAPHICS]);
     if (idle(d, &b->current)) {
         memcpy(b->current.mapped + offset, b->shadow + offset, size);
         return FX_RHI_OK;
@@ -283,10 +281,9 @@ bool fx_rhi__d3d12_take_later(void *impl, void *pending, void *out, size_t size)
     if (later->done > d->completed) {
         /* Asked for before the frame went out: the list goes now, so that whoever asks again and again gets it. */
         if (later->done > d->fence_value && fx_rhi__d3d12_flush(d)) return false;
-        uint64_t now = ID3D12Fence_GetCompletedValue(d->fence);
-        if (now > d->completed) d->completed = now;
-        if (later->done > d->completed) return false;
+        if (!fx_rhi__d3d12_done(d, D3D12_GRAPHICS, later->done)) return false;
     }
+    if (d->lost) return false; /* passed, but not made */
     D3D12_RANGE range = {0, size}, none = {0, 0};
     uint8_t *mapped;
     if (FAILED(ID3D12Resource_Map(later->buffer, 0, &range, (void **)&mapped))) return false;
@@ -613,13 +610,11 @@ static bool take_span(d3d12_spans *spans, uint32_t count, uint32_t *first) {
     return *first = at, true;
 }
 
-static void give_span(d3d12_spans *spans, uint32_t first) {
-    for (uint32_t i = 0; i < spans->count; i++) {
-        if (spans->used[i].first != first) continue;
-        memmove(&spans->used[i], &spans->used[i + 1], (spans->count - i - 1) * sizeof spans->used[0]);
-        spans->count--;
-        return;
-    }
+/* And with none, those of tables gone are waited for. */
+static bool take_free_span(d3d12_device *d, d3d12_spans *spans, uint32_t count, uint32_t *first) {
+    if (!count || take_span(spans, count, first)) return true;
+    fx_rhi__d3d12_wait_idle(d);
+    return take_span(spans, count, first);
 }
 
 /* Where a table's index is in the visible heaps, past the rings. */
@@ -635,9 +630,9 @@ fx_rhi_result fx_rhi__d3d12_create_bindless(void *impl, const fx_rhi_bindless_de
     d3d12_device *d = impl;
     d3d12_bindless *t = calloc(1, sizeof *t);
     if (!t) return FX_RHI_OUT_OF_MEMORY;
-    t->textures = desc->textures, t->samplers = desc->samplers;
-    if ((t->textures && !take_span(&d->bindless_textures, t->textures, &t->texture_first)) ||
-        (t->samplers && !take_span(&d->bindless_samplers, t->samplers, &t->sampler_first))) {
+    if (take_free_span(d, &d->bindless_textures, desc->textures, &t->texture_first)) t->textures = desc->textures;
+    if (take_free_span(d, &d->bindless_samplers, desc->samplers, &t->sampler_first)) t->samplers = desc->samplers;
+    if (t->textures != desc->textures || t->samplers != desc->samplers) {
         fx_rhi__d3d12_destroy_bindless(d, t);
         return FX_RHI_OUT_OF_MEMORY;
     }
@@ -653,8 +648,8 @@ fx_rhi_result fx_rhi__d3d12_create_bindless(void *impl, const fx_rhi_bindless_de
 void fx_rhi__d3d12_destroy_bindless(void *impl, void *native) {
     d3d12_device *d = impl;
     d3d12_bindless *t = native;
-    if (t->textures) give_span(&d->bindless_textures, t->texture_first);
-    if (t->samplers) give_span(&d->bindless_samplers, t->sampler_first);
+    if (t->textures) fx_rhi__d3d12_bury_span(d, &d->bindless_textures, t->texture_first);
+    if (t->samplers) fx_rhi__d3d12_bury_span(d, &d->bindless_samplers, t->sampler_first);
     free(t);
 }
 

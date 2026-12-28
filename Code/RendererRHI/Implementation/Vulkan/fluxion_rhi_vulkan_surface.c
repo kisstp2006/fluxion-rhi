@@ -117,7 +117,7 @@ static fx_rhi_result build(vkr_device *d, vkr_surface *s, uint32_t want_width, u
     if (old) d->vk.destroySwapchainKHR(d->device, old, NULL);
     if (vr) {
         s->swapchain = VK_NULL_HANDLE;
-        return fx_rhi__vk_result(vr);
+        return fx_rhi__vk_told(d, vr);
     }
     VkImage got[VKR_SWAP_IMAGES];
     count = VKR_SWAP_IMAGES;
@@ -141,7 +141,7 @@ static fx_rhi_result build(vkr_device *d, vkr_surface *s, uint32_t want_width, u
  * acquired image is in it. Where no chain is made, nothing waits. */
 static fx_rhi_result rebuild(vkr_device *d, vkr_surface *s, uint32_t width, uint32_t height, bool make) {
     if (s->swapchain) {
-        fx_rhi__vk_wait_idle(d);
+        if (!fx_rhi__vk_wait_idle(d)) return FX_RHI_DEVICE_LOST;
         free_images(d, s);
     }
     s->acquired = -1;
@@ -156,7 +156,11 @@ static fx_rhi_result refit(vkr_device *d, vkr_surface *s, uint32_t width, uint32
 
 static void release_surface(vkr_device *d, vkr_surface *s) {
     fx_rhi__vk_flush(d);
-    fx_rhi__vk_wait_idle(d);
+    if (fx_rhi__vk_wait_idle(d)) fx_rhi__vk_free_surface(d, s);
+    else fx_rhi__vk_bury(d, (vkr_grave){.kind = VKR_GRAVE_SURFACE, .u.surface = s});
+}
+
+void fx_rhi__vk_free_surface(vkr_device *d, vkr_surface *s) {
     free_images(d, s);
     if (s->swapchain) d->vk.destroySwapchainKHR(d->device, s->swapchain, NULL);
     if (s->surface && d->in.destroySurfaceKHR) d->in.destroySurfaceKHR(d->instance, s->surface, NULL);
@@ -232,7 +236,11 @@ fx_rhi_result fx_rhi__vk_acquire(vkr_device *d, vkr_surface *s, VkSemaphore sign
     if ((!s->swapchain || s->stale || s->mode != s->want_mode) && (r = rebuild(d, s, s->width, s->height, true))) return r;
     for (uint32_t tries = 0;; tries++) {
         uint32_t index;
-        VkResult vr = d->vk.acquireNextImageKHR(d->device, s->swapchain, UINT64_MAX, signal, VK_NULL_HANDLE, &index);
+        VkResult vr;
+        fx_rhi__stall stall = {0};
+        do vr = d->vk.acquireNextImageKHR(d->device, s->swapchain, vkr_step(d), signal, VK_NULL_HANDLE, &index);
+        while (fx_rhi__vk_goes_on(d, &stall, vr));
+        if (d->lost) return FX_RHI_DEVICE_LOST;
         if (vr == VK_ERROR_OUT_OF_DATE_KHR && !tries) {
             if ((r = rebuild(d, s, s->width, s->height, true))) return r;
             continue;
@@ -290,17 +298,17 @@ fx_rhi_result fx_rhi__vk_present(void *impl, void *native, fx_rhi_present_mode m
     vkr_surface *s = native;
     s->want_mode = mode;
     fx_rhi__vk_frame_shown(d);
-    if (s->acquired < 0) return FX_RHI_OK;
+    if (s->acquired < 0) return d->lost ? FX_RHI_DEVICE_LOST : FX_RHI_OK;
     uint32_t index = (uint32_t)s->acquired;
     s->acquired = -1;
     fx_rhi_result r = fx_rhi__vk_flush(d);
     if (r) return r;
     VkSubmitInfo signal = {VK_STRUCTURE_TYPE_SUBMIT_INFO, NULL, 0, NULL, NULL, 0, NULL, 1, &s->rendered[index]};
     VkResult vr = d->vk.queueSubmit(d->queue, 1, &signal, VK_NULL_HANDLE);
-    if (vr) return fx_rhi__vk_result(vr);
+    if (vr) return fx_rhi__vk_told(d, vr);
     VkPresentInfoKHR pi = {VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, NULL, 1, &s->rendered[index], 1, &s->swapchain, &index, NULL};
     vr = d->vk.queuePresentKHR(d->queue, &pi);
     if (vr == VK_ERROR_OUT_OF_DATE_KHR || vr == VK_SUBOPTIMAL_KHR) s->stale = true;
-    else if (vr) return fx_rhi__vk_result(vr);
+    else if (vr) return fx_rhi__vk_told(d, vr);
     return FX_RHI_OK;
 }

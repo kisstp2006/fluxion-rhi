@@ -5,6 +5,7 @@
 using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using System.Text.Unicode;
 
 namespace Fluxion.Rhi;
 
@@ -29,6 +30,9 @@ public readonly record struct RayScene(ulong Bits) { public bool IsNone => Bits 
 
 /// <summary>A point in a queue's work: its queue in the top byte, the queue's value below. None waits for nothing.</summary>
 public readonly record struct Fence(ulong Bits) { public bool IsNone => Bits == 0; }
+
+/// <summary>How far a device was given work, on each queue: <see cref="Device.PointNow"/>. The default one is always passed.</summary>
+public readonly record struct WorkPoint(ulong Graphics, ulong Compute);
 
 /// <summary>A buffer's bytes on their way back to the CPU, from <see cref="Device.ReadBufferLater"/>.</summary>
 public readonly record struct Readback(ulong Bits) { public bool IsNone => Bits == 0; }
@@ -473,6 +477,8 @@ public struct DeviceDesc
     public ulong AdapterLuid;
     /// <summary>A fx_rhi_vulkan_hooks*, kept alive by the caller while the device opens: Vulkan's instance and device made by an XR runtime, on the card it names. With them the device picks no card itself. Zero: the device's own.</summary>
     public nint VulkanHooks;
+    /// <summary>A fx_rhi_teller*, copied as the device opens; <see cref="Device.Open(DeviceDesc, Action{string})"/> takes an action in its place.</summary>
+    public nint Teller;
 }
 
 /// <summary>What a device is made of, for a library that shares it: borrowed, good until the device is disposed.</summary>
@@ -595,6 +601,12 @@ internal unsafe struct InfoNative
 }
 #pragma warning restore CS0649
 
+internal unsafe struct TellerNative
+{
+    public void* Context;
+    public delegate* unmanaged[Cdecl]<void*, byte*, void> Tell;
+}
+
 // --- Recording ---------------------------------------------------------------
 
 public enum CommandKind : uint
@@ -603,7 +615,7 @@ public enum CommandKind : uint
     SetUniformBuffer, SetTexture, Draw, DrawIndexed, GenerateMips, Timestamp,
     SetStorageBuffer, SetStorageTexture, SetBindless, Dispatch, DispatchIndirect, DrawIndirect, DrawIndexedIndirect,
     DrawMesh, DrawMeshIndirect, Barrier, Upscale,
-    BuildRayMesh, CompactRayMesh, BuildRayScene, SetRayScene,
+    BuildRayMesh, CompactRayMesh, BuildRayScene, SetRayScene, Name,
 }
 
 /// <summary>
@@ -628,7 +640,9 @@ public record struct DispatchArguments(uint X, uint Y, uint Z);
 /// One command, 48 bytes, as fx_rhi_record takes them. Slot: the vertex,
 /// uniform, texture or storage slot, an index buffer's format, a timestamp's
 /// mark, a scissor's 1 (rect) or 0 (none), a barrier's <see cref="BarrierOf"/>,
-/// a ray mesh's <see cref="RayBuild"/>.
+/// a ray mesh's <see cref="RayBuild"/>, a name's bytes, which are from Handle on.
+/// A storage slot nothing was bound to reads zeros and writes nowhere; a uniform
+/// slot or a ray scene a shader reads has to be bound, or a card may stop.
 /// <see cref="CommandList"/> fills these.
 /// </summary>
 [StructLayout(LayoutKind.Explicit, Size = 48)]
@@ -668,4 +682,13 @@ public unsafe struct Command
     [FieldOffset(24)] public PassDesc* Pass;
     /// <summary>Copied by the core when recorded.</summary>
     [FieldOffset(24)] public UpscaleDesc* Upscale;
+
+    /// <summary>What <see cref="CommandList.Name"/> pushes.</summary>
+    public static Command Named(ReadOnlySpan<char> name)
+    {
+        Command c = new() { Kind = CommandKind.Name };
+        Utf8.FromUtf16(name, new Span<byte>(&c.Handle, Rhi.MaxName), out _, out int size); // which ends with the last whole letter there is room for
+        c.Slot = (uint)size;
+        return c;
+    }
 }

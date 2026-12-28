@@ -54,7 +54,7 @@ fx_rhi_result fx_rhi_create_buffer(fx_rhi_device *device, const fx_rhi_buffer_de
     fx_rhi_buffer_entry entry;
     fx_rhi_result r = check_buffer(device, &desc, &entry);
     if (r) return r;
-    if ((r = device->vt->create_buffer(device->impl, &desc, &entry.native))) return r;
+    if ((r = fx_rhi__outcome(device, device->vt->create_buffer(device->impl, &desc, &entry.native)))) return r;
     return keep(device, &device->buffers, &entry, device->vt->destroy_buffer, &out->bits);
 }
 
@@ -64,7 +64,7 @@ fx_rhi_result fx_rhi_read_buffer(fx_rhi_device *device, fx_rhi_buffer buffer, si
     if (offset > entry->size || size > entry->size - offset) return FX_RHI_REFUSE(device, "read_buffer: past the end of the buffer");
     if (!device->vt->read_buffer) return FX_RHI_LACKS(device, "read_buffer: this device cannot read buffers back");
     if (!size) return FX_RHI_OK;
-    return device->vt->read_buffer(device->impl, entry->native, offset, out, size);
+    return fx_rhi__outcome(device, device->vt->read_buffer(device->impl, entry->native, offset, out, size));
 }
 
 /* A storage buffer's bytes copied behind the GPU's work where the backend can; any other's, and every buffer's on a
@@ -79,10 +79,10 @@ fx_rhi_result fx_rhi_read_buffer_later(fx_rhi_device *device, fx_rhi_buffer buff
     fx_rhi__readback_entry later = {NULL, NULL, size};
     fx_rhi_result r;
     if ((entry->usage & FX_RHI_BUFFER_STORAGE) && device->vt->read_later) {
-        r = device->vt->read_later(device->impl, entry->native, offset, size, &later.native);
+        r = fx_rhi__outcome(device, device->vt->read_later(device->impl, entry->native, offset, size, &later.native));
     } else {
         if (!(later.copy = malloc(size))) return FX_RHI_OUT_OF_MEMORY;
-        if ((r = device->vt->read_buffer(device->impl, entry->native, offset, later.copy, size))) free(later.copy);
+        if ((r = fx_rhi__outcome(device, device->vt->read_buffer(device->impl, entry->native, offset, later.copy, size)))) free(later.copy);
     }
     if (r) return r;
     if ((out->bits = fx_rhi__pool_add(&device->readbacks, &later))) return FX_RHI_OK;
@@ -120,7 +120,7 @@ fx_rhi_result fx_rhi_update_buffer(fx_rhi_device *device, fx_rhi_buffer buffer, 
     fx_rhi_buffer_entry *entry = fx_rhi__pool_get(&device->buffers, buffer.bits);
     if (!entry) return FX_RHI_INVALID_HANDLE;
     if (offset > entry->size || size > entry->size - offset) return FX_RHI_REFUSE(device, "update_buffer: past the end of the buffer");
-    return device->vt->update_buffer(device->impl, entry->native, offset, bytes, size);
+    return fx_rhi__outcome(device, device->vt->update_buffer(device->impl, entry->native, offset, bytes, size));
 }
 
 /* ---- Textures ----------------------------------------------------------- */
@@ -253,7 +253,7 @@ fx_rhi_result fx_rhi_create_texture(fx_rhi_device *device, const fx_rhi_texture_
     fx_rhi_result r = resolve_texture(device, &desc, "create_texture");
     if (r) return r;
     void *native = NULL;
-    if ((r = device->vt->create_texture(device->impl, &desc, &native))) return r;
+    if ((r = fx_rhi__outcome(device, device->vt->create_texture(device->impl, &desc, &native)))) return r;
     return keep_texture(device, &desc, native, NULL, out);
 }
 
@@ -315,7 +315,7 @@ fx_rhi_result fx_rhi_finish_buffer(fx_rhi_device *device, fx_rhi_store_work *wor
     if (work->is_texture) return FX_RHI_REFUSE(device, "finish_buffer: a texture was begun");
     fx_rhi_make_store(work);
     if (!work->done) work->result = work->vt->create_buffer(work->impl, &work->buffer, &work->native);
-    fx_rhi_result r = work->result;
+    fx_rhi_result r = fx_rhi__outcome(device, work->result);
     work->entry.native = work->native;
     if (!r) r = keep(device, &device->buffers, &work->entry, device->vt->destroy_buffer, &out->bits);
     free(work);
@@ -332,7 +332,7 @@ fx_rhi_result fx_rhi_finish_texture(fx_rhi_device *device, fx_rhi_store_work *wo
         work->result = work->vt->settle_texture(work->impl, work->native, &work->texture);
         if (work->result) work->vt->destroy_texture(work->impl, work->native);
     }
-    fx_rhi_result r = work->result;
+    fx_rhi_result r = fx_rhi__outcome(device, work->result);
     if (!r) r = keep_texture(device, &work->texture, work->native, NULL, out);
     free(work);
     return r;
@@ -357,7 +357,7 @@ fx_rhi_result fx_rhi_wrap_texture(fx_rhi_device *device, const fx_rhi_outside_te
         return FX_RHI_REFUSE(device, "wrap_texture: a depth image rests in DEPTH_WRITE or SAMPLED, a colour one in RENDER_TARGET or SAMPLED");
     if (!device->vt->wrap_texture) return FX_RHI_LACKS(device, "wrap_texture: this device has no images to wrap");
     void *native = NULL;
-    r = device->vt->wrap_texture(device->impl, &desc, &native);
+    r = fx_rhi__outcome(device, device->vt->wrap_texture(device->impl, &desc, &native));
     if (r == FX_RHI_INVALID_ARGUMENT)
         return FX_RHI_REFUSE(device, "wrap_texture: the image is not the shape described - its width, height, layers, samples or levels differ");
     if (r) return r;
@@ -391,7 +391,7 @@ fx_rhi_result fx_rhi_create_shared_texture(fx_rhi_device *device, const fx_rhi_t
     if (!has(device, FX_RHI_FEATURE_MAKES_SHARED)) return FX_RHI_LACKS(device, "create_shared_texture: this device makes no pictures to share");
     void *native = NULL;
     uintptr_t made = 0;
-    if ((r = device->vt->create_shared_texture(device->impl, &desc.texture, &native, &made))) return r;
+    if ((r = fx_rhi__outcome(device, device->vt->create_shared_texture(device->impl, &desc.texture, &native, &made)))) return r;
     *handle = made;
     return keep_texture(device, &desc.texture, native, &desc, out);
 }
@@ -404,7 +404,7 @@ fx_rhi_result fx_rhi_open_shared_texture(fx_rhi_device *device, uintptr_t handle
     if (r) return r;
     if (!has(device, FX_RHI_FEATURE_OPENS_SHARED)) return FX_RHI_LACKS(device, "open_shared_texture: this device opens no shared pictures");
     void *native = NULL;
-    r = device->vt->open_shared_texture(device->impl, handle, &desc.texture, &native);
+    r = fx_rhi__outcome(device, device->vt->open_shared_texture(device->impl, handle, &desc.texture, &native));
     if (r == FX_RHI_INVALID_ARGUMENT) return FX_RHI_REFUSE(device, "open_shared_texture: the picture is not one to share, or not of the shape described");
     if (r) return r;
     return keep_texture(device, &desc.texture, native, &desc, out);
@@ -420,7 +420,7 @@ fx_rhi_result fx_rhi_create_shared_fence(fx_rhi_device *device, fx_rhi_shared_fe
     if (handle) *handle = 0;
     if (!has(device, FX_RHI_FEATURE_MAKES_SHARED)) return FX_RHI_LACKS(device, "create_shared_fence: this device makes no fences to share");
     void *native = NULL;
-    fx_rhi_result r = device->vt->create_shared_fence(device->impl, &native, handle);
+    fx_rhi_result r = fx_rhi__outcome(device, device->vt->create_shared_fence(device->impl, &native, handle));
     return r ? r : keep_shared_fence(device, native, out);
 }
 
@@ -429,7 +429,7 @@ fx_rhi_result fx_rhi_open_shared_fence(fx_rhi_device *device, uintptr_t handle, 
     if (!handle) return FX_RHI_REFUSE(device, "open_shared_fence: no handle");
     if (!has(device, FX_RHI_FEATURE_OPENS_SHARED)) return FX_RHI_LACKS(device, "open_shared_fence: this device opens no shared fences");
     void *native = NULL;
-    fx_rhi_result r = device->vt->open_shared_fence(device->impl, handle, &native);
+    fx_rhi_result r = fx_rhi__outcome(device, device->vt->open_shared_fence(device->impl, handle, &native));
     return r ? r : keep_shared_fence(device, native, out);
 }
 
@@ -442,7 +442,7 @@ fx_rhi_result fx_rhi_signal_shared_fence(fx_rhi_device *device, fx_rhi_shared_fe
     fx_rhi__shared_fence_entry *entry = fx_rhi__pool_get(&device->shared_fences, fence.bits);
     if (!entry) return FX_RHI_REFUSE(device, "signal_shared_fence: no such fence");
     if (value <= entry->signalled) return FX_RHI_REFUSE(device, "signal_shared_fence: a value is larger than the last");
-    fx_rhi_result r = device->vt->signal_shared_fence(device->impl, entry->native, value);
+    fx_rhi_result r = fx_rhi__outcome(device, device->vt->signal_shared_fence(device->impl, entry->native, value));
     if (!r) entry->signalled = value;
     return r;
 }
@@ -491,7 +491,7 @@ fx_rhi_result fx_rhi_write_texture(fx_rhi_device *device, fx_rhi_texture texture
     size_t slice = slice_pitch ? slice_pitch : pitch * rows;
     if (box.depth > 1 && slice < pitch * rows) return FX_RHI_REFUSE(device, "write_texture: a slice pitch smaller than a slice");
     if (size < slice * (box.depth - 1) + pitch * (rows - 1) + tight) return FX_RHI_REFUSE(device, "write_texture: fewer bytes than the region needs");
-    return device->vt->write_texture(device->impl, entry->native, entry, &box, bytes, pitch, slice);
+    return fx_rhi__outcome(device, device->vt->write_texture(device->impl, entry->native, entry, &box, bytes, pitch, slice));
 }
 
 fx_rhi_result fx_rhi_read_texture(fx_rhi_device *device, fx_rhi_texture texture, const fx_rhi_subresource *sub, void *out, size_t capacity) {
@@ -507,7 +507,7 @@ fx_rhi_result fx_rhi_read_texture(fx_rhi_device *device, fx_rhi_texture texture,
     if (at.layer >= fx_rhi_texture_slices(entry, at.mip)) return FX_RHI_REFUSE(device, "read_texture: a layer, face or slice the texture does not have");
     if (capacity < (size_t)fx_rhi_mip_extent(entry->width, at.mip) * fx_rhi_mip_extent(entry->height, at.mip) * 4)
         return FX_RHI_REFUSE(device, "read_texture: out holds fewer than width * height * 4 bytes");
-    return device->vt->read_texture(device->impl, entry->native, entry, at, out);
+    return fx_rhi__outcome(device, device->vt->read_texture(device->impl, entry->native, entry, at, out));
 }
 
 fx_rhi_result fx_rhi_texture_info_of(fx_rhi_device *device, fx_rhi_texture texture, fx_rhi_texture_info *out) {
@@ -539,7 +539,7 @@ fx_rhi_result fx_rhi_create_sampler(fx_rhi_device *device, const fx_rhi_sampler_
     if (desc.max_anisotropy < 1) desc.max_anisotropy = 1;
     if (desc.max_anisotropy > most) desc.max_anisotropy = most;
     fx_rhi__native entry;
-    fx_rhi_result r = device->vt->create_sampler(device->impl, &desc, &entry.native);
+    fx_rhi_result r = fx_rhi__outcome(device, device->vt->create_sampler(device->impl, &desc, &entry.native));
     return r ? r : keep(device, &device->samplers, &entry, device->vt->destroy_sampler, &out->bits);
 }
 
@@ -572,7 +572,7 @@ fx_rhi_result fx_rhi_create_shader(fx_rhi_device *device, const fx_rhi_shader_de
     if ((stages & FX_RHI_STAGE_MESH) && !has(device, FX_RHI_FEATURE_MESH_SHADERS)) return FX_RHI_LACKS(device, "create_shader: this device has no mesh shaders");
     fx_rhi__clear_log(device);
     fx_rhi__shader_entry entry = {NULL, stages};
-    fx_rhi_result r = device->vt->create_shader(device->impl, desc, &device->log, &entry.native);
+    fx_rhi_result r = fx_rhi__outcome(device, device->vt->create_shader(device->impl, desc, &device->log, &entry.native));
     return r ? r : keep(device, &device->shaders, &entry, device->vt->destroy_shader, &out->bits);
 }
 
@@ -636,7 +636,7 @@ fx_rhi_result fx_rhi_create_pipeline(fx_rhi_device *device, const fx_rhi_pipelin
     fx_rhi_result r = check_pipeline(device, &desc, &shader, &entry);
     if (r) return r;
     fx_rhi__clear_log(device);
-    if ((r = device->vt->create_pipeline(device->impl, &desc, shader, &device->log, &entry.native))) return r;
+    if ((r = fx_rhi__outcome(device, device->vt->create_pipeline(device->impl, &desc, shader, &device->log, &entry.native)))) return r;
     return keep(device, &device->pipelines, &entry, device->vt->destroy_pipeline, &out->bits);
 }
 
@@ -701,7 +701,7 @@ fx_rhi_result fx_rhi_finish_pipeline(fx_rhi_device *device, fx_rhi_pipeline_work
     out->bits = 0;
     fx_rhi_make_pipeline(work);
     fx_rhi__clear_log(device);
-    fx_rhi_result r = work->result;
+    fx_rhi_result r = fx_rhi__outcome(device, work->result);
     if (r) fx_rhi_log_print(&device->log, "%s", work->log_text);
     else r = keep(device, &device->pipelines, &work->entry, device->vt->destroy_pipeline, &out->bits);
     free_work(work);
@@ -716,7 +716,7 @@ fx_rhi_result fx_rhi_create_compute_pipeline(fx_rhi_device *device, const fx_rhi
     if (!(shader->stages & FX_RHI_STAGE_COMPUTE)) return FX_RHI_REFUSE(device, "create_compute_pipeline: the shader has no compute stage");
     fx_rhi__clear_log(device);
     fx_rhi_pipeline_entry entry = {0};
-    fx_rhi_result r = device->vt->create_compute_pipeline(device->impl, desc, shader->native, &device->log, &entry.native);
+    fx_rhi_result r = fx_rhi__outcome(device, device->vt->create_compute_pipeline(device->impl, desc, shader->native, &device->log, &entry.native));
     if (r) return r;
     entry.stages = FX_RHI_STAGE_COMPUTE;
     entry.samples = 1;
@@ -737,7 +737,7 @@ fx_rhi_result fx_rhi_create_bindless(fx_rhi_device *device, const fx_rhi_bindles
     if (desc->textures > device->caps.limits.max_bindless_textures) return FX_RHI_REFUSE(device, "create_bindless: more textures than the device's max_bindless_textures");
     if (desc->samplers > device->caps.limits.max_bindless_samplers) return FX_RHI_REFUSE(device, "create_bindless: more samplers than the device's max_bindless_samplers");
     fx_rhi_bindless_entry entry = {NULL, desc->textures, desc->samplers};
-    fx_rhi_result r = device->vt->create_bindless(device->impl, desc, &entry.native);
+    fx_rhi_result r = fx_rhi__outcome(device, device->vt->create_bindless(device->impl, desc, &entry.native));
     return r ? r : keep(device, &device->bindless, &entry, device->vt->destroy_bindless, &out->bits);
 }
 
@@ -757,7 +757,7 @@ fx_rhi_result fx_rhi_bindless_texture(fx_rhi_device *device, fx_rhi_bindless tab
         if (fx_rhi__never_sampled(t))
             return FX_RHI_REFUSE(device, "bindless_texture: an outside texture handed back as a render target or for depth writes is never sampled");
     }
-    return device->vt->bindless_texture(device->impl, entry->native, index, t ? t->native : NULL);
+    return fx_rhi__outcome(device, device->vt->bindless_texture(device->impl, entry->native, index, t ? t->native : NULL));
 }
 
 fx_rhi_result fx_rhi_bindless_sampler(fx_rhi_device *device, fx_rhi_bindless table, uint32_t index, fx_rhi_sampler sampler) {
@@ -766,7 +766,7 @@ fx_rhi_result fx_rhi_bindless_sampler(fx_rhi_device *device, fx_rhi_bindless tab
     if (index >= entry->samplers) return FX_RHI_REFUSE(device, "bindless_sampler: past the table's last sampler");
     fx_rhi__native *s = fx_rhi__pool_get(&device->samplers, sampler.bits);
     if (!s) return FX_RHI_INVALID_HANDLE;
-    return device->vt->bindless_sampler(device->impl, entry->native, index, s->native);
+    return fx_rhi__outcome(device, device->vt->bindless_sampler(device->impl, entry->native, index, s->native));
 }
 
 /* ---- Ray structures ----------------------------------------------------- */
@@ -795,7 +795,7 @@ fx_rhi_result fx_rhi_create_ray_mesh(fx_rhi_device *device, const fx_rhi_ray_mes
     if (end > UINT32_MAX || indices / 3 > FX_RHI_MAX_RAY_TRIANGLES) return FX_RHI_REFUSE(device, "create_ray_mesh: more than FX_RHI_MAX_RAY_TRIANGLES");
     fx_rhi_ray_mesh_entry entry = {.vertex_stride = desc.vertex_stride, .vertex_count = desc.vertex_count, .index_end = (uint32_t)end,
                                    .index_format = desc.index_format, .flags = desc.flags};
-    fx_rhi_result r = device->vt->create_ray_mesh(device->impl, &desc, &entry.native);
+    fx_rhi_result r = fx_rhi__outcome(device, device->vt->create_ray_mesh(device->impl, &desc, &entry.native));
     return r ? r : keep(device, &device->ray_meshes, &entry, device->vt->destroy_ray_mesh, &out->bits);
 }
 
@@ -810,7 +810,7 @@ fx_rhi_result fx_rhi_create_ray_scene(fx_rhi_device *device, const fx_rhi_ray_sc
     if (!desc->capacity || desc->capacity > FX_RHI_MAX_RAY_INSTANCES) return FX_RHI_REFUSE(device, "create_ray_scene: a capacity from one to FX_RHI_MAX_RAY_INSTANCES");
     if (desc->flags & ~(uint32_t)FX_RHI_RAY_FAST_BUILD) return FX_RHI_REFUSE(device, "create_ray_scene: a scene's flags are FX_RHI_RAY_FAST_BUILD or none");
     fx_rhi_ray_scene_entry entry = {.capacity = desc->capacity};
-    fx_rhi_result r = device->vt->create_ray_scene(device->impl, desc, &entry.native);
+    fx_rhi_result r = fx_rhi__outcome(device, device->vt->create_ray_scene(device->impl, desc, &entry.native));
     return r ? r : keep(device, &device->ray_scenes, &entry, device->vt->destroy_ray_scene, &out->bits);
 }
 
@@ -846,7 +846,7 @@ static fx_rhi_result change_color_space(fx_rhi_device *device, fx_rhi_surface_en
     if ((unsigned)space > FX_RHI_COLOR_SPACE_HDR10) return FX_RHI_REFUSE(device, "set_color_space: no such colour space");
     if (space == entry->color_space) return FX_RHI_OK;
     if (!(color_spaces_of(device, entry->native) & 1u << space)) return FX_RHI_LACKS(device, "set_color_space: the surface's display does not take that colour space now");
-    fx_rhi_result r = device->vt->set_color_space(device->impl, entry->native, space);
+    fx_rhi_result r = fx_rhi__outcome(device, device->vt->set_color_space(device->impl, entry->native, space));
     if (r == FX_RHI_OK) entry->color_space = space;
     else if (r == FX_RHI_UNSUPPORTED) entry->color_space = FX_RHI_COLOR_SPACE_SRGB; /* the backend went back to it */
     return r;
@@ -858,7 +858,7 @@ fx_rhi_result fx_rhi_create_surface(fx_rhi_device *device, const fx_rhi_surface_
     desc.color_space = FX_RHI_COLOR_SPACE_SRGB;
     if ((unsigned)in->color_space > FX_RHI_COLOR_SPACE_HDR10) return FX_RHI_REFUSE(device, "create_surface: no such colour space");
     fx_rhi_surface_entry entry = {0};
-    fx_rhi_result r = device->vt->create_surface(device->impl, &desc, &entry.native);
+    fx_rhi_result r = fx_rhi__outcome(device, device->vt->create_surface(device->impl, &desc, &entry.native));
     if (r) return r;
     entry.present_mode = desc.present_mode;
     if (in->color_space != FX_RHI_COLOR_SPACE_SRGB && (r = change_color_space(device, &entry, in->color_space))) {
@@ -894,7 +894,8 @@ fx_rhi_result fx_rhi_resize_surface(fx_rhi_device *device, fx_rhi_surface surfac
     fx_rhi_surface_entry *entry = fx_rhi__pool_get(&device->surfaces, surface.bits);
     if (!entry) return FX_RHI_INVALID_HANDLE;
     if (!width || !height) return FX_RHI_OK; /* minimised: nothing to resize to */
-    return device->vt->resize_surface(device->impl, entry->native, width, height);
+    fx_rhi_result r = device->vt->resize_surface(device->impl, entry->native, width, height);
+    return fx_rhi__lost(device) ? FX_RHI_DEVICE_LOST : r; /* new buffers alone need no card */
 }
 
 fx_rhi_result fx_rhi_surface_size(fx_rhi_device *device, fx_rhi_surface surface, uint32_t *width, uint32_t *height) {
@@ -917,5 +918,5 @@ fx_rhi_result fx_rhi_set_present_mode(fx_rhi_device *device, fx_rhi_surface surf
 fx_rhi_result fx_rhi_present(fx_rhi_device *device, fx_rhi_surface surface) {
     fx_rhi_surface_entry *entry = fx_rhi__pool_get(&device->surfaces, surface.bits);
     if (!entry) return FX_RHI_INVALID_HANDLE;
-    return device->vt->present(device->impl, entry->native, entry->present_mode);
+    return fx_rhi__outcome(device, device->vt->present(device->impl, entry->native, entry->present_mode));
 }

@@ -76,13 +76,15 @@
 extern "C" {
 #endif
 
-#define FX_RHI_ABI_VERSION 8
+#define FX_RHI_ABI_VERSION 9
 #define FX_RHI_MAX_COLOR_ATTACHMENTS 8
 #define FX_RHI_MAX_VERTEX_BUFFERS 32
 #define FX_RHI_MAX_TEXTURE_SLOTS 16
 #define FX_RHI_MAX_STORAGE_BUFFERS 8
 #define FX_RHI_MAX_STORAGE_TEXTURES 4
 #define FX_RHI_MAX_TIMESTAMPS 32
+/* The bytes of a name in a list. */
+#define FX_RHI_MAX_NAME 40
 /* The most of a uniform buffer one binding covers. */
 #define FX_RHI_MAX_UNIFORM_RANGE 65536
 /* mip_levels: every level down to one texel. */
@@ -434,7 +436,9 @@ typedef struct fx_rhi_compute_pipeline_desc {
 
 /* Textures and samplers a shader picks by index (space 1 in HLSL: t0 and s0
  * on, set 3 bindings 1 and 0 in SPIR-V). An index is written outside any
- * frame in flight that reads it: a table is not versioned. */
+ * frame in flight that reads it: a table is not versioned
+ * (fx_rhi_point_passed says when it is). A table may be destroyed at once:
+ * what was submitted reads it still. */
 typedef struct fx_rhi_bindless_desc {
     uint32_t textures, samplers;
     const char *label;
@@ -689,6 +693,23 @@ typedef struct fx_rhi_vulkan_hooks {
                              uintptr_t *device);
 } fx_rhi_vulkan_hooks;
 
+/* Told what a program cannot see while a call of the device's does not come
+ * back, in a sentence for its log: that the card has got nothing done for ten
+ * seconds, with what it was at where that is known, and after a minute that
+ * the device was given up, from when on it is lost: submits, presents,
+ * flushes and waits say DEVICE_LOST, and so does whatever else fails on it.
+ * Something done is a named part, a pass or a submit begun or ended on
+ * Direct3D 12, and all that was handed over at once on Vulkan: work that takes
+ * the card longer than that minute is split. Called on the thread that
+ * waits, from inside the call: the device is not to be used from there. The
+ * sentence is the program's until it returns. Direct3D 12 and Vulkan; of a
+ * read back on Direct3D 11 the first alone, as it does not say how far the
+ * card is. */
+typedef struct fx_rhi_teller {
+    void *context;
+    void (*tell)(void *context, const char *sentence);
+} fx_rhi_teller;
+
 typedef struct fx_rhi_device_desc {
     fx_rhi_backend backend;
     const fx_rhi_gl_hooks *gl;
@@ -707,6 +728,7 @@ typedef struct fx_rhi_device_desc {
      * nothing and software means nothing, though adapter_luid with software is
      * still refused as above. May be NULL. */
     const fx_rhi_vulkan_hooks *vulkan;
+    const fx_rhi_teller *teller; /* copied; may be NULL */
 } fx_rhi_device_desc;
 
 /* ---- What a device can do ----------------------------------------------- */
@@ -876,8 +898,9 @@ FX_RHI_API fx_rhi_result fx_rhi_read_buffer(fx_rhi_device *device, fx_rhi_buffer
 /* The same bytes without waiting for them: copied behind everything
  * submitted so far, to take once the GPU is past it. Taking never waits:
  * false until the copy is made, then true with the bytes in out (size of
- * them) and the readback gone. One not wanted any more is dropped. A device
- * that cannot copy behind its work reads them at once, as read_buffer does. */
+ * them) and the readback gone; on a lost device it stays false. One not
+ * wanted any more is dropped. A device that cannot copy behind its work reads
+ * them at once, as read_buffer does. */
 FX_RHI_API fx_rhi_result fx_rhi_read_buffer_later(fx_rhi_device *device, fx_rhi_buffer buffer, size_t offset, size_t size, fx_rhi_readback *out);
 FX_RHI_API bool fx_rhi_take_readback(fx_rhi_device *device, fx_rhi_readback readback, void *out);
 FX_RHI_API void fx_rhi_drop_readback(fx_rhi_device *device, fx_rhi_readback readback);
@@ -1093,6 +1116,7 @@ typedef enum fx_rhi_command_kind {
     FX_RHI_CMD_COMPACT_RAY_MESH,
     FX_RHI_CMD_BUILD_RAY_SCENE,
     FX_RHI_CMD_SET_RAY_SCENE,
+    FX_RHI_CMD_NAME,
 } fx_rhi_command_kind;
 
 /* What a resource shaders write is open to: READ by draws, dispatches,
@@ -1124,7 +1148,8 @@ typedef struct fx_rhi_dispatch_arguments { uint32_t x, y, z; } fx_rhi_dispatch_a
 /* One command, 48 bytes, for fx_rhi_record.
  *   slot     the vertex, uniform, texture or storage slot; an index buffer's
  *            format; a timestamp's mark; a scissor's 1 (rect) or 0 (none);
- *            a barrier's FX_RHI_BARRIER_*; a ray mesh's fx_rhi_ray_build
+ *            a barrier's FX_RHI_BARRIER_*; a ray mesh's fx_rhi_ray_build; the
+ *            bytes of a name, which are where handle, sampler and u would be
  *   handle   the pipeline, buffer, texture, bindless table, ray mesh or scene
  *   sampler  set_texture's sampler; the buffer a ray mesh's vertices or a
  *            ray scene's instances are in
@@ -1133,7 +1158,11 @@ typedef struct fx_rhi_dispatch_arguments { uint32_t x, y, z; } fx_rhi_dispatch_a
  * list; inside, a draw's, to the end of the pass. A barrier lets go of the
  * dispatch slots holding its resource for what it is no longer open to:
  * storage slots when it moves to READ, texture slots when it moves to
- * STORAGE. */
+ * STORAGE. A storage slot nothing was bound to is empty: a shader reads zeros
+ * there and writes nowhere (on Vulkan where the device has
+ * VK_EXT_robustness2, else what one shader writes there another may read). An
+ * empty uniform slot or ray scene is not to be read at all: Direct3D 12 keeps
+ * an address there with no way to say none, and a card may stop at it. */
 typedef struct fx_rhi_command {
     uint32_t kind;
     uint32_t slot;
@@ -1169,6 +1198,17 @@ FX_RHI_API fx_rhi_result fx_rhi_submit_to(fx_rhi_device *device, fx_rhi_queue qu
 /* Whether the GPU is past a fence, never waiting; and waiting for it. */
 FX_RHI_API bool fx_rhi_fence_reached(fx_rhi_device *device, fx_rhi_fence fence);
 FX_RHI_API fx_rhi_result fx_rhi_wait_fence(fx_rhi_device *device, fx_rhi_fence fence);
+/* How far the device was given work, on every queue: everything submitted
+ * before fx_rhi_point_now, handed to the GPU already or not. A number is
+ * all it is, on every device and with nothing recorded for it, so one may be
+ * taken for each thing that has to outlive what reads it: a place in a
+ * bindless table is another texture's once a point is passed that was taken
+ * after the last list that names it was submitted. Asking never waits, and
+ * hands nothing over (a present or a flush does); a point of zeros is always
+ * passed. */
+typedef struct fx_rhi_point { uint64_t values[2]; } fx_rhi_point;
+FX_RHI_API fx_rhi_point fx_rhi_point_now(fx_rhi_device *device);
+FX_RHI_API bool fx_rhi_point_passed(fx_rhi_device *device, fx_rhi_point point);
 /* Hands everything submitted so far to the GPU's queue now, without waiting
  * for it and without a surface: what an XR runtime needs before a swapchain
  * image goes back to it. Nothing is recorded or left open; the next submit
@@ -1233,6 +1273,12 @@ typedef struct fx_rhi_upscale_desc {
 
 FX_RHI_API void fx_rhi_cmd_upscale(fx_rhi_device *device, const fx_rhi_upscale_desc *desc);
 FX_RHI_API void fx_rhi_cmd_timestamp(fx_rhi_device *device, uint32_t mark);
+/* What the commands after it are for, up to the next name or the end of the
+ * list, in or outside a pass and on either queue: UTF-8, copied, and cut to
+ * FX_RHI_MAX_NAME bytes. Should the card stop or not answer, Direct3D 12 says
+ * by these names what it was at, on any device and at next to no cost: name
+ * a frame's few dozen parts, not its draws. The others let it by. */
+FX_RHI_API void fx_rhi_cmd_name(fx_rhi_device *device, const char *name);
 FX_RHI_API void fx_rhi_cmd_set_storage_buffer(fx_rhi_device *device, uint32_t slot, fx_rhi_buffer buffer, uint32_t offset, uint32_t size);
 FX_RHI_API void fx_rhi_cmd_set_storage_texture(fx_rhi_device *device, uint32_t slot, fx_rhi_texture texture, uint32_t mip);
 FX_RHI_API void fx_rhi_cmd_set_bindless(fx_rhi_device *device, fx_rhi_bindless table);

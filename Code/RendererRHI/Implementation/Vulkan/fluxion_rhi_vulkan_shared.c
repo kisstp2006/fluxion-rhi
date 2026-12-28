@@ -16,7 +16,7 @@
 
 bool fx_rhi__vk_opens_shared(const vkr_device *d) {
     PFN_vkGetPhysicalDeviceExternalSemaphoreProperties semaphore_properties = VKR_OF_INSTANCE(vkGetPhysicalDeviceExternalSemaphoreProperties);
-    if (!semaphore_properties || !d->more.getSemaphoreCounterValue || !VKR_OF_DEVICE(vkImportSemaphoreWin32HandleKHR)) return false;
+    if (!semaphore_properties || !d->more.getSemaphoreCounterValue || !d->more.waitSemaphores || !VKR_OF_DEVICE(vkImportSemaphoreWin32HandleKHR)) return false;
     VkSemaphoreTypeCreateInfo timeline = {VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO, NULL, VK_SEMAPHORE_TYPE_TIMELINE, 0};
     VkPhysicalDeviceExternalSemaphoreInfo asked = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_SEMAPHORE_INFO, &timeline,
                                                    VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_D3D12_FENCE_BIT};
@@ -124,8 +124,8 @@ fx_rhi_result fx_rhi__vk_open_shared_fence(void *impl, uintptr_t handle, void **
 void fx_rhi__vk_destroy_shared_fence(void *impl, void *native) {
     vkr_device *d = impl;
     vkr_shared_fence *kept = native;
-    if (kept->signalled) d->vk.queueWaitIdle(d->queue);
-    if (kept->semaphore) d->vk.destroySemaphore(d->device, kept->semaphore, NULL);
+    if (kept->signalled) fx_rhi__vk_wait_semaphore(d, kept->semaphore, kept->signalled);
+    if (kept->semaphore && !d->given_up) d->vk.destroySemaphore(d->device, kept->semaphore, NULL); /* a card given up may signal it yet */
     free(kept);
 }
 
@@ -138,7 +138,7 @@ fx_rhi_result fx_rhi__vk_signal_shared_fence(void *impl, void *native, uint64_t 
     VkTimelineSemaphoreSubmitInfo values = {VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO, NULL, 0, NULL, 1, &value};
     VkSubmitInfo submit = {VK_STRUCTURE_TYPE_SUBMIT_INFO, &values, 0, NULL, NULL, 0, NULL, 1, &kept->semaphore};
     VkResult vr = d->vk.queueSubmit(d->queue, 1, &submit, VK_NULL_HANDLE);
-    if (vr) return fx_rhi__vk_result(vr);
+    if (vr) return fx_rhi__vk_told(d, vr);
     kept->signalled = value;
     return FX_RHI_OK;
 }

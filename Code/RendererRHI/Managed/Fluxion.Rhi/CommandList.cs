@@ -57,7 +57,8 @@ public sealed unsafe class CommandList(int capacity = 256)
 
     public void SetIndexBuffer(GpuBuffer buffer, IndexFormat format = IndexFormat.U16) => Push(CommandKind.SetIndexBuffer, (uint)format).Handle = buffer.Bits;
 
-    /// <summary>offset = size = 0: the whole buffer.</summary>
+    /// <summary>offset = size = 0: the whole buffer. Bound in every pass, or for every submit's dispatches, whose
+    /// shaders read it: a uniform slot nothing was bound to is not empty but undefined, and a card may stop at it.</summary>
     public void SetUniformBuffer(uint slot, GpuBuffer buffer, uint offset = 0, uint size = 0)
     {
         ref Command c = ref Push(CommandKind.SetUniformBuffer, slot);
@@ -95,7 +96,13 @@ public sealed unsafe class CommandList(int capacity = 256)
     /// <summary>Outside a pass; read back with <see cref="Device.TryGetTimings"/>.</summary>
     public void Timestamp(uint mark) => Push(CommandKind.Timestamp, mark);
 
-    /// <summary>offset = size = 0: the whole buffer. Outside a pass a dispatch's, inside a draw's.</summary>
+    /// <summary>What the commands after it are for, up to the next name or the end of the list, in or outside a pass.
+    /// Should the card stop or not answer, <see cref="Device.Diagnostics"/> and what the device tells say by these names
+    /// what it was at, on Direct3D 12. Cut to <see cref="Rhi.MaxName"/> bytes of UTF-8; nothing is allocated.</summary>
+    public void Name(ReadOnlySpan<char> name) => Push(CommandKind.Name) = Command.Named(name);
+
+    /// <summary>offset = size = 0: the whole buffer. Outside a pass a dispatch's, inside a draw's. From a storage slot
+    /// nothing was bound to a shader reads zeros, and it writes there to nowhere.</summary>
     public void SetStorageBuffer(uint slot, GpuBuffer buffer, uint offset = 0, uint size = 0)
     {
         ref Command c = ref Push(CommandKind.SetStorageBuffer, slot);
@@ -189,7 +196,8 @@ public sealed unsafe class CommandList(int capacity = 256)
         c.InstanceCount = count;
     }
 
-    /// <summary>The scene shaders trace, a draw's inside a pass and a dispatch's outside, where the caps have <see cref="Features.RayQueries"/>.</summary>
+    /// <summary>The scene shaders trace, a draw's inside a pass and a dispatch's outside, where the caps have
+    /// <see cref="Features.RayQueries"/>. A shader that traces has to have one: a card may stop at none.</summary>
     public void SetRayScene(RayScene scene) => Push(CommandKind.SetRayScene).Handle = scene.Bits;
 
     /// <summary>Outside a pass, on the graphics queue, where the caps have <see cref="Features.Upscale"/>. The

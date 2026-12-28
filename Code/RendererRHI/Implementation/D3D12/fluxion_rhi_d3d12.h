@@ -58,6 +58,7 @@
 #include <d3d12.h>
 #include <dxgi1_4.h>
 
+#include "../fluxion_rhi_patience.h"
 #include "../fluxion_rhi_readback.h"
 #include "../fluxion_rhi_timing.h"
 #include "../Upscale/fluxion_rhi_ffx.h"
@@ -66,7 +67,10 @@ static const GUID fx_rhi_iid_d3d12_resource = {0x696442be, 0xa72e, 0x4059, {0xbc
 static const GUID fx_rhi_iid_d3d12_allocator = {0x6102dee4, 0xaf59, 0x4b09, {0xb9, 0x99, 0xb4, 0x4d, 0x73, 0xf0, 0x9b, 0x24}};
 static const GUID fx_rhi_iid_d3d12_list = {0x5b160d0f, 0xac1b, 0x4185, {0x8b, 0xa8, 0xb3, 0xae, 0x42, 0xa5, 0xa4, 0x55}};
 static const GUID fx_rhi_iid_d3d12_list5 = {0x55050859, 0x4024, 0x474c, {0x87, 0xf5, 0x64, 0x72, 0xea, 0xee, 0x44, 0xea}};
+static const GUID fx_rhi_iid_d3d12_list2 = {0x38c3e585, 0xff17, 0x412c, {0x91, 0x50, 0x4f, 0xc6, 0xf9, 0xd7, 0x2a, 0x28}};
 static const GUID fx_rhi_iid_d3d12_list6 = {0xc3827890, 0xe548, 0x4cfa, {0x96, 0xcf, 0x56, 0x89, 0xa9, 0x37, 0x0f, 0x80}};
+static const GUID fx_rhi_iid_d3d12_memory = {0x6b3b2502, 0x6e51, 0x45b3, {0x90, 0xee, 0x98, 0x84, 0x26, 0x5e, 0x8d, 0xf3}};
+static const GUID fx_rhi_iid_d3d12_device3 = {0x81dadc15, 0x2bad, 0x4392, {0x93, 0xc5, 0x10, 0x13, 0x45, 0xc4, 0xaa, 0x98}};
 static const GUID fx_rhi_iid_d3d12_fence = {0x0a753dcf, 0xc4d8, 0x4b91, {0xad, 0xf6, 0xbe, 0x5a, 0x60, 0xd9, 0x5a, 0x76}};
 static const GUID fx_rhi_iid_d3d12_root_signature = {0xc54a6b66, 0x72df, 0x4ee8, {0x8b, 0xe5, 0xa9, 0x46, 0xa1, 0x42, 0x92, 0x14}};
 static const GUID fx_rhi_iid_d3d12_heap = {0x8efb471d, 0x616c, 0x4f49, {0x90, 0xf7, 0x12, 0x7b, 0xb7, 0x63, 0xfa, 0x51}};
@@ -133,12 +137,14 @@ enum {
     D3D12_VISIBLE_BINDLESS = D3D12_VISIBLE_STORAGE + D3D12_STORAGE_VIEWS,
     D3D12_VISIBLE_SRVS = D3D12_VISIBLE_BINDLESS + D3D12_BINDLESS_TEXTURES,
     D3D12_VISIBLE_SAMPLERS = D3D12_RING_SAMPLERS * D3D12_SLOTS + D3D12_BINDLESS_SAMPLERS,
+    D3D12_LOADING_LOCKS = 16,              /* a pipeline's is the first digit of its name in the library */
     D3D12_KEPT_LANDINGS = 8,               /* readbacks' landing buffers kept for the next ones */
     D3D12_TABLES = 64,                     /* bindless tables alive at once */
     D3D12_MAX_LISTS = 64,
     D3D12_RESTLESS = 8,
     D3D12_ARENA = 1 << 20,                 /* a slot's upload arena, at least */
     D3D12_QUIET_FRAMES = 120,              /* presents with no new pipeline before the library is kept */
+    D3D12_PARTS = 1024,                    /* the names kept of what a queue was given last */
     D3D12_QUIET_RECORDINGS = 60,           /* a slot's recordings that upload little before a grown arena is let go */
 };
 
@@ -177,6 +183,7 @@ typedef struct d3d12_buffer {
     bool tracked;                /* local and storage, indirect or for rays: its states are said, never promoted */
     fx_rhi_access access;
     d3d12_held held[D3D12_QUEUES];
+    uint64_t entered;            /* the last submit it was entered among the used of */
     d3d12_view *views;           /* a storage buffer's, kept until it goes */
     uint32_t view_count;
 } d3d12_buffer;
@@ -219,6 +226,33 @@ typedef struct d3d12_pipeline {
 /* Where a bindless table's textures and samplers start in the visible heaps,
  * and how many. */
 typedef struct d3d12_bindless { uint32_t texture_first, textures, sampler_first, samplers; } d3d12_bindless;
+
+/* What the card is at (fluxion_rhi_d3d12_marks.c). A part of a list: what a
+ * name in it says, else a pass, else a submit. */
+typedef struct d3d12_part {
+    uint64_t submit;
+    uint32_t pass;             /* the submit's first is 1; 0: what is before it */
+    uint32_t size;             /* of the name; 0: none */
+    char name[FX_RHI_MAX_NAME];
+} d3d12_part;
+
+/* The parts of a queue are numbered from 1: the last begun and the last
+ * ended, as the card writes them. */
+typedef struct d3d12_seen { uint32_t begun, ended; } d3d12_seen;
+
+typedef struct d3d12_marks {
+    ID3D12GraphicsCommandList2 *lists[D3D12_QUEUES]; /* NULL where the queue's cannot write a number */
+    void *memory;              /* the process's own, NULL where it is a readback buffer's */
+    ID3D12Heap *heap;          /* made of it */
+    ID3D12Resource *buffer;
+    D3D12_GPU_VIRTUAL_ADDRESS address;
+    volatile d3d12_seen *seen; /* one a queue */
+    uint32_t last[D3D12_QUEUES];  /* the last part recorded */
+    uint32_t given[D3D12_QUEUES]; /* and the last handed to the queue */
+    uint32_t pass;             /* of the submit being recorded */
+    bool named;                /* what is recorded now has a name */
+    d3d12_part parts[D3D12_QUEUES][D3D12_PARTS]; /* by their numbers, going round */
+} d3d12_marks;
 
 /* A run of a visible heap's bindless region a table holds. */
 typedef struct d3d12_span { uint32_t first, count; } d3d12_span;
@@ -266,8 +300,8 @@ typedef struct d3d12_slot {
 } d3d12_slot;
 
 /* What waits for both queues to be past it: an object to release, or (what
- * NULL) a storage view to give back. */
-typedef struct d3d12_grave { uint64_t value[D3D12_QUEUES]; IUnknown *what; uint32_t view; } d3d12_grave;
+ * NULL) a place to give back, a run of spans or (NULL too) a storage view. */
+typedef struct d3d12_grave { fx_rhi_point until; IUnknown *what; d3d12_spans *spans; uint32_t place; } d3d12_grave;
 
 /* A part of the slot's arena, or a staging buffer of its own. */
 typedef struct d3d12_staging { ID3D12Resource *resource; uint64_t offset; uint8_t *mapped; } d3d12_staging;
@@ -278,6 +312,7 @@ typedef struct d3d12_side {
     d3d12_pipeline *pipeline;
     D3D12_GPU_VIRTUAL_ADDRESS uniforms[D3D12_UNIFORM_SLOTS];
     D3D12_GPU_DESCRIPTOR_HANDLE storage[D3D12_STORAGE_BUFFERS]; /* a raw view's table; 0: the null one */
+    const d3d12_buffer *storage_of[D3D12_STORAGE_BUFFERS];      /* whose view it is */
     D3D12_CPU_DESCRIPTOR_HANDLE textures[D3D12_TEXTURE_SLOTS], samplers[D3D12_TEXTURE_SLOTS];
     d3d12_texture *images[D3D12_STORAGE_TEXTURES]; /* storage textures, a UAV each written at the dispatch or draw */
     uint32_t image_mips[D3D12_STORAGE_TEXTURES];
@@ -369,10 +404,17 @@ typedef struct d3d12_device {
     uint64_t fence_value, completed;
     uint64_t uploaded;           /* the value of the last list a buffer's bytes were copied by */
     d3d12_compute compute;
+    d3d12_marks marks;
+    HANDLE waiting;              /* what a wait for either queue sleeps on */
+    fx_rhi__patience patience;
+    fx_rhi_teller teller;
+    bool lost;                   /* the card stopped or was given up, or a list was refused: nothing more is recorded */
+    bool gone;                   /* and there is nothing left to wait for */
     uint32_t list_queue;         /* which queue's list d->list is */
     d3d12_grave *graves;
     uint32_t grave_count, grave_capacity;
-    d3d12_buffer **used;         /* bound by the submit being recorded */
+    uint64_t submit;             /* the submit being recorded, numbered from 1 */
+    d3d12_buffer **used;         /* bound by it */
     uint32_t used_count, used_capacity;
     d3d12_texture **outside;     /* the outside textures, handed back at the end of every submit */
     uint32_t outside_count, outside_capacity;
@@ -411,7 +453,12 @@ typedef struct d3d12_device {
     bool has_cache;
     fx_rhi_shader_cache cache;
     uint8_t library_key[32];
-    _Atomic uint32_t pipelines_unsaved, quiet_frames; /* a pipeline may be made on any thread */
+    /* A pipeline may be made on any thread. Direct3D keeps its library in
+     * order itself, but for one pipeline loaded by two threads at once: a
+     * name's is loaded under a lock its like share. Who stores holds storing
+     * with the others who do, and who writes the library out alone. */
+    SRWLOCK loading[D3D12_LOADING_LOCKS], storing;
+    _Atomic uint32_t pipelines_unsaved, quiet_frames;
 
     /* What readbacks land in, kept and grown: one at a time, as each waits. */
     ID3D12Resource *landing;
@@ -427,6 +474,7 @@ typedef struct d3d12_device {
 
     /* Per submit, kept so a recording that runs out of ring goes on. */
     d3d12_side sides[2];
+    uint32_t said_storage[2];    /* each side's tables from D3D12_ROOT_STORAGE to _IMAGES that the open list was told, a bit each */
     ID3D12PipelineState *said_pso;
     D3D_PRIMITIVE_TOPOLOGY said_topology;
     D3D12_VERTEX_BUFFER_VIEW vertex_views[D3D12_VERTEX_SLOTS];
@@ -464,11 +512,17 @@ void fx_rhi__d3d12_open_list(d3d12_device *d, ID3D12GraphicsCommandList *list, b
 fx_rhi_result fx_rhi__d3d12_begin_recording(d3d12_device *d);
 fx_rhi_result fx_rhi__d3d12_execute(d3d12_device *d);
 fx_rhi_result fx_rhi__d3d12_flush(d3d12_device *d);
-fx_rhi_result fx_rhi__d3d12_wait_for(d3d12_device *d, uint64_t value);
+bool fx_rhi__d3d12_done(d3d12_device *d, uint32_t queue, uint64_t value);
+bool fx_rhi__d3d12_lost(void *impl);
+fx_rhi_result fx_rhi__d3d12_wait(d3d12_device *d, uint32_t queue, uint64_t value);
+static inline fx_rhi_result fx_rhi__d3d12_wait_for(d3d12_device *d, uint64_t value) { return fx_rhi__d3d12_wait(d, D3D12_GRAPHICS, value); }
 void fx_rhi__d3d12_wait_idle(d3d12_device *d);
 void fx_rhi__d3d12_collect(d3d12_device *d);
 void fx_rhi__d3d12_bury(d3d12_device *d, void *what);
 void fx_rhi__d3d12_bury_view(d3d12_device *d, uint32_t view);
+void fx_rhi__d3d12_bury_span(d3d12_device *d, d3d12_spans *spans, uint32_t first);
+fx_rhi_point fx_rhi__d3d12_point_now(void *impl);
+bool fx_rhi__d3d12_point_passed(void *impl, fx_rhi_point point);
 fx_rhi_result fx_rhi__d3d12_storage_view(d3d12_device *d, d3d12_buffer *b, uint32_t offset, uint32_t size, D3D12_GPU_DESCRIPTOR_HANDLE *out);
 void fx_rhi__d3d12_transition(d3d12_device *d, d3d12_texture *t, D3D12_RESOURCE_STATES to);
 void fx_rhi__d3d12_barrier(d3d12_device *d, ID3D12Resource *resource, UINT subresource, D3D12_RESOURCE_STATES from, D3D12_RESOURCE_STATES to);
@@ -478,7 +532,6 @@ fx_rhi_result fx_rhi__d3d12_staging(d3d12_device *d, uint64_t size, uint64_t ali
 fx_rhi_result fx_rhi__d3d12_mapped_upload(d3d12_device *d, uint64_t size, ID3D12Resource **out, uint8_t **mapped);
 fx_rhi_result fx_rhi__d3d12_committed_buffer(d3d12_device *d, D3D12_HEAP_TYPE heap, uint64_t size, D3D12_RESOURCE_FLAGS flags, D3D12_RESOURCE_STATES state,
                                              ID3D12Resource **out);
-bool fx_rhi__d3d12_compute_done(d3d12_device *d, uint64_t value);
 fx_rhi_result fx_rhi__d3d12_land(d3d12_device *d, uint64_t size);
 
 /* Across the other files. */
@@ -561,7 +614,19 @@ enum { D3D12_NAME = 128 }; /* the most letters of one that is told */
 void fx_rhi__d3d12_watch(d3d12_device *d);
 void fx_rhi__d3d12_name(d3d12_device *d, void *object, const char *label);
 void fx_rhi__d3d12_say(d3d12_device *d, const char *label);
+void fx_rhi__d3d12_open_marks(d3d12_device *d, bool own_memory);
+void fx_rhi__d3d12_close_marks(d3d12_device *d);
+void fx_rhi__d3d12_mark_submit(d3d12_device *d, fx_rhi_command_kind first);
+void fx_rhi__d3d12_mark_name(d3d12_device *d, const char *name, uint32_t size);
+void fx_rhi__d3d12_mark_pass(d3d12_device *d);
+void fx_rhi__d3d12_mark_again(d3d12_device *d);
+void fx_rhi__d3d12_mark_end(d3d12_device *d);
+uint64_t fx_rhi__d3d12_progress(const d3d12_device *d);
+void fx_rhi__d3d12_tell_parts(const d3d12_device *d, fx_rhi_log *out);
 const char *fx_rhi__d3d12_fault(void *impl);
+void fx_rhi__d3d12_tell_still(d3d12_device *d, uint32_t still_ms);
+void fx_rhi__d3d12_give_up(d3d12_device *d, uint32_t still_ms);
+fx_rhi_result fx_rhi__d3d12_refused(d3d12_device *d, HRESULT why, bool running);
 bool fx_rhi__d3d12_memory(void *impl, fx_rhi_memory *out);
 fx_rhi_result fx_rhi__d3d12_create_surface(void *impl, const fx_rhi_surface_desc *desc, void **native);
 void fx_rhi__d3d12_destroy_surface(void *impl, void *native);

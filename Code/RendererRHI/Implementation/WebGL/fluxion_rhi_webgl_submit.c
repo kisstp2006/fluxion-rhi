@@ -268,7 +268,8 @@ static fx_rhi_result run(webgl_device *wgl, fx_rhi_device *device, const fx_rhi_
         fx_rhi_gl_inherit_drawn(&t->images);
         return FX_RHI_OK;
     }
-    case FX_RHI_CMD_TIMESTAMP: return FX_RHI_OK; /* no clock: the caps say so */
+    case FX_RHI_CMD_TIMESTAMP: /* no clock: the caps say so */
+    case FX_RHI_CMD_NAME: return FX_RHI_OK;
     default: break; /* compute, storage, indirect: the caps say none, so the core refused them */
     }
     return FX_RHI_INVALID_ARGUMENT;
@@ -281,9 +282,10 @@ fx_rhi_result fx_rhi__webgl_submit(void *impl, fx_rhi_device *device, const fx_r
     fx_rhi__webgl_forget_pointers(wgl);
     wgl->pipeline = NULL;
     fx_rhi_result result = FX_RHI_OK;
-    for (size_t i = 0; i < count && result == FX_RHI_OK; i++) result = run(wgl, device, &commands[i], passes);
+    for (size_t i = 0; i < count && result == FX_RHI_OK; i++)
+        if ((result = run(wgl, device, &commands[i], passes))) fx_rhi_stopped_at(device, i);
     /* The page's own drawing, after, goes to the canvas. */
     fx_webgl_bind_framebuffer(FX_WEBGL_FRAMEBUFFER, 0);
-    if (result == FX_RHI_OK && wgl->debug && fx_webgl_check_error()) result = FX_RHI_FAILED;
+    if (result == FX_RHI_OK && wgl->debug && fx_webgl_check_error()) fx_rhi_stopped_at(device, count), result = FX_RHI_FAILED;
     return result;
 }

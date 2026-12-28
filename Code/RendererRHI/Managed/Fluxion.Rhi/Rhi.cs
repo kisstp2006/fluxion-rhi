@@ -16,7 +16,10 @@ public static unsafe class Rhi
     /// <summary>MipLevels: every level down to one texel.</summary>
     public const uint FullMips = 0xFFFF_FFFF;
 
-    /// <summary>The C core's ABI version: 8 for this layer.</summary>
+    /// <summary>The bytes of UTF-8 a <see cref="CommandList.Name"/> keeps.</summary>
+    public const int MaxName = 40;
+
+    /// <summary>The C core's ABI version: 9 for this layer.</summary>
     public static uint AbiVersion => Native.fx_rhi_abi_version();
 
     /// <summary>The backends this build can open, None among them.</summary>

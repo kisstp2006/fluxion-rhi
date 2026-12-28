@@ -3,6 +3,13 @@
  * which live in the device's RTV heap. */
 #include "fluxion_rhi_d3d12.h"
 
+/* DXGI's own word that the device is lost, kept. That nothing is left to wait
+ * for it does not say: a wait sees that for itself. */
+static fx_rhi_result heard(d3d12_device *d, fx_rhi_result r) {
+    if (r == FX_RHI_DEVICE_LOST) d->lost = true;
+    return r;
+}
+
 static fx_rhi_result attach_back_buffers(d3d12_device *d, d3d12_surface *s) {
     for (UINT i = 0; i < FX_RHI_BACK_BUFFERS; i++) {
         if (FAILED(IDXGISwapChain3_GetBuffer(s->chain, i, &fx_rhi_iid_d3d12_resource, (void **)&s->back_buffers[i]))) return FX_RHI_FAILED;
@@ -57,8 +64,8 @@ void fx_rhi__d3d12_destroy_surface(void *impl, void *native) { release_surface(i
 fx_rhi_result fx_rhi__d3d12_resize_surface(void *impl, void *native, uint32_t width, uint32_t height) {
     d3d12_surface *s = native;
     let_go(impl, s);
-    if (FAILED(IDXGISwapChain3_ResizeBuffers(s->chain, 0, width, height, DXGI_FORMAT_UNKNOWN, s->flags))) return FX_RHI_FAILED;
-    return attach_back_buffers(impl, s);
+    fx_rhi_result r = heard(impl, fx_rhi_dxgi_result(IDXGISwapChain3_ResizeBuffers(s->chain, 0, width, height, DXGI_FORMAT_UNKNOWN, s->flags)));
+    return r ? r : attach_back_buffers(impl, s);
 }
 
 void fx_rhi__d3d12_surface_size(void *impl, void *native, uint32_t size[2]) {
@@ -81,7 +88,7 @@ fx_rhi_result fx_rhi__d3d12_present(void *impl, void *native, fx_rhi_present_mod
     d3d12_surface *s = native;
     fx_rhi__d3d12_frame_shown(d);
     fx_rhi_result r = fx_rhi__d3d12_flush(d);
-    return r ? r : fx_rhi_dxgi_present((IDXGISwapChain1 *)s->chain, s->flags, mode);
+    return r ? r : heard(d, fx_rhi_dxgi_present((IDXGISwapChain1 *)s->chain, s->flags, mode));
 }
 
 uint32_t fx_rhi__d3d12_color_spaces(void *impl, void *native) {
@@ -94,7 +101,7 @@ uint32_t fx_rhi__d3d12_color_spaces(void *impl, void *native) {
 fx_rhi_result fx_rhi__d3d12_set_color_space(void *impl, void *native, fx_rhi_color_space space) {
     d3d12_surface *s = native;
     let_go(impl, s);
-    fx_rhi_result r = fx_rhi_dxgi_set_color_space((IDXGISwapChain1 *)s->chain, s->flags, space);
+    fx_rhi_result r = heard(impl, fx_rhi_dxgi_set_color_space((IDXGISwapChain1 *)s->chain, s->flags, space));
     if (r != FX_RHI_FAILED) s->space = r ? FX_RHI_COLOR_SPACE_SRGB : space;
     fx_rhi_result attached = attach_back_buffers(impl, s);
     return r ? r : attached;

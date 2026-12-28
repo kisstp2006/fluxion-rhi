@@ -237,6 +237,8 @@ static void close_device(void *impl) {
     D3D12_RELEASE(d->srv_heap);
     D3D12_RELEASE(d->root);
     D3D12_RELEASE(d->fence);
+    fx_rhi__d3d12_close_marks(d);
+    if (d->waiting) CloseHandle(d->waiting);
     D3D12_RELEASE(d->list6);
     D3D12_RELEASE(d->list5);
     D3D12_RELEASE(d->graphics_list);
@@ -282,13 +284,11 @@ static bool timings(void *impl, fx_rhi_timings *out) {
         if (fx_rhi__d3d12_execute(d)) return false;
         d->timing_done[closed] = d->fence_value;
     }
-    uint64_t now = ID3D12Fence_GetCompletedValue(d->fence);
-    if (now > d->completed) d->completed = now;
     uint32_t order[FX_RHI_TIMING_SETS], n = fx_rhi_timing_oldest_first(&d->timing, order);
     bool found = false;
     for (uint32_t i = 0; i < n; i++) {
         uint32_t set = order[i];
-        if (d->timing_done[set] > d->completed) break;
+        if (!fx_rhi__d3d12_done(d, D3D12_GRAPHICS, d->timing_done[set]) || d->lost) break;
         SIZE_T from = (SIZE_T)fx_rhi_timing_base(set) * sizeof(uint64_t);
         D3D12_RANGE range = {from, from + FX_RHI_MAX_TIMESTAMPS * sizeof(uint64_t)}, none = {0, 0};
         uint8_t *mapped;
@@ -312,6 +312,16 @@ static bool native(void *impl, fx_rhi_native_device *out) {
     d3d12_device *d = impl;
     *out = (fx_rhi_native_device){.device = (uintptr_t)d->device, .queue = (uintptr_t)d->queue, .adapter_luid = adapter_luid(d)};
     return true;
+}
+
+/* Whether it draws in software, which a program that names a LUID, or has no
+ * other card, may not know. */
+static bool in_software(d3d12_device *d) {
+    void *adapter = fx_rhi_dxgi_by_luid(&d->dxgi, adapter_luid(d));
+    fx_d3d_adapter_info info;
+    bool software = adapter && FX_D3D_SUCCEEDED(fx_d3d_dxgi_describe(adapter, &info)) && info.software;
+    fx_d3d_release(adapter);
+    return software;
 }
 
 bool fx_rhi__d3d12_memory(void *impl, fx_rhi_memory *out) {
@@ -342,6 +352,9 @@ static const fx_rhi_backend_vtable vtable = {
     .close = close_device,
     .renderer = renderer,
     .fault = fx_rhi__d3d12_fault,
+    .lost = fx_rhi__d3d12_lost,
+    .point_now = fx_rhi__d3d12_point_now,
+    .point_passed = fx_rhi__d3d12_point_passed,
     .caps = caps,
     .create_buffer = fx_rhi__d3d12_create_buffer,
     .destroy_buffer = fx_rhi__d3d12_destroy_buffer,
@@ -443,7 +456,8 @@ static bool make_queue(d3d12_device *d) {
             return false;
     if (!make_list(d, D3D12_COMMAND_LIST_TYPE_DIRECT, d->slots[0].allocator, &d->graphics_list)) return false;
     d->list = d->graphics_list;
-    return SUCCEEDED(ID3D12Device_CreateFence(d->device, 0, D3D12_FENCE_FLAG_NONE, &fx_rhi_iid_d3d12_fence, (void **)&d->fence));
+    d->waiting = CreateEventA(NULL, FALSE, FALSE, NULL);
+    return d->waiting && SUCCEEDED(ID3D12Device_CreateFence(d->device, 0, D3D12_FENCE_FLAG_NONE, &fx_rhi_iid_d3d12_fence, (void **)&d->fence));
 }
 
 /* Best-effort: a device whose compute queue cannot be made has one queue. */
@@ -522,10 +536,12 @@ fx_rhi_result fx_rhi__d3d12_open(const fx_rhi_device_desc *desc, void **impl, co
     if (desc->debug) fx_d3d_d3d12_enable_debug_layer(&d->lib), fx_rhi__d3d12_watch(d);
     fx_rhi_hlsl_init(&d->hlsl, desc);
     d->debug = desc->debug;
+    if (desc->teller) d->teller = *desc->teller;
     if (!make_device(d, desc) || !make_queue(d)) {
         close_device(d);
         return FX_RHI_NO_DEVICE;
     }
+    d->patience = fx_rhi__patience_of(desc->software || in_software(d));
     ask_features(d);
     fx_rhi__d3d12_open_rays(d);
     if (!make_root(d) || !make_heaps(d)) {
@@ -533,6 +549,7 @@ fx_rhi_result fx_rhi__d3d12_open(const fx_rhi_device_desc *desc, void **impl, co
         return FX_RHI_NO_DEVICE;
     }
     make_compute_queue(d);
+    fx_rhi__d3d12_open_marks(d, true);
     fx_rhi__d3d12_open_library(d, desc->shader_cache);
     make_clock(d);
     d->upscaler = fx_rhi__ffx_open(FX_RHI__FFX_D3D12);

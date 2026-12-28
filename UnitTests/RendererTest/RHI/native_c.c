@@ -1169,6 +1169,111 @@ static void a_long_list_grows_once(void) {
     fx_rhi_device_close(device);
 }
 
+/* ---- What a frame's parts are called ------------------------------------ */
+
+static void all_caps(fx_rhi_caps *out) { (void)out; }
+
+static char name_seen[FX_RHI_MAX_NAME + 1];
+static fx_rhi_result keep_name(void *impl, fx_rhi_device *device, const fx_rhi_command *commands, size_t count, const fx_rhi_pass_desc *passes) {
+    (void)impl, (void)device, (void)passes;
+    FX_REQUIRE(count == 1 && commands->kind == FX_RHI_CMD_NAME);
+    memcpy(name_seen, fx_rhi_name_of(commands), commands->slot);
+    name_seen[commands->slot] = 0;
+    return FX_RHI_OK;
+}
+
+static const char *kept_of(fx_rhi_device *device, const char *name) {
+    fx_rhi_begin(device);
+    fx_rhi_cmd_name(device, name);
+    FX_CHECK(fx_rhi_submit(device) == FX_RHI_OK);
+    return name_seen;
+}
+
+/* A name comes to the backend whole, or as many whole letters of it as there
+ * is room for; one recorded by hand may not say it is longer. */
+static void a_name_is_cut_between_letters(void) {
+#define TEN "0123456789"
+    fx_rhi_device *device = tweaked(all_caps);
+    tweaked_vtable.submit = keep_name;
+    FX_CHECK(strcmp(kept_of(device, ""), "") == 0);
+    FX_CHECK(strcmp(kept_of(device, "the sun's shadows"), "the sun's shadows") == 0);
+    FX_CHECK(strcmp(kept_of(device, TEN TEN TEN TEN), TEN TEN TEN TEN) == 0);
+    FX_CHECK(strcmp(kept_of(device, TEN TEN TEN TEN "."), TEN TEN TEN TEN) == 0);
+    FX_CHECK(strcmp(kept_of(device, TEN TEN TEN "012345678\xC3\xA9"), TEN TEN TEN "012345678") == 0);     /* two bytes, room for one */
+    FX_CHECK(strcmp(kept_of(device, TEN TEN TEN "01234567\xC3\xA9."), TEN TEN TEN "01234567\xC3\xA9") == 0); /* and for both */
+    fx_rhi_device_close(device);
+
+    /* In and outside a pass, where nothing draws too. */
+    device = nothing();
+    fx_rhi_pass_desc pass = to_surface(surface(device, 8, 8));
+    fx_rhi_begin(device);
+    fx_rhi_cmd_name(device, "outside");
+    fx_rhi_cmd_begin_pass(device, &pass);
+    fx_rhi_cmd_name(device, "inside");
+    fx_rhi_cmd_end_pass(device);
+    FX_CHECK(fx_rhi_submit(device) == FX_RHI_OK);
+    fx_rhi_command name = {.kind = FX_RHI_CMD_NAME, .slot = FX_RHI_MAX_NAME + 1};
+    fx_rhi_begin(device);
+    fx_rhi_record(device, &name, 1);
+    FX_CHECK(fx_rhi_submit(device) == FX_RHI_INVALID_ARGUMENT && says(device, "command 0") && says(device, "name"));
+
+    /* What is done as it is handed over is behind as soon. */
+    FX_CHECK(fx_rhi_point_passed(device, (fx_rhi_point){0}) && fx_rhi_point_passed(device, fx_rhi_point_now(device)));
+    fx_rhi_device_close(device);
+}
+
+/* ---- A device that is lost ---------------------------------------------- */
+
+static bool stopped;
+static bool say_stopped(void *impl) { return (void)impl, stopped; }
+static fx_rhi_result fail_buffer(void *impl, const fx_rhi_buffer_desc *desc, void **native) { return (void)impl, (void)desc, (void)native, FX_RHI_FAILED; }
+static fx_rhi_result fail_texture(void *impl, const fx_rhi_texture_desc *desc, void **native) {
+    return (void)impl, (void)desc, (void)native, FX_RHI_OUT_OF_MEMORY;
+}
+static fx_rhi_result fail_wrap(void *impl, const fx_rhi_outside_texture_desc *desc, void **native) {
+    return (void)impl, (void)desc, (void)native, FX_RHI_INVALID_ARGUMENT;
+}
+static fx_rhi_result fail_present(void *impl, void *native, fx_rhi_present_mode mode) { return (void)impl, (void)native, (void)mode, FX_RHI_FAILED; }
+static fx_rhi_result fail_submit(void *impl, fx_rhi_device *device, const fx_rhi_command *commands, size_t count, const fx_rhi_pass_desc *passes) {
+    return (void)impl, (void)device, (void)commands, (void)count, (void)passes, FX_RHI_FAILED;
+}
+
+/* What a backend's call fails of is told as it says while the device is
+ * there, and as the device's loss once it is lost. */
+static void what_fails_on_a_lost_device_fails_for_that(void) {
+    fx_rhi_device *device = tweaked(all_caps);
+    fx_rhi_surface surface;
+    FX_REQUIRE(!fx_rhi_create_surface(device, &(fx_rhi_surface_desc){.width = 8, .height = 8}, &surface));
+    tweaked_vtable.lost = say_stopped;
+    tweaked_vtable.create_buffer = fail_buffer, tweaked_vtable.create_texture = fail_texture, tweaked_vtable.wrap_texture = fail_wrap;
+    tweaked_vtable.present = fail_present, tweaked_vtable.submit = fail_submit;
+    fx_rhi_buffer_desc bytes = {.kind = FX_RHI_VERTEX_BUFFER, .size = 64};
+    fx_rhi_outside_texture_desc outside = {.image = 1, .texture = {.width = 8, .height = 8, .format = FX_RHI_RGBA8_UNORM}, .state = FX_RHI_OUTSIDE_SAMPLED};
+    for (int lost = 0; lost < 2; lost++) {
+        stopped = lost;
+        fx_rhi_buffer b;
+        fx_rhi_texture t;
+        fx_rhi_store_work *work;
+        FX_CHECK(fx_rhi_create_buffer(device, &bytes, &b) == (lost ? FX_RHI_DEVICE_LOST : FX_RHI_FAILED));
+        FX_REQUIRE(!fx_rhi_begin_buffer(device, &bytes, &work));
+        FX_CHECK(fx_rhi_finish_buffer(device, work, &b) == (lost ? FX_RHI_DEVICE_LOST : FX_RHI_FAILED));
+        FX_CHECK(fx_rhi_create_texture(device, &outside.texture, &t) == (lost ? FX_RHI_DEVICE_LOST : FX_RHI_OUT_OF_MEMORY));
+        FX_CHECK(fx_rhi_wrap_texture(device, &outside, &t) == (lost ? FX_RHI_DEVICE_LOST : FX_RHI_INVALID_ARGUMENT));
+        fx_rhi_begin(device);
+        FX_CHECK(fx_rhi_submit(device) == (lost ? FX_RHI_DEVICE_LOST : FX_RHI_FAILED));
+        FX_CHECK(fx_rhi_present(device, surface) == (lost ? FX_RHI_DEVICE_LOST : FX_RHI_FAILED));
+        /* These also where nothing failed: a program asks no more of a device than to show its frames. */
+        FX_CHECK(fx_rhi_flush(device) == (lost ? FX_RHI_DEVICE_LOST : FX_RHI_OK));
+        FX_CHECK(fx_rhi_resize_surface(device, surface, 4, 4) == (lost ? FX_RHI_DEVICE_LOST : FX_RHI_OK));
+        /* A mistake of the program's is one on any device. */
+        FX_CHECK(fx_rhi_create_buffer(device, &(fx_rhi_buffer_desc){.kind = FX_RHI_VERTEX_BUFFER}, &b) == FX_RHI_INVALID_ARGUMENT);
+    }
+    stopped = false;
+    fx_rhi_device_close(device);
+}
+
+/* ---- What nothing has --------------------------------------------------- */
+
 /* The device that draws nothing has none of what lies beyond drawing, and
  * says so: storage, dispatches, indirect and mesh draws, bindless tables, the
  * compute queue, HDR and ray structures. */
@@ -1245,6 +1350,8 @@ int main(void) {
     formats_know_their_sizes();
     the_log_prints_without_a_c_library();
     a_long_list_grows_once();
+    a_name_is_cut_between_letters();
+    what_fails_on_a_lost_device_fails_for_that();
     beyond_drawing_is_unsupported();
     return fx_test_result("fluxion_rhi.h");
 }

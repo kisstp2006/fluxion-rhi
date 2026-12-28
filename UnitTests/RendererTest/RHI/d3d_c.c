@@ -1,8 +1,10 @@
 /* SPDX-License-Identifier: MIT OR Apache-2.0 */
 /* The Direct3D backends without a GPU: the readback kernels, the format
  * table, the state numbers, the HLSL cache's key, stages compiled ahead with
- * no device, and caps worked out from what a runtime might say. What draws is
- * in gpu_c.c. */
+ * no device, caps worked out from what a runtime might say, what is told of a
+ * card that stopped, and how long one that does nothing is waited for. What
+ * draws is in gpu_c.c. */
+#include <stdio.h>
 #include <string.h>
 
 #include "D3D11/fluxion_rhi_d3d11.h"
@@ -217,6 +219,72 @@ static void caps_are_only_what_the_runtime_said(void) {
     FX_CHECK(s.flags == 0 && s.dimensions == 0);
 }
 
+/* ---- A card that stopped ------------------------------------------------- */
+
+/* A swap chain that answers a present with what it is told to. */
+typedef struct stopped_chain { IDXGISwapChain1 com; HRESULT answer; } stopped_chain;
+static HRESULT STDMETHODCALLTYPE present_stopped(IDXGISwapChain1 *chain, UINT interval, UINT flags) {
+    (void)interval, (void)flags;
+    return ((stopped_chain *)chain)->answer;
+}
+
+static void a_present_says_that_the_card_stopped(void) {
+    static const struct { const char *name; HRESULT hr; fx_rhi_result r; } answers[] = {
+        {"OK", S_OK, FX_RHI_OK},
+        {"OCCLUDED", DXGI_STATUS_OCCLUDED, FX_RHI_OK},
+        {"REMOVED", DXGI_ERROR_DEVICE_REMOVED, FX_RHI_DEVICE_LOST},
+        {"RESET", DXGI_ERROR_DEVICE_RESET, FX_RHI_DEVICE_LOST},
+        {"HUNG", DXGI_ERROR_DEVICE_HUNG, FX_RHI_DEVICE_LOST},
+        {"DRIVER_INTERNAL_ERROR", DXGI_ERROR_DRIVER_INTERNAL_ERROR, FX_RHI_DEVICE_LOST},
+        {"INVALID_CALL", DXGI_ERROR_INVALID_CALL, FX_RHI_FAILED},
+    };
+    IDXGISwapChain1Vtbl calls = {.Present = present_stopped};
+    for (size_t i = 0; i < sizeof answers / sizeof *answers; i++) {
+        stopped_chain chain = {{&calls}, answers[i].hr};
+        fx_rhi_result r = fx_rhi_dxgi_present(&chain.com, 0, FX_RHI_PRESENT_ENABLED);
+        if (r != answers[i].r) printf("a present that says %s: %d, not %d\n", answers[i].name, (int)r, (int)answers[i].r);
+        FX_CHECK(r == answers[i].r);
+    }
+}
+
+/* A card made anew is told to every program that had it, most often one that did nothing wrong. */
+static void a_card_made_anew_is_no_wrong_command(void) {
+    char text[256];
+    fx_rhi_d3d_tell_stopped(DXGI_ERROR_DEVICE_RESET, NULL, text, sizeof text);
+    if (!strstr(text, "or of another one")) printf("%s\n", text);
+    FX_CHECK(strstr(text, "the card was made anew, because of this program or of another one") && strstr(text, "0x887a0007"));
+    fx_rhi_d3d_tell_stopped(DXGI_ERROR_DEVICE_HUNG, NULL, text, sizeof text);
+    FX_CHECK(strstr(text, "it could not do what it was told, or took too long") && !strstr(text, "another"));
+}
+
+/* ---- Patience ----------------------------------------------------------- */
+
+enum { STEP_MS = 1000, STEPS_TO_TELL = 10, STEPS_TO_GIVE_UP = 60 };
+
+static void a_card_that_does_nothing_is_told_of_once_and_then_given_up(void) {
+    fx_rhi__patience patience = fx_rhi__patience_of(false);
+    FX_CHECK(patience.step_ms == STEP_MS && patience.tell_ms == STEPS_TO_TELL * STEP_MS && patience.give_up_ms == STEPS_TO_GIVE_UP * STEP_MS);
+    fx_rhi__stall stall = {.done = 7};
+    for (int step = 1; step < STEPS_TO_GIVE_UP; step++)
+        FX_CHECK(fx_rhi__stalled(&patience, &stall, 7) == (step == STEPS_TO_TELL ? FX_RHI__TELL : FX_RHI__WAIT_ON));
+    /* A program looked at in a debugger is waited for: so are these tests. */
+    FX_CHECK(fx_rhi__stalled(&patience, &stall, 7) == (IsDebuggerPresent() ? FX_RHI__WAIT_ON : FX_RHI__GIVE_UP));
+}
+
+/* Whatever it gets done, however seldom, begins the time anew; and a software device has all the time there is. */
+static void a_card_only_slow_is_never_given_up(void) {
+    enum { STEPS = 100000 };
+    fx_rhi__patience patience = fx_rhi__patience_of(false), software = fx_rhi__patience_of(true);
+    fx_rhi__stall slow = {0}, still = {0};
+    int told = 0, given_up = 0;
+    for (int step = 1; step <= STEPS; step++) {
+        fx_rhi__verdict verdict = fx_rhi__stalled(&patience, &slow, (uint64_t)step / (STEPS_TO_GIVE_UP - 1));
+        told += verdict == FX_RHI__TELL, given_up += verdict == FX_RHI__GIVE_UP;
+        given_up += fx_rhi__stalled(&software, &still, 0) == FX_RHI__GIVE_UP;
+    }
+    FX_CHECK(told == 1 && !given_up);
+}
+
 int main(void) {
     a_texel_of_each_packing_reads_as_rgba8();
     rows_are_read_at_their_pitch();
@@ -226,5 +294,9 @@ int main(void) {
     a_stage_compiled_ahead_is_kept_once_under_the_device_key();
     several_threads_compile_ahead_into_one_cache();
     caps_are_only_what_the_runtime_said();
+    a_present_says_that_the_card_stopped();
+    a_card_made_anew_is_no_wrong_command();
+    a_card_that_does_nothing_is_told_of_once_and_then_given_up();
+    a_card_only_slow_is_never_given_up();
     return fx_test_result("fluxion_rhi Direct3D rules");
 }

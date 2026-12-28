@@ -103,7 +103,8 @@ fx_rhi_result fx_rhi__d3d12_signal_shared_fence(void *impl, void *native, uint64
     d3d12_shared_fence *kept = native;
     fx_rhi_result r = fx_rhi__d3d12_flush(d);
     if (r) return r;
-    if (FAILED(ID3D12CommandQueue_Signal(d->queue, kept->fence, value)) || FAILED(ID3D12Device_GetDeviceRemovedReason(d->device))) return FX_RHI_DEVICE_LOST;
+    if (FAILED(ID3D12CommandQueue_Signal(d->queue, kept->fence, value))) return FX_RHI_FAILED;
+    if (fx_rhi__d3d12_lost(d)) return FX_RHI_DEVICE_LOST;
     kept->signalled = value;
     return FX_RHI_OK;
 }

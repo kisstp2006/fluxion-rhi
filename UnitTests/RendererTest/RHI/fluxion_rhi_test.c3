@@ -15,7 +15,7 @@ fn void layouts_match_the_c_core() @test
 	assert(rhi::Caps::size == 220);
 	assert(rhi::PipelineDesc::size == 176);
 	assert(rhi::TextureDesc::size == 80 && rhi::OutsideTextureDesc::size == 96);
-	assert(rhi::DeviceDesc::size == 56 && rhi::VulkanHooks::size == 32 && rhi::NativeDevice::size == 48);
+	assert(rhi::DeviceDesc::size == 64 && rhi::VulkanHooks::size == 32 && rhi::NativeDevice::size == 48);
 	assert(rhi::BufferDesc::size == 48);
 	assert(rhi::ShaderDesc::size == 296);
 	assert(rhi::SurfaceDesc::size == 48);
@@ -27,6 +27,23 @@ fn void layouts_match_the_c_core() @test
 	rhi::RayInstance instance = { .number = 0x123456, .mask = 0xFF, .flags = rhi::RayInstanceFlags.CUT_OUT };
 	assert(((uint*)&instance)[12] == 0xFF12_3456 && ((uint*)&instance)[13] == 0x0800_0000);
 	assert(rhi::set_ray_scene((rhi::RayScene)1).kind == (rhi::CommandKind)27);
+	assert(rhi::name("").kind == (rhi::CommandKind)28 && rhi::Point::size == 16);
+}
+
+fn String kept(rhi::Command* named) => (String)((char*)&named.handle)[:named.slot];
+
+fn void a_name_is_cut_between_letters() @test
+{
+	String full = "0123456789012345678901234567890123456789";
+	assert(full.len == rhi::MAX_NAME);
+	rhi::Command c = rhi::name("the sun's shadows");
+	assert(kept(&c) == "the sun's shadows");
+	c = rhi::name(full);
+	assert(kept(&c) == full);
+	c = rhi::name("0123456789012345678901234567890123456789.");
+	assert(kept(&c) == full);
+	c = rhi::name("012345678901234567890123456789012345678\xC3\xA9"); // two bytes, room for one
+	assert(kept(&c) == full[:39]);
 }
 
 fn void formats_know_their_sizes() @test
