@@ -19,12 +19,15 @@ void fx_rhi__d3d12_open_list(d3d12_device *d, ID3D12GraphicsCommandList *list, b
     ID3D12GraphicsCommandList_SetComputeRootSignature(list, d->root);
     for (UINT i = 0; i < D3D12_STORAGE_BUFFERS; i++)
         ID3D12GraphicsCommandList_SetComputeRootDescriptorTable(list, D3D12_ROOT_STORAGE + i, no_storage);
+    for (UINT i = 0; i < D3D12_UNIFORM_SLOTS; i++) ID3D12GraphicsCommandList_SetComputeRootConstantBufferView(list, i, d->no_uniforms);
     if (images) ID3D12GraphicsCommandList_SetComputeRootDescriptorTable(list, D3D12_ROOT_IMAGES, nulls);
     if (!graphics) return;
     memset(d->said_storage, 0, sizeof d->said_storage);
+    memset(d->said_uniforms, 0, sizeof d->said_uniforms);
     ID3D12GraphicsCommandList_SetGraphicsRootSignature(list, d->root);
     for (UINT i = 0; i < D3D12_STORAGE_BUFFERS; i++)
         ID3D12GraphicsCommandList_SetGraphicsRootDescriptorTable(list, D3D12_ROOT_STORAGE + i, no_storage);
+    for (UINT i = 0; i < D3D12_UNIFORM_SLOTS; i++) ID3D12GraphicsCommandList_SetGraphicsRootConstantBufferView(list, i, d->no_uniforms);
     if (images) ID3D12GraphicsCommandList_SetGraphicsRootDescriptorTable(list, D3D12_ROOT_IMAGES, nulls);
 }
 

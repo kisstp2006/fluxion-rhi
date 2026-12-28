@@ -611,6 +611,31 @@ static bool submitted(fx_rhi_device *device) {
     return r == FX_RHI_OK;
 }
 
+/* A uniform slot nothing was bound to in a submit holds zeros, and not what
+ * the submit before it had there: the triangle is green, then nothing. */
+static void a_uniform_slot_of_nobody_is_zero(fx_rhi_device *device) {
+    triangle t = triangle_for(device, 1, false);
+    fx_rhi_texture picture = target(device, 1, 1);
+    for (int bound = 1; bound >= 0; bound--) {
+        fx_rhi_pass_desc pass = clear_to(picture, 0, 0, 1);
+        fx_rhi_begin(device);
+        fx_rhi_cmd_begin_pass(device, &pass);
+        fx_rhi_cmd_set_pipeline(device, t.pipeline);
+        fx_rhi_cmd_set_viewport(device, fx_rhi_viewport_of(SIDE, SIDE));
+        fx_rhi_cmd_set_vertex_buffer(device, 0, t.vertices, 0);
+        if (bound) fx_rhi_cmd_set_uniform_buffer(device, 0, t.tint, 0, 0);
+        fx_rhi_cmd_draw(device, 3, 1, 0);
+        fx_rhi_cmd_end_pass(device);
+        FX_CHECK(submitted(device));
+    }
+    FX_REQUIRE(read(device, picture, 0));
+    rgba seen = at(SIDE / 2, SIDE / 2, SIDE);
+    printf("  a uniform slot nothing was bound to: %u %u %u\n", seen.r, seen.g, seen.b);
+    FX_CHECK(!seen.r && !seen.g && !seen.b && !seen.a);
+    fx_rhi_destroy_texture(device, picture);
+    drop_triangle(device, &t);
+}
+
 /* Cleared through the wrapper, read back through it and through the owner;
  * the owner, the wrapper gone, is its own again. */
 static void a_wrapped_image_is_drawn_into(fx_rhi_device *device) {
@@ -1564,6 +1589,7 @@ static void on(fx_rhi_backend backend, const fx_rhi_gl_hooks *gl, bool software)
     a_pass_clears(device);
     stores_are_made_in_steps(device);
     a_draw_lands_where_the_viewport_says(device);
+    if (backend != FX_RHI_GL) a_uniform_slot_of_nobody_is_zero(device);
     a_write_reads_back_as_given(device);
     many_writes_land_as_given(device);
     a_multisampled_pass_resolves(device);

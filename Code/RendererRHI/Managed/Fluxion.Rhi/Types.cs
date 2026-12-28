@@ -641,8 +641,9 @@ public record struct DispatchArguments(uint X, uint Y, uint Z);
 /// uniform, texture or storage slot, an index buffer's format, a timestamp's
 /// mark, a scissor's 1 (rect) or 0 (none), a barrier's <see cref="BarrierOf"/>,
 /// a ray mesh's <see cref="RayBuild"/>, a name's bytes, which are from Handle on.
-/// A storage slot nothing was bound to reads zeros and writes nowhere; a uniform
-/// slot or a ray scene a shader reads has to be bound, or a card may stop.
+/// A storage slot nothing was bound to reads zeros and writes nowhere, and a
+/// uniform slot reads zeros; a ray scene a shader reads has to be bound, or a
+/// card may stop.
 /// <see cref="CommandList"/> fills these.
 /// </summary>
 [StructLayout(LayoutKind.Explicit, Size = 48)]

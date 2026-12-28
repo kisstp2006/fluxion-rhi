@@ -977,9 +977,9 @@ struct DispatchArguments { uint x, y, z; }
    are from handle on. A recorded begin_pass keeps a copy of *pass,
    and an upscale of *upscale.
    Outside a pass, pipelines and bindings are a dispatch's; inside, a draw's.
-   A storage slot nothing was bound to reads zeros and writes nowhere; a
-   uniform slot or a ray scene a shader reads has to be bound, or a card may
-   stop. *>
+   A storage slot nothing was bound to reads zeros and writes nowhere, and a
+   uniform slot reads zeros; a ray scene a shader reads has to be bound, or a
+   card may stop. *>
 struct Command
 {
 	CommandKind kind;

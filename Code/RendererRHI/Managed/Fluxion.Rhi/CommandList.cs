@@ -58,7 +58,7 @@ public sealed unsafe class CommandList(int capacity = 256)
     public void SetIndexBuffer(GpuBuffer buffer, IndexFormat format = IndexFormat.U16) => Push(CommandKind.SetIndexBuffer, (uint)format).Handle = buffer.Bits;
 
     /// <summary>offset = size = 0: the whole buffer. Bound in every pass, or for every submit's dispatches, whose
-    /// shaders read it: a uniform slot nothing was bound to is not empty but undefined, and a card may stop at it.</summary>
+    /// shaders read it: a uniform slot nothing was bound to reads as zeros.</summary>
     public void SetUniformBuffer(uint slot, GpuBuffer buffer, uint offset = 0, uint size = 0)
     {
         ref Command c = ref Push(CommandKind.SetUniformBuffer, slot);

@@ -140,9 +140,9 @@ lets go of what a barrier takes away from it. What a shader reads from a
 storage slot nothing was bound to is zero and what it writes there goes
 nowhere, on every backend (on Vulkan by `VK_EXT_robustness2`; a device without
 it, as some phones are, may read in one empty slot what was written to
-another). A uniform buffer or a ray scene a shader reads has to be bound:
-Direct3D 12 keeps an address there with no way to say none, and a card may
-stop at it.
+another). A uniform slot nothing was bound to in a submit reads as zeros. A ray
+scene a shader reads has to be bound: Direct3D 12 keeps an address there with
+no way to say none, and a card may stop at it.
 
 `fx_rhi_submit_to(device, FX_RHI_QUEUE_COMPUTE, wait, &done)` sends a list of
 dispatches to a second queue, which runs beside the one that draws; the fence

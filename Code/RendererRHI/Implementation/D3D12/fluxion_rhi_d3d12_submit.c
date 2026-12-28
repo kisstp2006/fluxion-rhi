@@ -20,6 +20,19 @@ static void root_uniform(d3d12_device *d, uint32_t side, UINT index, D3D12_GPU_V
     else ID3D12GraphicsCommandList_SetComputeRootConstantBufferView(d->list, index, address);
 }
 
+/* A uniform buffer's address: the open list keeps it past the submit, so it
+ * is remembered to be taken out, as a storage buffer's table is. */
+static void uniform_slot(d3d12_device *d, uint32_t side, UINT index, D3D12_GPU_VIRTUAL_ADDRESS address) {
+    root_uniform(d, side, index, address);
+    if (d->list_queue == D3D12_GRAPHICS) d->said_uniforms[side] |= 1u << index;
+}
+
+static void take_out_uniforms(d3d12_device *d, uint32_t side) {
+    if (d->list_queue != D3D12_GRAPHICS) return; /* a compute list is of one submit */
+    for (uint32_t bits = d->said_uniforms[side]; bits; bits &= bits - 1) root_uniform(d, side, (UINT)__builtin_ctz(bits), d->no_uniforms);
+    d->said_uniforms[side] = 0;
+}
+
 static void root_table(d3d12_device *d, uint32_t side, UINT index, D3D12_GPU_DESCRIPTOR_HANDLE table) {
     if (side == D3D12_DRAWING) ID3D12GraphicsCommandList_SetGraphicsRootDescriptorTable(d->list, index, table);
     else ID3D12GraphicsCommandList_SetComputeRootDescriptorTable(d->list, index, table);
@@ -78,12 +91,13 @@ static void bindless_tables(d3d12_device *d, uint32_t side, const d3d12_bindless
 
 /* What every slot says at the start of a submit: nothing bound, which reads
  * as zero and writes nowhere, and a plain sampler; the pipeline state and
- * topology to be said again. But a uniform buffer and a ray scene are an
- * address in the root signature, which Direct3D does not take as 0: there a
- * list keeps the last one, and a shader that reads one binds it. */
+ * topology to be said again. But a ray scene is an address in the root
+ * signature, which Direct3D does not take as 0: there a list keeps the last
+ * one, and a shader that reads one binds it. */
 static void reset_bindings(d3d12_device *d) {
     d->submit++, d->used_count = 0;
     take_out_storage(d, D3D12_DRAWING), take_out_storage(d, D3D12_DISPATCHING);
+    take_out_uniforms(d, D3D12_DRAWING), take_out_uniforms(d, D3D12_DISPATCHING);
     d->said_pso = NULL;
     d->said_topology = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
     memset(d->vertex_views, 0, sizeof d->vertex_views);
@@ -100,7 +114,8 @@ static void reset_bindings(d3d12_device *d) {
 }
 
 /* The draws' textures and storage end with their pass: the next one begins
- * with none. A uniform buffer and a ray scene stay, as in reset_bindings. */
+ * with none. A uniform buffer stays to the end of the submit, and a ray
+ * scene, as in reset_bindings. */
 static void empty_draws(d3d12_device *d) {
     d3d12_side *side = &d->sides[D3D12_DRAWING];
     take_out_storage(d, D3D12_DRAWING);
@@ -124,7 +139,7 @@ static void say_again(d3d12_device *d) {
     for (uint32_t which = 0; which < 2; which++) {
         d3d12_side *side = &d->sides[which];
         for (UINT i = 0; i < D3D12_UNIFORM_SLOTS; i++)
-            if (side->uniforms[i]) root_uniform(d, which, i, side->uniforms[i]);
+            if (side->uniforms[i]) uniform_slot(d, which, i, side->uniforms[i]);
         for (UINT i = 0; i < D3D12_STORAGE_BUFFERS; i++)
             if (side->storage[i].ptr) storage_table(d, which, D3D12_ROOT_STORAGE + i, side->storage[i]);
         if (side->bindless) bindless_tables(d, which, side->bindless);
@@ -407,7 +422,7 @@ static fx_rhi_result set_uniform_buffer(d3d12_device *d, d3d12_buffer *b, const 
     D3D12_GPU_VIRTUAL_ADDRESS *said = &d->sides[which].uniforms[c->slot];
     if (*said == address) return FX_RHI_OK;
     *said = address;
-    root_uniform(d, which, c->slot, address);
+    uniform_slot(d, which, c->slot, address);
     return FX_RHI_OK;
 }
 

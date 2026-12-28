@@ -1291,6 +1291,33 @@ static void what_is_not_bound_is_nothing(fx_rhi_device *device) {
     fx_rhi_destroy_buffer(device, look), fx_rhi_destroy_buffer(device, values), fx_rhi_destroy_buffer(device, counter), fx_rhi_destroy_buffer(device, drawn);
 }
 
+/* And a uniform slot reads as zeros: fill adds what it reads there. */
+static void a_uniform_slot_of_nobody_is_zero(fx_rhi_device *device) {
+    static const uint32_t zero[GROUP], look_of[4] = {BIAS};
+    fx_rhi_buffer look = buffer_of(device, FX_RHI_UNIFORM_BUFFER, 0, sizeof look_of, look_of);
+    fx_rhi_buffer values = storage(device, 0, sizeof zero, zero), counter = storage(device, 0, 4, zero);
+    fx_rhi_pipeline fill = compute_pipeline(device, fill_hlsl, WORDS(fill_spv));
+    uint32_t added[2];
+    for (int bound = 1; bound >= 0; bound--) {
+        fx_rhi_begin(device);
+        fx_rhi_cmd_barrier_buffer(device, values, FX_RHI_ACCESS_STORAGE);
+        fx_rhi_cmd_barrier_buffer(device, counter, FX_RHI_ACCESS_STORAGE);
+        fx_rhi_cmd_set_pipeline(device, fill);
+        if (bound) fx_rhi_cmd_set_uniform_buffer(device, 0, look, 0, 0);
+        fx_rhi_cmd_set_storage_buffer(device, 0, values, 0, 0);
+        fx_rhi_cmd_set_storage_buffer(device, 1, counter, 0, 0);
+        fx_rhi_cmd_dispatch(device, 1, 1, 1);
+        fx_rhi_cmd_barrier_buffer(device, values, FX_RHI_ACCESS_READ);
+        fx_rhi_cmd_barrier_buffer(device, counter, FX_RHI_ACCESS_READ);
+        FX_CHECK(submit(device) == FX_RHI_OK);
+        added[bound] = read_word(device, values, 0);
+    }
+    printf("  a uniform slot adds %u bound and %u with nothing there\n", added[1], added[0]);
+    FX_CHECK(added[1] == BIAS && added[0] == 0);
+    fx_rhi_destroy_pipeline(device, fill);
+    fx_rhi_destroy_buffer(device, look), fx_rhi_destroy_buffer(device, values), fx_rhi_destroy_buffer(device, counter);
+}
+
 /* And within a submit: a binding ends with its pass, and a barrier lets go of
  * the slots that hold its resource for what it is no longer open to. The same
  * shaders then write nowhere, which reads as zero after it too, and read
@@ -1440,6 +1467,7 @@ static void on(fx_rhi_backend backend, const fx_rhi_gl_hooks *gl, bool software,
     a_dispatch_writes_and_reads_a_texture(device);
     a_draw_writes_storage(device);
     what_is_not_bound_is_nothing(device);
+    a_uniform_slot_of_nobody_is_zero(device);
     what_is_let_go_of_is_nothing(device);
     a_point_is_passed_once_the_card_is(device);
     indirect_draws_read_their_arguments(device);

@@ -1160,9 +1160,10 @@ typedef struct fx_rhi_dispatch_arguments { uint32_t x, y, z; } fx_rhi_dispatch_a
  * storage slots when it moves to READ, texture slots when it moves to
  * STORAGE. A storage slot nothing was bound to is empty: a shader reads zeros
  * there and writes nowhere (on Vulkan where the device has
- * VK_EXT_robustness2, else what one shader writes there another may read). An
- * empty uniform slot or ray scene is not to be read at all: Direct3D 12 keeps
- * an address there with no way to say none, and a card may stop at it. */
+ * VK_EXT_robustness2, else what one shader writes there another may read), and
+ * an empty uniform slot reads as zeros. An empty ray scene is not to be read
+ * at all: Direct3D 12 keeps an address there with no way to say none, and a
+ * card may stop at it. */
 typedef struct fx_rhi_command {
     uint32_t kind;
     uint32_t slot;

@@ -641,11 +641,12 @@ fx_rhi_result fx_rhi__vk_bindless_sampler(void *impl, void *table, uint32_t inde
 
 /* ---- What an unbound slot reads ----------------------------------------- */
 
-/* A buffer of zeros on the card that stands for any kind, a white texture,
+/* A buffer of zeros on the card that stands for any kind and is as long as a
+ * uniform binding may be, for a shader reads its whole block, a white texture,
  * a plain sampler, and an image open to storage (in the general layout for
  * good). */
 fx_rhi_result fx_rhi__vk_make_dummies(vkr_device *d) {
-    static const uint8_t white[4] = {255, 255, 255, 255}, zero[16] = {0};
+    static const uint8_t white[4] = {255, 255, 255, 255}, zero[FX_RHI_MAX_UNIFORM_RANGE] = {0};
     fx_rhi_buffer_desc bd = {.kind = FX_RHI_UNIFORM_BUFFER, .usage = FX_RHI_BUFFER_STORAGE, .size = sizeof zero, .data = zero, .data_size = sizeof zero};
     fx_rhi_texture_desc td = {FX_RHI_D2, 1, 1, 1, 1, 1, FX_RHI_RGBA8_UNORM, FX_RHI_USAGE_SAMPLED, white, 4, 0, {0}, NULL};
     fx_rhi_texture_desc image = td;

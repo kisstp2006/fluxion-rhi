@@ -468,6 +468,8 @@ typedef struct d3d12_device {
 
     ID3D12QueryHeap *query_heap;
     ID3D12Resource *query_landing;
+    ID3D12Resource *zeros;                 /* what a uniform slot nothing was bound to reads: as much as a binding covers */
+    D3D12_GPU_VIRTUAL_ADDRESS no_uniforms; /* and where it is */
     double ns_per_tick;
     fx_rhi_timing_ring timing;
     uint64_t timing_done[FX_RHI_TIMING_SETS];
@@ -475,6 +477,7 @@ typedef struct d3d12_device {
     /* Per submit, kept so a recording that runs out of ring goes on. */
     d3d12_side sides[2];
     uint32_t said_storage[2];    /* each side's tables from D3D12_ROOT_STORAGE to _IMAGES that the open list was told, a bit each */
+    uint32_t said_uniforms[2];   /* and each side's uniform slots that it was told of another buffer than zeros */
     ID3D12PipelineState *said_pso;
     D3D_PRIMITIVE_TOPOLOGY said_topology;
     D3D12_VERTEX_BUFFER_VIEW vertex_views[D3D12_VERTEX_SLOTS];

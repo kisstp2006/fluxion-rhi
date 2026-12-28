@@ -45,6 +45,21 @@ static void take_out_storage(d3d11_device *d) {
     g->storage_set = false, g->storage_dirty = true;
 }
 
+/* The uniform buffers the last submit said, out of the context: a slot this
+ * one binds nothing to reads as zeros. */
+static void take_out_uniforms(d3d11_device *d) {
+    static ID3D11Buffer *const none[D3D11_UNIFORM_SLOTS];
+    ID3D11Buffer **nothing = (ID3D11Buffer **)none;
+    UINT drawn = D3D11_UNIFORM_SLOTS, dispatched = D3D11_UNIFORM_SLOTS;
+    while (drawn && !d->said.uniforms[drawn - 1].buffer) drawn--;
+    while (dispatched && !d->dispatching.uniforms[dispatched - 1].buffer) dispatched--;
+    if (drawn) {
+        ID3D11DeviceContext_VSSetConstantBuffers(d->context, 0, drawn, nothing);
+        ID3D11DeviceContext_PSSetConstantBuffers(d->context, 0, drawn, nothing);
+    }
+    if (dispatched) ID3D11DeviceContext_CSSetConstantBuffers(d->context, 0, dispatched, nothing);
+}
+
 /* What a dispatch reads and writes, back into the context where it was taken out. */
 static void put_back(d3d11_device *d) {
     d3d11_dispatching *g = &d->dispatching;
@@ -454,6 +469,7 @@ fx_rhi_result fx_rhi__d3d11_submit(void *impl, fx_rhi_device *device, const fx_r
     /* The last submit's views out of compute, which may hold what this one draws with. */
     take_out_views(d);
     take_out_storage(d);
+    take_out_uniforms(d);
     memset(&d->dispatching, 0, sizeof d->dispatching);
     d->in_pass = false;
     memset(&d->said, 0, sizeof d->said);

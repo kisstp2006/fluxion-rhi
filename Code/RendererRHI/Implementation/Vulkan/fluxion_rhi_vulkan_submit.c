@@ -54,7 +54,8 @@ static void empty_side(vkr_device *d, vkr_side *side) {
 static void reset_side(vkr_device *d, vkr_side *side) {
     side->pipeline = NULL, side->pipeline_dirty = false;
     side->sets[VKR_SET_BINDLESS] = VK_NULL_HANDLE;
-    VkDescriptorBufferInfo none = {d->dummy_buffer->current.buffer, 0, 16};
+    VkDeviceSize most = d->uniform_range < FX_RHI_MAX_UNIFORM_RANGE ? d->uniform_range : FX_RHI_MAX_UNIFORM_RANGE;
+    VkDescriptorBufferInfo none = {d->dummy_buffer->current.buffer, 0, most};
     for (uint32_t i = 0; i < VKR_UNIFORM_SLOTS; i++) {
         side->uniform_buffers[i] = NULL;
         if (!same_buffer(&side->uniforms[i], &none)) side->uniforms[i] = none, side->dirty |= 1u << VKR_SET_UNIFORMS;

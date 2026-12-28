@@ -180,6 +180,16 @@ static bool make_heaps(d3d12_device *d) {
            fx_rhi__make_slots(&d->storage_views, 0, D3D12_STORAGE_VIEWS);
 }
 
+/* What a uniform slot nothing was bound to reads. The root signature holds
+ * its address, and Direct3D has no address for none: a shader that reads one
+ * never said goes wherever the card finds, and a card may stop at it. A heap
+ * of its own starts as zeros. */
+static bool make_zeros(d3d12_device *d) {
+    if (fx_rhi__d3d12_committed_buffer(d, D3D12_HEAP_TYPE_DEFAULT, FX_RHI_MAX_UNIFORM_RANGE, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COMMON, &d->zeros)) return false;
+    d->no_uniforms = ID3D12Resource_GetGPUVirtualAddress(d->zeros);
+    return true;
+}
+
 /* Best-effort: a queue that keeps no time is timed by nothing. */
 static void make_clock(d3d12_device *d) {
     UINT64 frequency = 0;
@@ -229,6 +239,7 @@ static void close_device(void *impl) {
     for (uint32_t i = 0; i < d->kept_landings; i++) D3D12_RELEASE(d->landings[i].buffer);
     D3D12_RELEASE(d->query_heap);
     D3D12_RELEASE(d->query_landing);
+    D3D12_RELEASE(d->zeros);
     D3D12_RELEASE(d->ring_sampler_heap);
     D3D12_RELEASE(d->ring_srv_heap);
     D3D12_RELEASE(d->dsv_heap);
@@ -544,7 +555,7 @@ fx_rhi_result fx_rhi__d3d12_open(const fx_rhi_device_desc *desc, void **impl, co
     d->patience = fx_rhi__patience_of(desc->software || in_software(d));
     ask_features(d);
     fx_rhi__d3d12_open_rays(d);
-    if (!make_root(d) || !make_heaps(d)) {
+    if (!make_root(d) || !make_heaps(d) || !make_zeros(d)) {
         close_device(d);
         return FX_RHI_NO_DEVICE;
     }
