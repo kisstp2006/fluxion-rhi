@@ -338,7 +338,8 @@ fn coreLibrary(
         m.addCSourceFiles(.{ .root = b.path(impl_dir), .files = vulkan_sources, .flags = flags.items });
         m.addCSourceFile(.{ .file = b.dependency("fluxion_vulkan", .{}).path("Code/RendererVulkan/Implementation/fluxion_vulkan.c"), .flags = c_flags });
     }
-    if ((backends.d3d or backends.vulkan) and target.result.os.tag == .windows)
+    // Off Windows it says that there is none.
+    if (backends.d3d or backends.vulkan)
         m.addCSourceFiles(.{ .root = b.path(impl_dir), .files = &.{upscale_source}, .flags = flags.items });
     // The loader the GL tables, the Direct3D DLLs and Vulkan are opened through, inside.
     if (backends.gl or backends.d3d or backends.vulkan) {
