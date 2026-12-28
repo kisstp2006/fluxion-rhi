@@ -110,15 +110,27 @@ fx_rhi_result fx_rhi_dxgi_present(IDXGISwapChain1 *chain, uint32_t flags, fx_rhi
     bool waits = mode == FX_RHI_PRESENT_ENABLED || mode == FX_RHI_PRESENT_ADAPTIVE;
     uint32_t present = mode == FX_RHI_PRESENT_DISABLED && (flags & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING) ? DXGI_PRESENT_ALLOW_TEARING : 0;
     HRESULT hr = IDXGISwapChain1_Present(chain, waits, present);
-    if (SUCCEEDED(hr)) return FX_RHI_OK;
-    return hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET ? FX_RHI_DEVICE_LOST : FX_RHI_FAILED;
+    return fx_rhi_dxgi_result(hr);
 }
 
+fx_rhi_result fx_rhi_dxgi_result(HRESULT hr) {
+    if (SUCCEEDED(hr)) return FX_RHI_OK;
+    switch (hr) {
+    case DXGI_ERROR_DEVICE_HUNG:
+    case DXGI_ERROR_DEVICE_REMOVED:
+    case DXGI_ERROR_DEVICE_RESET:
+    case DXGI_ERROR_DRIVER_INTERNAL_ERROR: return FX_RHI_DEVICE_LOST;
+    default: return FX_RHI_FAILED;
+    }
+}
+
+/* HUNG is said to the program whose work it was. RESET is said to every one
+ * that had the card, and most often to one that did nothing wrong. */
 static const char *reason_of(HRESULT hr) {
     switch (hr) {
     case DXGI_ERROR_DEVICE_HUNG: return "it could not do what it was told, or took too long";
     case DXGI_ERROR_DEVICE_REMOVED: return "it was taken out, or its driver was made anew";
-    case DXGI_ERROR_DEVICE_RESET: return "a command was wrong";
+    case DXGI_ERROR_DEVICE_RESET: return "the card was made anew, because of this program or of another one";
     case DXGI_ERROR_DRIVER_INTERNAL_ERROR: return "its driver had an error of its own";
     case DXGI_ERROR_INVALID_CALL: return "it was called in a wrong way";
     default: return "for a reason not known here";

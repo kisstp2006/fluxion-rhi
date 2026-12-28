@@ -51,8 +51,8 @@ void fx_rhi__d3d11_destroy_surface(void *impl, void *native) {
 fx_rhi_result fx_rhi__d3d11_resize_surface(void *impl, void *native, uint32_t width, uint32_t height) {
     d3d11_surface *s = native;
     let_go(impl, s);
-    if (FAILED(IDXGISwapChain1_ResizeBuffers(s->chain, 0, width, height, DXGI_FORMAT_UNKNOWN, s->flags))) return FX_RHI_FAILED;
-    return attach_back_buffer(impl, s);
+    fx_rhi_result r = fx_rhi_dxgi_result(IDXGISwapChain1_ResizeBuffers(s->chain, 0, width, height, DXGI_FORMAT_UNKNOWN, s->flags));
+    return r ? r : attach_back_buffer(impl, s);
 }
 
 void fx_rhi__d3d11_surface_size(void *impl, void *native, uint32_t size[2]) {

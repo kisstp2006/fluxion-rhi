@@ -61,6 +61,8 @@ enum { FX_RHI_BACK_BUFFERS = 3 };
 fx_rhi_result fx_rhi_dxgi_swap_chain(fx_rhi_dxgi *dxgi, IUnknown *device, uintptr_t hwnd, uint32_t width, uint32_t height,
                                      IDXGISwapChain1 **out, uint32_t *flags);
 fx_rhi_result fx_rhi_dxgi_present(IDXGISwapChain1 *chain, uint32_t flags, fx_rhi_present_mode mode);
+/* DEVICE_LOST for each of the ways DXGI says that the card stopped. */
+fx_rhi_result fx_rhi_dxgi_result(HRESULT hr);
 /* Why a card stopped, in words, and how much of it was free; `left` may be NULL. */
 void fx_rhi_d3d_tell_stopped(HRESULT reason, const fx_rhi_memory *left, char *out, size_t size);
 /* The colour spaces besides sRGB the chain presents in where it is now, a bit
