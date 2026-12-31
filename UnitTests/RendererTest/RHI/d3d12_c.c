@@ -556,6 +556,66 @@ static void what_a_lost_device_is_asked_for_fails_for_that(void) {
     printf("\n");
 }
 
+/* Direct3D has one device a card in a process: while somebody has one that is
+ * gone, whoever opens the card gets that very one, and is told so. */
+static void a_card_that_is_gone_is_not_opened_again(void) {
+    fx_rhi_device *device = open_device(true);
+    if (!device) return;
+    if (take_away(inside(device))) {
+        fx_rhi_device *again = NULL;
+        fx_rhi_result r = fx_rhi_device_open(&(fx_rhi_device_desc){.backend = FX_RHI_D3D12, .software = true}, &again);
+        printf("  a card that is gone, opened again: %d\n", (int)r);
+        FX_CHECK(r == FX_RHI_DEVICE_LOST && !again);
+    }
+    close_wholly(device, NULL);
+}
+
+/* What a thread takes away, and how long after another begins to open it. */
+typedef struct { d3d12_device *d; LONG delay_us; HANDLE begun; bool gone; } taking;
+
+static DWORD WINAPI take_later(void *context) {
+    taking *t = context;
+    LARGE_INTEGER hz, now, till;
+    WaitForSingleObject(t->begun, INFINITE);
+    QueryPerformanceFrequency(&hz);
+    QueryPerformanceCounter(&till);
+    till.QuadPart += hz.QuadPart * t->delay_us / 1000000;
+    do QueryPerformanceCounter(&now);
+    while (now.QuadPart < till.QuadPart);
+    ID3D12Device5 *device5;
+    if (FAILED(ID3D12Device_QueryInterface(t->d->device, &fx_rhi_iid_d3d12_device5, (void **)&device5))) return 0;
+    ID3D12Device5_RemoveDevice(device5);
+    ID3D12Device5_Release(device5);
+    return t->gone = true, 0;
+}
+
+/* A card may stop at any moment, one in which another device of it is opened
+ * too: that one is lost from its first day, or it is none. */
+static void a_card_that_goes_while_it_is_opened_is_told_of(bool software) {
+    enum { TIMES = 48, STEP_US = 400 };
+    int opened = 0, none = 0;
+    for (int time = 0; time < TIMES; time++) {
+        fx_rhi_device *device = open_device(software), *again = NULL;
+        if (!device) return;
+        taking t = {inside(device), time * STEP_US, CreateEventA(NULL, FALSE, FALSE, NULL), false};
+        HANDLE thread = CreateThread(NULL, 0, take_later, &t, 0, NULL);
+        FX_REQUIRE(t.begun && thread);
+        SetEvent(t.begun);
+        fx_rhi_result r = fx_rhi_device_open(&(fx_rhi_device_desc){.backend = FX_RHI_D3D12, .software = software}, &again);
+        WaitForSingleObject(thread, INFINITE);
+        CloseHandle(thread), CloseHandle(t.begun);
+        if (software) let_software_finish();
+        if (r == FX_RHI_OK) {
+            opened++;
+            fx_rhi_begin(again);
+            if (t.gone) FX_CHECK(fx_rhi_submit(again) == FX_RHI_DEVICE_LOST);
+            fx_rhi_device_close(again);
+        } else none++;
+        close_wholly(device, NULL);
+    }
+    printf("  a card that goes while it is opened: %d times opened and lost, %d times none\n", opened, none);
+}
+
 /* ---- What the card was at ----------------------------------------------- */
 
 static fx_rhi_fence submit_named(fx_rhi_device *device, fx_rhi_queue queue, const filling *f, const char *const *names, int count) {
@@ -790,6 +850,9 @@ int main(void) {
     a_device_that_is_gone_is_told_as_lost(false);
     a_device_that_is_gone_is_told_as_lost(true);
     what_a_lost_device_is_asked_for_fails_for_that();
+    a_card_that_is_gone_is_not_opened_again();
+    a_card_that_goes_while_it_is_opened_is_told_of(true);
+    a_card_that_goes_while_it_is_opened_is_told_of(false);
     a_card_only_slow_is_waited_for(true);
     a_card_only_slow_is_waited_for(false);
     for (int wait = 0; wait < WAITS; wait++) a_card_that_never_answers_is_told_of_and_given_up(wait);

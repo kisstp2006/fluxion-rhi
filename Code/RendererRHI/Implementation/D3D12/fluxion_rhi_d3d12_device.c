@@ -428,20 +428,23 @@ static const fx_rhi_backend_vtable vtable = {
 };
 
 /* The card its LUID names, else the fastest where a machine has two, or WARP;
- * the default where the chosen one makes no device (not for a LUID). */
-static bool make_device(d3d12_device *d, const fx_rhi_device_desc *desc) {
+ * the default where the chosen one makes no device (not for a LUID). The process
+ * has one device of a card, and whoever opens the card gets that one: where it is
+ * gone that is DEVICE_LOST, and nothing is made on it, for a driver may fall over
+ * at that. */
+static fx_rhi_result make_device(d3d12_device *d, const fx_rhi_device_desc *desc) {
     bool software = desc->software;
     void *adapter = NULL;
     if (software) {
-        if (FX_D3D_FAILED(fx_d3d_dxgi_warp_adapter(d->dxgi.factory, &adapter))) return false;
+        if (FX_D3D_FAILED(fx_d3d_dxgi_warp_adapter(d->dxgi.factory, &adapter))) return FX_RHI_NO_DEVICE;
     } else if (desc->adapter_luid) {
-        if (!(adapter = fx_rhi_dxgi_by_luid(&d->dxgi, desc->adapter_luid))) return false;
+        if (!(adapter = fx_rhi_dxgi_by_luid(&d->dxgi, desc->adapter_luid))) return FX_RHI_NO_DEVICE;
     } else {
         adapter = fx_rhi_dxgi_preferred(&d->dxgi, desc->adapter);
     }
     void *device = NULL;
     fx_d3d_hresult hr = fx_d3d_d3d12_create_device(&d->lib, adapter, D3D_FEATURE_LEVEL_11_0, &device);
-    if (FX_D3D_FAILED(hr) && !software && !desc->adapter_luid && adapter) {
+    if (FX_D3D_FAILED(hr) && fx_rhi_dxgi_result(hr) != FX_RHI_DEVICE_LOST && !software && !desc->adapter_luid && adapter) {
         fx_d3d_release(adapter);
         adapter = NULL;
         hr = fx_d3d_d3d12_create_device(&d->lib, NULL, D3D_FEATURE_LEVEL_11_0, &device);
@@ -449,7 +452,9 @@ static bool make_device(d3d12_device *d, const fx_rhi_device_desc *desc) {
     if (FX_D3D_SUCCEEDED(hr)) fx_rhi_dxgi_name(&d->dxgi, adapter, software, d->renderer);
     fx_d3d_release(adapter);
     d->device = device;
-    return FX_D3D_SUCCEEDED(hr);
+    if (device) hr = ID3D12Device_GetDeviceRemovedReason(d->device);
+    if (SUCCEEDED(hr)) return FX_RHI_OK;
+    return device || fx_rhi_dxgi_result(hr) == FX_RHI_DEVICE_LOST ? FX_RHI_DEVICE_LOST : FX_RHI_NO_DEVICE;
 }
 
 /* A list is made recording, and closed before its first execute. */
@@ -548,9 +553,11 @@ fx_rhi_result fx_rhi__d3d12_open(const fx_rhi_device_desc *desc, void **impl, co
     fx_rhi_hlsl_init(&d->hlsl, desc);
     d->debug = desc->debug;
     if (desc->teller) d->teller = *desc->teller;
-    if (!make_device(d, desc) || !make_queue(d)) {
+    fx_rhi_result made = make_device(d, desc);
+    if (made == FX_RHI_OK && !make_queue(d)) made = FX_RHI_NO_DEVICE;
+    if (made != FX_RHI_OK) {
         close_device(d);
-        return FX_RHI_NO_DEVICE;
+        return made;
     }
     d->patience = fx_rhi__patience_of(desc->software || in_software(d));
     ask_features(d);
