@@ -25,7 +25,7 @@
 *>
 module fluxion::rhi;
 
-const uint ABI_VERSION = 9;
+const uint ABI_VERSION = 10;
 const usz MAX_COLOR_ATTACHMENTS = 8;
 const usz MAX_VERTEX_BUFFERS = 32;
 const usz MAX_TEXTURE_SLOTS = 16;
@@ -570,6 +570,8 @@ struct DeviceDesc
 	VulkanHooks* vulkan;
 	<* Copied; may be null. *>
 	Teller* teller;
+	<* Only shaders and pipelines are made on it, and nothing else is asked of it: on Direct3D 12 it opens in a moment. *>
+	bool compiles_only;
 }
 
 // --- What a device can do -----------------------------------------------------

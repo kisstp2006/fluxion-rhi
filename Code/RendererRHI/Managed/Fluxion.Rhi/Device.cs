@@ -457,6 +457,15 @@ public sealed unsafe class Device : IDisposable
         return out_;
     }
 
+    /// <summary>The same made on another thread, as <see cref="BeginPipeline"/> does: a program that needs a hundred of them has them after a fraction of the time.</summary>
+    public PipelineInMaking BeginComputePipeline(Shader shader, string? label = null, TaskScheduler? scheduler = null)
+    {
+        var desc = new ComputePipelineDescNative { Shader = shader };
+        void* work;
+        Check(Interop.fx_rhi_begin_compute_pipeline(Live, &desc, &work), label);
+        return new PipelineInMaking(this, (nint)work, scheduler ?? TaskScheduler.Default);
+    }
+
     public void Destroy(Pipeline pipeline) => Interop.fx_rhi_destroy_pipeline(Live, pipeline);
 
     // --- Bindless tables -----------------------------------------------------

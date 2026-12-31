@@ -649,6 +649,7 @@ struct fx_rhi_pipeline_work {
     const fx_rhi_backend_vtable *vt;
     void *impl, *shader;
     fx_rhi_pipeline_desc desc;
+    fx_rhi_compute_pipeline_desc compute; /* in its place, where the shader is one */
     fx_rhi_vertex_attribute *attributes;
     fx_rhi_vertex_buffer_layout *buffers;
     fx_rhi_pipeline_entry entry;
@@ -670,12 +671,19 @@ static bool copy_array(void **out, const void *from, size_t count, size_t size) 
     return *out != NULL;
 }
 
+static fx_rhi_pipeline_work *new_work(const fx_rhi_device *device) {
+    fx_rhi_pipeline_work *work = calloc(1, sizeof *work);
+    if (!work) return NULL;
+    work->vt = device->vt, work->impl = device->impl;
+    work->log = (fx_rhi_log){work->log_text, 0, sizeof work->log_text};
+    return work;
+}
+
 fx_rhi_result fx_rhi_begin_pipeline(fx_rhi_device *device, const fx_rhi_pipeline_desc *in, fx_rhi_pipeline_work **out) {
     *out = NULL;
-    fx_rhi_pipeline_work *work = calloc(1, sizeof *work);
+    fx_rhi_pipeline_work *work = new_work(device);
     if (!work) return FX_RHI_OUT_OF_MEMORY;
-    work->vt = device->vt, work->impl = device->impl, work->desc = *in;
-    work->log = (fx_rhi_log){work->log_text, 0, sizeof work->log_text};
+    work->desc = *in;
     fx_rhi_result r = check_pipeline(device, &work->desc, &work->shader, &work->entry);
     if (!r && !device->vt->pipelines_on_any_thread) fx_rhi_make_pipeline(work);
     else if (!r) {
@@ -691,9 +699,35 @@ fx_rhi_result fx_rhi_begin_pipeline(fx_rhi_device *device, const fx_rhi_pipeline
     return r;
 }
 
+static fx_rhi_result check_compute_pipeline(fx_rhi_device *device, const fx_rhi_compute_pipeline_desc *desc, void **shader, fx_rhi_pipeline_entry *entry) {
+    if (!has(device, FX_RHI_FEATURE_COMPUTE)) return FX_RHI_LACKS(device, "create_compute_pipeline: this device has no compute");
+    fx_rhi__shader_entry *from = fx_rhi__pool_get(&device->shaders, desc->shader.bits);
+    if (!from) return FX_RHI_INVALID_HANDLE;
+    if (!(from->stages & FX_RHI_STAGE_COMPUTE)) return FX_RHI_REFUSE(device, "create_compute_pipeline: the shader has no compute stage");
+    *shader = from->native;
+    entry->stages = FX_RHI_STAGE_COMPUTE;
+    entry->samples = 1;
+    return FX_RHI_OK;
+}
+
+fx_rhi_result fx_rhi_begin_compute_pipeline(fx_rhi_device *device, const fx_rhi_compute_pipeline_desc *in, fx_rhi_pipeline_work **out) {
+    *out = NULL;
+    fx_rhi_pipeline_work *work = new_work(device);
+    if (!work) return FX_RHI_OUT_OF_MEMORY;
+    work->compute.shader = in->shader;
+    fx_rhi_result r = check_compute_pipeline(device, in, &work->shader, &work->entry);
+    if (r) free_work(work);
+    else {
+        if (!device->vt->pipelines_on_any_thread) fx_rhi_make_pipeline(work);
+        *out = work;
+    }
+    return r;
+}
+
 void fx_rhi_make_pipeline(fx_rhi_pipeline_work *work) {
     if (work->done) return;
-    work->result = work->vt->create_pipeline(work->impl, &work->desc, work->shader, &work->log, &work->entry.native);
+    if (work->compute.shader.bits) work->result = work->vt->create_compute_pipeline(work->impl, &work->compute, work->shader, &work->log, &work->entry.native);
+    else work->result = work->vt->create_pipeline(work->impl, &work->desc, work->shader, &work->log, &work->entry.native);
     work->done = true;
 }
 
@@ -710,17 +744,13 @@ fx_rhi_result fx_rhi_finish_pipeline(fx_rhi_device *device, fx_rhi_pipeline_work
 
 fx_rhi_result fx_rhi_create_compute_pipeline(fx_rhi_device *device, const fx_rhi_compute_pipeline_desc *desc, fx_rhi_pipeline *out) {
     out->bits = 0;
-    if (!has(device, FX_RHI_FEATURE_COMPUTE)) return FX_RHI_LACKS(device, "create_compute_pipeline: this device has no compute");
-    fx_rhi__shader_entry *shader = fx_rhi__pool_get(&device->shaders, desc->shader.bits);
-    if (!shader) return FX_RHI_INVALID_HANDLE;
-    if (!(shader->stages & FX_RHI_STAGE_COMPUTE)) return FX_RHI_REFUSE(device, "create_compute_pipeline: the shader has no compute stage");
-    fx_rhi__clear_log(device);
+    void *shader;
     fx_rhi_pipeline_entry entry = {0};
-    fx_rhi_result r = fx_rhi__outcome(device, device->vt->create_compute_pipeline(device->impl, desc, shader->native, &device->log, &entry.native));
+    fx_rhi_result r = check_compute_pipeline(device, desc, &shader, &entry);
     if (r) return r;
-    entry.stages = FX_RHI_STAGE_COMPUTE;
-    entry.samples = 1;
-    return keep(device, &device->pipelines, &entry, device->vt->destroy_pipeline, &out->bits);
+    fx_rhi__clear_log(device);
+    r = fx_rhi__outcome(device, device->vt->create_compute_pipeline(device->impl, desc, shader, &device->log, &entry.native));
+    return r ? r : keep(device, &device->pipelines, &entry, device->vt->destroy_pipeline, &out->bits);
 }
 
 void fx_rhi_destroy_pipeline(fx_rhi_device *device, fx_rhi_pipeline pipeline) {

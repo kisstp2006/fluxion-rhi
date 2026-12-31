@@ -929,6 +929,74 @@ static unsafe partial class Program
         device.Destroy(texture);
     }
 
+    /// <summary>Compute pipelines made on other threads while this one submits, the last of them dispatched.</summary>
+    static void ComputePipelinesAreMadeBesideTheFrames(Device device, CommandList list)
+    {
+        const int Made = 8;
+        Shader shader = device.CreateShader(new ShaderSources { HlslCompute = Hlsl("fill"), SpirvCompute = Spirv("fill") });
+        var making = new PipelineInMaking[Made];
+        for (int at = 0; at < Made; at++) making[at] = device.BeginComputePipeline(shader, "fill");
+        list.Clear();
+        device.Submit(list);
+        for (int at = 1; at < Made; at++) device.Destroy(making[at].Finish());
+        Pipeline fill = making[0].Finish();
+        Check(making[0].IsReady, "a compute pipeline finished is made");
+        // The pipeline keeps what it needs.
+        device.Destroy(shader);
+        Check(Fails(() => device.BeginComputePipeline(shader)) == Result.InvalidHandle, "a compute pipeline of a shader that is gone, refused");
+        FillsABuffer(device, list, fill, "a compute pipeline made beside the frames runs");
+        device.Destroy(fill);
+
+        Shader draws = device.CreateShader(new ShaderSources
+        {
+            HlslVertex = Hlsl("fullscreen-vertex"), HlslFragment = Hlsl("white-pixel"), SpirvVertex = Spirv("fullscreen-vertex"), SpirvFragment = Spirv("white-pixel"),
+        });
+        Check(Fails(() => device.BeginComputePipeline(draws)) == Result.InvalidArgument, "a compute pipeline of a shader that draws, refused");
+        device.Destroy(draws);
+    }
+
+    static void FillsABuffer(Device device, CommandList list, Pipeline fill, string what)
+    {
+        GpuBuffer values = Storage(device, Group * 4), counter = Storage<uint>(device, [0, 0, 0, 0]);
+        GpuBuffer look = device.CreateBuffer<uint>(BufferKind.Uniform, [Bias, 0, 0, 0]);
+        list.Clear();
+        list.Barrier(values, Access.Storage);
+        list.Barrier(counter, Access.Storage);
+        list.SetPipeline(fill);
+        list.SetUniformBuffer(0, look);
+        list.SetStorageBuffer(0, values);
+        list.SetStorageBuffer(1, counter);
+        list.Dispatch(1);
+        list.Barrier(values, Access.Read);
+        list.Barrier(counter, Access.Read);
+        device.Submit(list);
+        Check(ReadWord(device, counter) == Group && ReadWord(device, values, 4) == 3 + Bias, what);
+        device.Destroy(values);
+        device.Destroy(counter);
+        device.Destroy(look);
+    }
+
+    /// <summary>A device that only compiles, open beside one that draws and before any: it makes both kinds of pipelines and closes.</summary>
+    const Features OfShaders = Features.Compute | Features.GraphicsStorage | Features.MeshShaders | Features.Bindless | Features.RayQueries;
+
+    static void ADeviceOnlyCompiles(DeviceDesc desc, Features drawing)
+    {
+        desc.CompilesOnly = true;
+        for (int time = 0; time < 2; time++)
+        {
+            using Device compiles = Device.Open(desc);
+            Check((compiles.Caps.Features & OfShaders) == (drawing & OfShaders), "a device that only compiles takes the shaders of one that draws");
+            compiles.Destroy(ComputePipeline(compiles, "fill"));
+            if (!Has(compiles, Features.GraphicsStorage)) continue;
+            Pipeline draws = DrawPipeline(compiles, new ShaderSources
+            {
+                HlslVertex = Hlsl("fullscreen-vertex"), HlslFragment = Hlsl("count-pixel"), SpirvVertex = Spirv("fullscreen-vertex"), SpirvFragment = Spirv("count-pixel"),
+            });
+            Check(!draws.Equals(default(Pipeline)), "a device that only compiles makes a pipeline");
+            compiles.Destroy(draws);
+        }
+    }
+
     static void BeyondDrawingOnEachCard()
     {
         string[] names = ["compute", "graphics-storage", "indirect", "indirect-count", "mesh", "bindless", "async-compute", "pipeline-cache", "hdr", "upscale", "ray-structures", "ray-queries", "shading-rate", "opens-shared", "makes-shared"];
@@ -959,6 +1027,8 @@ static unsafe partial class Program
                 ADispatchWritesATexture(device, list);
                 ADrawWritesStorage(device, list);
                 PipelinesAreMadeBesideTheFrames(device, list);
+                ComputePipelinesAreMadeBesideTheFrames(device, list);
+                ADeviceOnlyCompiles(desc, device.Caps.Features);
                 StoresAreMadeBesideTheFrames(device, list);
                 IndirectCommandsReadTheirArguments(device, list);
                 MeshletsDraw(device, list);
@@ -968,7 +1038,9 @@ static unsafe partial class Program
                 FluxionShaderOnThisCard(device, list);
                 ASurfaceChangesColourSpace(device, list);
                 bool caches = Has(device, Features.PipelineCache);
+                Features drawing = device.Caps.Features;
                 device.Dispose();
+                ADeviceOnlyCompiles(desc, drawing);
                 if (caches) PipelinesAreKept(desc);
                 ASurfaceNeverDrawnIntoCloses(desc);
             }

@@ -479,6 +479,8 @@ public struct DeviceDesc
     public nint VulkanHooks;
     /// <summary>A fx_rhi_teller*, copied as the device opens; <see cref="Device.Open(DeviceDesc, Action{string})"/> takes an action in its place.</summary>
     public nint Teller;
+    /// <summary>Only shaders and pipelines are made on it, as to have the driver compile them beside the device that draws, and nothing else is asked of it. On Direct3D 12 it opens in a moment, without queues and memory; elsewhere it is a device like any other.</summary>
+    public bool CompilesOnly;
 }
 
 /// <summary>What a device is made of, for a library that shares it: borrowed, good until the device is disposed.</summary>

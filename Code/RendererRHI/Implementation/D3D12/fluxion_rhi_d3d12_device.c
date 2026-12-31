@@ -16,6 +16,9 @@ static bool takes_samples(ID3D12Device *device, DXGI_FORMAT format, UINT count) 
     return SUCCEEDED(ID3D12Device_CheckFeatureSupport(device, D3D12_FEATURE_MULTISAMPLE_QUALITY_LEVELS, &q, sizeof q)) && q.NumQualityLevels;
 }
 
+/* A device that only compiles has no list to draw them with. */
+static bool takes_mesh_shaders(const d3d12_device *d) { return d->device2 && (d->list6 || !d->graphics_list); }
+
 /* What the driver says of each format, asked once. A depth format is read
  * through a view of another, and asked about as that. Several samples only
  * where they can be drawn into, and a colour one resolved. */
@@ -42,7 +45,7 @@ static void compute_caps(d3d12_device *d) {
     c->features = FX_RHI_FEATURE_OPENS_SHARED | FX_RHI_FEATURE_MAKES_SHARED |
                   FX_RHI_FEATURE_SAMPLER_BORDER | FX_RHI_FEATURE_SAMPLER_LOD_BIAS | (d->query_heap ? FX_RHI_FEATURE_TIMESTAMPS : 0) |
                   FX_RHI_FEATURE_COMPUTE | FX_RHI_FEATURE_GRAPHICS_STORAGE | FX_RHI_FEATURE_INDIRECT | FX_RHI_FEATURE_INDIRECT_COUNT |
-                  FX_RHI_FEATURE_HDR | (tiered ? FX_RHI_FEATURE_BINDLESS : 0) | (d->list6 ? FX_RHI_FEATURE_MESH_SHADERS : 0) |
+                  FX_RHI_FEATURE_HDR | (tiered ? FX_RHI_FEATURE_BINDLESS : 0) | (takes_mesh_shaders(d) ? FX_RHI_FEATURE_MESH_SHADERS : 0) |
                   (d->compute.queue ? FX_RHI_FEATURE_ASYNC_COMPUTE : 0) | (d->keeps_pipelines ? FX_RHI_FEATURE_PIPELINE_CACHE : 0) |
                   (d->upscaler ? FX_RHI_FEATURE_UPSCALE : 0) | (d->rays.device ? FX_RHI_FEATURE_RAY_STRUCTURES : 0) |
                   (d->rays.queries ? FX_RHI_FEATURE_RAY_QUERIES : 0) | (d->list5 ? FX_RHI_FEATURE_SHADING_RATE : 0);
@@ -476,23 +479,26 @@ static bool make_queue(d3d12_device *d) {
     return d->waiting && SUCCEEDED(ID3D12Device_CreateFence(d->device, 0, D3D12_FENCE_FLAG_NONE, &fx_rhi_iid_d3d12_fence, (void **)&d->fence));
 }
 
-/* Best-effort: a device whose compute queue cannot be made has one queue. */
-static void make_compute_queue(d3d12_device *d) {
+/* Best-effort: a device whose compute queue cannot be made has one queue. A
+ * driver takes long for each queue, so it is made beside the others. */
+static DWORD WINAPI make_compute_queue(void *of) {
+    d3d12_device *d = of;
     d3d12_compute *c = &d->compute;
     void *queue;
-    if (FX_D3D_FAILED(fx_d3d_d3d12_create_queue(d->device, FX_D3D12_QUEUE_COMPUTE, 0, 0, &queue))) return;
+    if (FX_D3D_FAILED(fx_d3d_d3d12_create_queue(d->device, FX_D3D12_QUEUE_COMPUTE, 0, 0, &queue))) return 0;
     c->queue = queue;
     bool made = true;
     for (uint32_t i = 0; i < D3D12_SLOTS && made; i++)
         made = SUCCEEDED(ID3D12Device_CreateCommandAllocator(d->device, D3D12_COMMAND_LIST_TYPE_COMPUTE, &fx_rhi_iid_d3d12_allocator, (void **)&c->allocators[i]));
     made = made && make_list(d, D3D12_COMMAND_LIST_TYPE_COMPUTE, c->allocators[0], &c->list) &&
            SUCCEEDED(ID3D12Device_CreateFence(d->device, 0, D3D12_FENCE_FLAG_NONE, &fx_rhi_iid_d3d12_fence, (void **)&c->fence));
-    if (made) return;
+    if (made) return 0;
     for (uint32_t i = 0; i < D3D12_SLOTS; i++) D3D12_RELEASE(c->allocators[i]);
     D3D12_RELEASE(c->list);
     D3D12_RELEASE(c->fence);
     D3D12_RELEASE(c->queue);
     memset(c, 0, sizeof *c);
+    return 0;
 }
 
 /* The highest DXIL shader model the device takes, asked from the highest
@@ -511,7 +517,7 @@ static D3D_SHADER_MODEL highest_shader_model(ID3D12Device *device) {
  * four pixels a side are the ones a device may lack. */
 static void ask_shading_rates(d3d12_device *d) {
     D3D12_FEATURE_DATA_D3D12_OPTIONS6 options = {0};
-    if (FAILED(ID3D12Device_CheckFeatureSupport(d->device, D3D12_FEATURE_D3D12_OPTIONS6, &options, sizeof options)) ||
+    if (!d->graphics_list || FAILED(ID3D12Device_CheckFeatureSupport(d->device, D3D12_FEATURE_D3D12_OPTIONS6, &options, sizeof options)) ||
         options.VariableShadingRateTier < D3D12_VARIABLE_SHADING_RATE_TIER_2 ||
         FAILED(ID3D12GraphicsCommandList_QueryInterface(d->graphics_list, &fx_rhi_iid_d3d12_list5, (void **)&d->list5))) {
         d->list5 = NULL;
@@ -536,7 +542,16 @@ static void ask_features(d3d12_device *d) {
         options7.MeshShaderTier < D3D12_MESH_SHADER_TIER_1)
         return;
     if (FAILED(ID3D12Device_QueryInterface(d->device, &fx_rhi_iid_d3d12_device2, (void **)&d->device2))) d->device2 = NULL;
-    if (d->device2 && FAILED(ID3D12GraphicsCommandList_QueryInterface(d->graphics_list, &fx_rhi_iid_d3d12_list6, (void **)&d->list6))) d->list6 = NULL;
+    if (d->device2 && d->graphics_list && FAILED(ID3D12GraphicsCommandList_QueryInterface(d->graphics_list, &fx_rhi_iid_d3d12_list6, (void **)&d->list6))) d->list6 = NULL;
+}
+
+/* What draws, moves and times, past the queue: all that a device which only
+ * compiles is without. */
+static bool make_rest(d3d12_device *d) {
+    if (!make_heaps(d) || !make_zeros(d)) return false;
+    make_clock(d);
+    d->upscaler = fx_rhi__ffx_open(FX_RHI__FFX_D3D12);
+    return true;
 }
 
 fx_rhi_result fx_rhi__d3d12_open(const fx_rhi_device_desc *desc, void **impl, const fx_rhi_backend_vtable **out) {
@@ -554,23 +569,22 @@ fx_rhi_result fx_rhi__d3d12_open(const fx_rhi_device_desc *desc, void **impl, co
     d->debug = desc->debug;
     if (desc->teller) d->teller = *desc->teller;
     fx_rhi_result made = make_device(d, desc);
-    if (made == FX_RHI_OK && !make_queue(d)) made = FX_RHI_NO_DEVICE;
+    HANDLE beside = made == FX_RHI_OK && !desc->compiles_only ? CreateThread(NULL, 0, make_compute_queue, d, 0, NULL) : NULL;
+    if (made == FX_RHI_OK && !desc->compiles_only && !make_queue(d)) made = FX_RHI_NO_DEVICE;
+    if (made == FX_RHI_OK) {
+        ask_features(d);
+        fx_rhi__d3d12_open_rays(d);
+        if (!make_root(d) || (!desc->compiles_only && !make_rest(d))) made = FX_RHI_NO_DEVICE;
+    }
+    if (beside) WaitForSingleObject(beside, INFINITE), CloseHandle(beside);
+    else if (made == FX_RHI_OK && !desc->compiles_only) make_compute_queue(d);
     if (made != FX_RHI_OK) {
         close_device(d);
         return made;
     }
+    if (!desc->compiles_only) fx_rhi__d3d12_open_marks(d, true);
     d->patience = fx_rhi__patience_of(desc->software || in_software(d));
-    ask_features(d);
-    fx_rhi__d3d12_open_rays(d);
-    if (!make_root(d) || !make_heaps(d) || !make_zeros(d)) {
-        close_device(d);
-        return FX_RHI_NO_DEVICE;
-    }
-    make_compute_queue(d);
-    fx_rhi__d3d12_open_marks(d, true);
     fx_rhi__d3d12_open_library(d, desc->shader_cache);
-    make_clock(d);
-    d->upscaler = fx_rhi__ffx_open(FX_RHI__FFX_D3D12);
     compute_caps(d);
     *impl = d;
     *out = &vtable;

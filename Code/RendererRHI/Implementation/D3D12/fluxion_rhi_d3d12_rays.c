@@ -16,7 +16,7 @@ void fx_rhi__d3d12_open_rays(d3d12_device *d) {
     if (FAILED(ID3D12Device_CheckFeatureSupport(d->device, D3D12_FEATURE_D3D12_OPTIONS5, &options, sizeof options)) ||
         options.RaytracingTier < D3D12_RAYTRACING_TIER_1_0)
         return;
-    if (FAILED(ID3D12GraphicsCommandList_QueryInterface(d->graphics_list, &fx_rhi_iid_d3d12_list4, (void **)&rays->list))) {
+    if (d->graphics_list && FAILED(ID3D12GraphicsCommandList_QueryInterface(d->graphics_list, &fx_rhi_iid_d3d12_list4, (void **)&rays->list))) {
         rays->list = NULL;
         return;
     }
